@@ -6,15 +6,15 @@
 
 **Tiled Graph Inference Scheduler.** An ahead-of-time compiler that tiles ML models to fit embedded devices with hard memory budgets.
 
-Give it a model and a memory budget: ONNX, TFLite, or a PyTorch program saved with `torch.export` (`.pt2`). It partitions the compute graph into stages, tiles spatial operations, and emits a flat binary plan that the [tigris-runtime](https://github.com/raws-labs/tigris-runtime) executes with zero dynamic allocation.
+If you deploy TFLite Micro or ExecuTorch, `tigris export` rewrites your int8 `.tflite` file or Cortex-M `.pte` program in row bands where that lowers the peak, so the runtime you already ship runs it in less RAM with the same outputs. The runtime and its kernel library stay as they are. A trained person detector that stock TFLite Micro cannot allocate on a NUCLEO-H753ZI runs there after export with 372 KiB of its arena in use ([measurements](https://github.com/raws-labs/tigris-bench/tree/main/cortex-m/deployability-hil#trained-person-detection-wake-vision)).
 
-If you already deploy TFLite Micro or ExecuTorch, `tigris export` rewrites the int8 `.tflite` file or the Cortex-M `.pte` program in row bands instead, so the runtime you ship runs it in less RAM with the same outputs.
+For the smallest working set, `tigris compile` takes a model and a memory budget: ONNX, TFLite, or a PyTorch program saved with `torch.export` (`.pt2`). It partitions the compute graph into stages, tiles spatial operations, and emits a flat binary plan that the [tigris-runtime](https://github.com/raws-labs/tigris-runtime) executes with zero dynamic allocation, spilling to a slower pool such as PSRAM when one is given. The same person detector runs on it in 279 KiB of on-chip SRAM, spill included.
 
 ## The problem
 
 On an embedded device with a few hundred KB of SRAM, most interesting models simply don't fit. The usual answer is to shrink the model: quantize harder, prune, pick a smaller architecture, and hope the accuracy hit is acceptable.
 
-TiGrIS takes the other approach. It keeps the model you trained and rearranges the *computation* so that only a small working set lives in SRAM at any moment. Weights can stay in flash, and intermediate results that do not fit spill to slower writable memory such as PSRAM. What comes out is a binary plan that the runtime executes as a flat sequence of kernel calls, with no interpreter: activations get their addresses from caller-provided fast and slow arenas by bounded bump allocation, and inference never calls a general-purpose allocator.
+TiGrIS takes the other approach. It keeps the model you trained and rearranges the *computation* so that only a small working set lives in SRAM at any moment. Weights can stay in flash, and intermediate results that do not fit spill to slower writable memory such as PSRAM. On the TiGrIS runtime, what comes out is a binary plan that the runtime executes as a flat sequence of kernel calls, with no interpreter: activations get their addresses from caller-provided fast and slow arenas by bounded bump allocation, and inference never calls a general-purpose allocator.
 
 ## Installation
 
@@ -42,6 +42,9 @@ report the runtime's version and origin; an invalid override fails without falli
 
 ```bash
 pip install tigris-ml
+
+# Rewrite a TFLite Micro model in row bands; writes model_export.tflite
+tigris export model.tflite
 
 # Will this model fit in 256KB SRAM + 16MB flash?
 tigris analyze mobilenetv2.onnx -m 256K -f 16M
