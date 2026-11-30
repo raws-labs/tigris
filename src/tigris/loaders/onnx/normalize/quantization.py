@@ -265,18 +265,17 @@ def _fold_qdq(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     _fold_weight_dequantizers(ag, fold)
     requantized = _fold_activation_pairs(ag, fold)
 
-    # Now clean up all deferred scale/zp constants
-    for name in fold.deferred_cleanup:
-        if name in ag.weight_data:
-            del ag.weight_data[name]
-        if name in ag.tensors:
-            del ag.tensors[name]
-
     if fold.removed:
         replacements = dict(requantized)
         ag.ops = [replacements.get(idx, op) for idx, op in enumerate(ag.ops)
                   if idx not in fold.removed or idx in replacements]
         ag.is_quantized = True
+
+    # A scale or zero point another operator also reads stays for it.
+    still_read = {n for op in ag.ops for n in op.inputs} | set(ag.model_outputs)
+    for name in fold.deferred_cleanup - still_read:
+        ag.weight_data.pop(name, None)
+        ag.tensors.pop(name, None)
 
     return ag
 
@@ -461,20 +460,38 @@ def _to_signed(arr: np.ndarray) -> np.ndarray:
     return (arr.astype(np.int16) - 128).astype(np.int8)
 
 
+def _folded_reads_only(ag: AnalyzedGraph, uses: _Uses, params: dict, name: str) -> bool:
+    """Whether every read of constant ``name`` is the data operand of a
+    QuantizeLinear or DequantizeLinear the fold removes."""
+    if name in ag.model_outputs:
+        return False
+    for index, position in uses.readers(name):
+        op = ag.ops[index]
+        if position != 0 or op.op_type not in _QDQ_TYPES or params[index][0] is None:
+            return False
+        if op.op_type == "QuantizeLinear" and (op.outputs[0] in ag.model_outputs or not all(
+                operand == 0 and ag.ops[reader].op_type == "DequantizeLinear"
+                and params[reader][0] is not None
+                for reader, operand in uses.readers(op.outputs[0]))):
+            return False
+    return True
+
+
 def _encoded_constant(ag: AnalyzedGraph, folds: dict[str, list[tuple[tuple, str]]], source: str,
-                      encoding: tuple, codes: np.ndarray, qp: QuantParam) -> str:
+                      encoding: tuple, codes: np.ndarray, qp: QuantParam, shared: bool) -> str:
     """The int8 constant holding ``codes``, the ``encoding`` of ``source``, decoded by ``qp``.
 
-    The first fold of ``source`` stores them under its name. A later fold with
-    the same encoding and parameters reads that constant, and any other fold
-    gets a copy under a fresh name.
+    The first fold of ``source`` stores them under its name unless ``source``
+    is ``shared`` with a reader the fold keeps, which then reads it unchanged.
+    A later fold with the same encoding and parameters reads that constant,
+    and any other fold gets a copy under a fresh name.
     """
     made = folds.setdefault(source, [])
     for known, name in made:
         quant = ag.tensors[name].quant
         if known == encoding and quant.same_scale_and_zero_point(qp) and quant.axis == qp.axis:
             return name
-    name = _fresh_name(ag, source) if made else source
+    name = _fresh_name(ag, source) if made or shared else source
     ag.weight_data[name] = codes
     info = ag.tensors.get(source)
     ag.tensors[name] = (TensorInfo(name=name, shape=tuple(codes.shape), dtype=3, is_constant=True, quant=qp)
@@ -511,7 +528,8 @@ def _fold_weight_dequantizers(ag: AnalyzedGraph, fold: _QdqFold) -> None:
                 continue
             raw = stated[dql_input]
             codes = _to_signed(raw) if unsigned else raw
-            source = _encoded_constant(ag, folds, dql_input, ("stored", unsigned), codes, qp)
+            source = _encoded_constant(ag, folds, dql_input, ("stored", unsigned), codes, qp,
+                                       not _folded_reads_only(ag, uses, params, dql_input))
             _bypass_dql(ag, fold, i, source, constant=True)
 
         # Case 2: QuantizeLinear -> DequantizeLinear on a weight
@@ -542,7 +560,8 @@ def _fold_weight_dequantizers(ag: AnalyzedGraph, fold: _QdqFold) -> None:
                     z = zp.reshape(bc_shape)
                 int8_w = quantize_int8(float_w, s, z, ag.quantize_ties_even)
                 encoding = ("quantized", scale.tobytes(), zp.tobytes(), ql_qp.axis)
-                source = _encoded_constant(ag, folds, original_weight, encoding, int8_w, qp)
+                source = _encoded_constant(ag, folds, original_weight, encoding, int8_w, qp,
+                                           not _folded_reads_only(ag, uses, params, original_weight))
 
                 _bypass_dql(ag, fold, i, source, constant=True)
                 ag.tensors.pop(dql_input, None)

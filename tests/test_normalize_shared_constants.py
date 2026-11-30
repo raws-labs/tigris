@@ -340,6 +340,49 @@ def _int8_constants(**values):
             + [numpy_helper.from_array(np.array(0, np.int8), "zero")])
 
 
+def _float_reader_of(constant):
+    """An int8 Add of x and the quantized weight w, and a float Mul reading
+    ``constant`` directly."""
+    nodes = [*_qdq("x", "s", "xd"), *_qdq("w", "ws", "wd"), helper.make_node("Add", ["xd", "wd"], ["a"]),
+             *_qdq("a", "s", "y"), helper.make_node("Mul", ["xd", constant], ["yf"])]
+    constants = _int8_constants(s=0.05, ws=0.01, w=[[0.5, -0.25, 1.0, 0.75]])
+    return _model(nodes, [("x", [1, 4])], [("y", [1, 4]), ("yf", [1, 4])], constants, opset=13)
+
+
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("constant", ["w", "s"])
+def test_a_folded_constant_stays_as_stated_for_its_float_reader(tmp_path, constant):
+    """The fold encodes w and drops the scale s for the pairs; the float Mul
+    still reads each as the model states it."""
+    model = _float_reader_of(constant)
+
+    ag = load_model(_save(tmp_path, model))
+
+    mul = next(op for op in ag.ops if op.op_type == "Mul")
+    assert mul.inputs[1] == constant
+    stated = {c.name: numpy_helper.to_array(c) for c in model.graph.initializer}[constant]
+    np.testing.assert_array_equal(ag.weight_data[constant], stated)
+    assert ag.tensors[constant].dtype == TensorProto.FLOAT and ag.tensors[constant].quant is None
+    _assert_matches_onnx_runtime(tmp_path, model, "64K")
+
+
+def test_a_stored_constant_that_is_also_a_zero_point_keeps_both_roles(tmp_path):
+    """c holds the stored codes of a weight and the uint8 zero point of the
+    activation pairs; the weight fold leaves c to the pairs."""
+    constants = [numpy_helper.from_array(np.array(140, np.uint8), "c"),
+                 numpy_helper.from_array(np.array(128, np.uint8), "cz"), _f32("cs", 0.02), _f32("s", 0.05)]
+    nodes = [*_qdq("x", "s", "xd", zero="c"), helper.make_node("DequantizeLinear", ["c", "cs", "cz"], ["cd"]),
+             helper.make_node("Add", ["xd", "cd"], ["a"]), *_qdq("a", "s", "y", zero="c")]
+    ag = load_model(_save(tmp_path, _model(nodes, [("x", [1, 4])], [("y", [1, 4])], constants, opset=13)))
+
+    add = next(op for op in ag.ops if op.op_type == "Add")
+    weight = next(n for n in add.inputs if n in ag.weight_data)
+    assert ag.weight_data[weight].tolist() == 12
+    assert ag.tensors[weight].quant.zero_point.tolist() == [0]
+    np.testing.assert_allclose(ag.tensors[weight].quant.scale, [0.02])
+    assert ag.tensors["x"].quant.zero_point.tolist() == [12]
+
+
 def test_an_input_quantized_first_keeps_a_tensor_of_the_same_name(tmp_path):
     """The input is quantized ahead of its Transpose as x_input_q, which the Relu writes."""
     nodes = [helper.make_node("Transpose", ["x"], ["t"], perm=[0, 2, 1]), *_qdq("t", "s", "td"),
