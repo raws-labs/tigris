@@ -16,6 +16,35 @@ from tigris.graph.subgraphs import CONTROL_FLOW, all_graphs
 from tigris.loaders.onnx.shapes import (
     bind_free_dims, bodies, body_reads, constant_value, fold_shape_subgraph, outer_reads)
 
+# ONNX states static quantization two ways. QDQ brackets float operators with
+# QuantizeLinear and DequantizeLinear pairs, which normalization folds into the
+# operators. QOperator replaces an operator with a fused integer one that reads
+# the scales as operands, so a fold would take values these operators still read.
+QOPERATOR_OP_TYPES = frozenset({
+    "QLinearConv",
+    "QLinearMatMul",
+    "QGemm",
+    "QLinearAdd",
+    "QLinearMul",
+    "QLinearAveragePool",
+    "QLinearGlobalAveragePool",
+    "QLinearConcat",
+    "QLinearLeakyRelu",
+    "QLinearSigmoid",
+    "QLinearSoftmax",
+})
+
+# Dynamic quantization computes activation scales at run time, so the file
+# holds none to plan with; quantizing the float model statically gives them.
+DYNAMIC_QUANTIZATION_OP_TYPES = frozenset({
+    "ConvInteger",
+    "MatMulInteger",
+    "DynamicQuantizeLinear",
+    "DynamicQuantizeMatMul",
+    "DynamicQuantizeLSTM",
+})
+_INTEGER_OP_TYPES = QOPERATOR_OP_TYPES | DYNAMIC_QUANTIZATION_OP_TYPES
+
 # One binding pass plus one fold usually resolves a stock export.  A fold can
 # expose shapes that let the next fold proceed, so iterate a few times and stop
 # as soon as a round changes nothing.
@@ -124,6 +153,7 @@ def load_model(
                          + " or ".join(repr(name) for name in QUANTIZE_ROUNDING))
     if channels_last and input_shapes:
         input_shapes = _file_shapes_only(model, input_shapes)
+    _refuse_integer_ops(model.graph)
     # Checked before shape resolution, which can fail on a cycle or fold one of its edges away.
     _refuse_unordered(model.graph)
     bindings = resolve_shapes(model, input_shapes)
@@ -338,6 +368,31 @@ def _operands_from_outer_reads(model: onnx.ModelProto) -> None:
                 rewrite(graphs[role], scope)
 
     rewrite(model.graph, None)
+
+
+def _refuse_integer_ops(graph: onnx.GraphProto) -> None:
+    """Refuse a graph in QOperator form or with dynamic quantization, naming
+    its operators. Dynamic quantization takes precedence: its advice also
+    covers QOperator operators, the reverse does not hold."""
+    found = list(dict.fromkeys(_integer_op_types(graph)))
+    dynamic = [op_type for op_type in found if op_type in DYNAMIC_QUANTIZATION_OP_TYPES]
+    if dynamic:
+        raise ValueError(f"ONNX dynamic quantization ({', '.join(dynamic)}); TiGrIS ingests static "
+                         "QDQ. Quantize the float model with quantize_static, a calibration set and "
+                         "quant_format=QuantFormat.QDQ")
+    if found:
+        raise ValueError(f"ONNX QOperator format ({', '.join(found)}); TiGrIS ingests QDQ. "
+                         "Re-export with quant_format=QuantFormat.QDQ")
+
+
+def _integer_op_types(graph: onnx.GraphProto):
+    """The QOperator and dynamic quantization operator types of the graph and
+    its subgraphs, in order."""
+    for node in graph.node:
+        if node.op_type in _INTEGER_OP_TYPES and node.domain in ("", "ai.onnx", "com.microsoft"):
+            yield node.op_type
+        for body in bodies(node):
+            yield from _integer_op_types(body)
 
 
 def _refuse_unordered(graph: onnx.GraphProto) -> None:
