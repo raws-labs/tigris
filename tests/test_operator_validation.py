@@ -20,9 +20,10 @@ from tigris.cli.analyze import verdict_lines
 from tigris.emitters.binary.defs import OP_TYPE_MAP
 from tigris.emitters.binary.writer import emit_binary_bytes
 from tigris.graph.ir import AnalyzedGraph, OpNode, QuantParam, Stage, TensorInfo, TilePlan
+from tigris.loaders import load_model
 from tigris.pipeline import plan_model
 
-from conftest import normalized, save_onnx
+from conftest import save_onnx
 
 
 @pytest.fixture
@@ -756,43 +757,194 @@ def test_a_per_row_constant_is_accepted():
     assert validate_operator_support(graph).supported
 
 
-def test_qoperator_model_names_the_format_and_the_fix(tmp_path):
-    """A QOperator graph must say what it is and how to re-export it."""
-    from tigris.analysis.validation import QOPERATOR_OP_TYPES
-
+def _qoperator_model(tmp_path):
+    """mnist-12-int8 in small: a QuantizeLinear feeds a QLinearConv, whose
+    result a com.microsoft QLinearAdd reads before the DequantizeLinear."""
     init = [
         numpy_helper.from_array(np.float32(0.02), "x_scale"),
         numpy_helper.from_array(np.int8(0), "x_zp"),
         numpy_helper.from_array(np.zeros((8, 4, 3, 3), np.int8), "W"),
         numpy_helper.from_array(np.float32(0.01), "w_scale"),
         numpy_helper.from_array(np.int8(0), "w_zp"),
-        numpy_helper.from_array(np.float32(0.03), "y_scale"),
-        numpy_helper.from_array(np.int8(0), "y_zp"),
         numpy_helper.from_array(np.zeros(8, np.int32), "B"),
+        numpy_helper.from_array(np.ones((1, 8, 16, 16), np.int8), "C"),
     ]
-    node = helper.make_node(
-        "QLinearConv",
-        ["x", "x_scale", "x_zp", "W", "w_scale", "w_zp", "y_scale", "y_zp", "B"],
-        ["y"], kernel_shape=[3, 3], pads=[1, 1, 1, 1], name="qconv1")
-    ag = normalized(tmp_path, "qop", [node],
-                    [helper.make_tensor_value_info("x", TensorProto.INT8, [1, 4, 16, 16])],
-                    [helper.make_tensor_value_info("y", TensorProto.INT8, [1, 8, 16, 16])], init,
-                    filename="qoperator.onnx")
-    assert "QLinearConv" in QOPERATOR_OP_TYPES
-
-    support = validate_operator_support(ag)
-    assert not support.supported
-    described = support.describe()
-    assert "QOperator" in described
-    assert "QuantFormat.QDQ" in described
-
-    # The dtype check must not also report a contradictory float32-vs-int8
-    # complaint: on a QOperator graph that is a symptom of the same cause.
-    assert validate_execution_dtype(ag).issues == ()
+    nodes = [
+        helper.make_node("QuantizeLinear", ["x", "x_scale", "x_zp"], ["xq"], name="quantize"),
+        helper.make_node("QLinearConv", ["xq", "x_scale", "x_zp", "W", "w_scale", "w_zp",
+                                         "x_scale", "x_zp", "B"],
+                         ["cq"], kernel_shape=[3, 3], pads=[1, 1, 1, 1], name="qconv1"),
+        helper.make_node("QLinearAdd", ["cq", "x_scale", "x_zp", "C", "x_scale", "x_zp", "x_scale", "x_zp"],
+                         ["aq"], domain="com.microsoft", name="qadd"),
+        helper.make_node("DequantizeLinear", ["aq", "x_scale", "x_zp"], ["y"], name="dequantize"),
+    ]
+    return save_onnx(tmp_path, "qop", nodes,
+                     [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 16, 16])],
+                     [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 8, 16, 16])], init,
+                     filename="qoperator.onnx")
 
 
-def test_non_qoperator_dtype_mismatch_is_still_reported():
-    """Suppression is scoped to QOperator graphs, not to dtype mismatch."""
+QOPERATOR_REFUSAL = ("ONNX QOperator format (QLinearConv, QLinearAdd); TiGrIS ingests QDQ. "
+                     "Re-export with quant_format=QuantFormat.QDQ")
+
+
+def test_qoperator_model_is_refused_naming_its_operators(tmp_path):
+    """A QOperator graph is refused before the QDQ fold, which would remove
+    the QuantizeLinear the QLinearConv reads."""
+    with pytest.raises(ValueError) as refused:
+        load_model(_qoperator_model(tmp_path))
+
+    assert str(refused.value) == QOPERATOR_REFUSAL
+
+
+@pytest.mark.parametrize("command", ["analyze", "compile"])
+def test_cli_refuses_a_qoperator_model_with_one_line(tmp_path, command):
+    output = ["-o", str(tmp_path / "p.tgrs")] if command == "compile" else []
+
+    result = CliRunner().invoke(cli, [command, str(_qoperator_model(tmp_path)), "-m", "64K", *output])
+
+    assert result.exit_code == 1
+    assert result.output == f"Error: {QOPERATOR_REFUSAL}\n"
+
+
+def _dynamic_model(tmp_path, *, qoperator=False):
+    """A MatMul as quantize_dynamic writes it: DynamicQuantizeLinear gives the
+    activation its scale at run time, MatMulInteger multiplies the codes and
+    two Muls rescale the int32 result. `qoperator` puts a QLinearConv before it."""
+    init = [
+        numpy_helper.from_array(np.zeros((8, 4), np.uint8), "W_quantized"),
+        numpy_helper.from_array(np.float32(0.01), "W_scale"),
+        numpy_helper.from_array(np.uint8(0), "W_zero_point"),
+    ]
+    nodes = [
+        helper.make_node("DynamicQuantizeLinear", ["a"], ["a_quantized", "a_scale", "a_zero_point"],
+                         name="a_quantize"),
+        helper.make_node("MatMulInteger", ["a_quantized", "W_quantized", "a_zero_point", "W_zero_point"],
+                         ["y_int32"], name="matmul_quant"),
+        helper.make_node("Cast", ["y_int32"], ["y_float"], to=TensorProto.FLOAT, name="cast"),
+        helper.make_node("Mul", ["a_scale", "W_scale"], ["y_scale"], name="scale"),
+        helper.make_node("Mul", ["y_float", "y_scale"], ["y"], name="rescale"),
+    ]
+    source = "a"
+    if qoperator:
+        init += [numpy_helper.from_array(np.float32(0.02), "x_scale"),
+                 numpy_helper.from_array(np.uint8(128), "x_zp"),
+                 numpy_helper.from_array(np.zeros((8, 8, 1, 1), np.uint8), "C"),
+                 numpy_helper.from_array(np.uint8(128), "c_zp")]
+        nodes = [
+            helper.make_node("QuantizeLinear", ["x", "x_scale", "x_zp"], ["xq"], name="quantize"),
+            helper.make_node("QLinearConv", ["xq", "x_scale", "x_zp", "C", "x_scale", "c_zp",
+                                             "x_scale", "x_zp"], ["cq"], name="qconv"),
+            helper.make_node("DequantizeLinear", ["cq", "x_scale", "x_zp"], ["c"], name="dequantize"),
+            helper.make_node("Reshape", ["c", "shape"], ["a"], name="flatten"),
+        ] + nodes
+        init.append(numpy_helper.from_array(np.array([1, 8], np.int64), "shape"))
+        source, shape = "x", [1, 8, 1, 1]
+    else:
+        shape = [1, 8]
+    return save_onnx(tmp_path, "dynamic", nodes,
+                     [helper.make_tensor_value_info(source, TensorProto.FLOAT, shape)],
+                     [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])], init,
+                     filename="dynamic.onnx")
+
+
+DYNAMIC_REFUSAL = ("ONNX dynamic quantization (DynamicQuantizeLinear, MatMulInteger); TiGrIS "
+                   "ingests static QDQ. Quantize the float model with quantize_static, a "
+                   "calibration set and quant_format=QuantFormat.QDQ")
+
+
+def test_dynamic_quantization_is_refused_with_static_quantization_as_the_fix(tmp_path):
+    """quantize_dynamic has no QDQ format to re-export with: the activation
+    scales exist only at run time, so the fix is static quantization."""
+    with pytest.raises(ValueError) as refused:
+        load_model(_dynamic_model(tmp_path))
+
+    assert str(refused.value) == DYNAMIC_REFUSAL
+
+
+def test_dynamic_quantization_advice_wins_over_qoperator_advice(tmp_path):
+    """Re-exporting as QDQ removes the QLinearConv but not the dynamic
+    operators; static quantization of the float model removes both."""
+    with pytest.raises(ValueError) as refused:
+        load_model(_dynamic_model(tmp_path, qoperator=True))
+
+    assert str(refused.value) == DYNAMIC_REFUSAL
+
+
+@pytest.mark.parametrize("command", ["analyze", "compile"])
+def test_cli_refuses_a_dynamic_quantization_model_with_one_line(tmp_path, command):
+    output = ["-o", str(tmp_path / "p.tgrs")] if command == "compile" else []
+
+    result = CliRunner().invoke(cli, [command, str(_dynamic_model(tmp_path)), "-m", "64K", *output])
+
+    assert result.exit_code == 1
+    assert result.output == f"Error: {DYNAMIC_REFUSAL}\n"
+
+
+def _qoperator_in_if(tmp_path):
+    """An If whose then branch is a QLinearMatMul bracketed by
+    QuantizeLinear and DequantizeLinear; the else branch passes x through."""
+    row = [1, 4]
+    then_branch = helper.make_graph(
+        [helper.make_node("QuantizeLinear", ["x", "s", "zp"], ["xq"]),
+         helper.make_node("QLinearMatMul", ["xq", "s", "zp", "W", "s", "zp", "s", "zp"], ["yq"]),
+         helper.make_node("DequantizeLinear", ["yq", "s", "zp"], ["y_then"])],
+        "then", [], [helper.make_tensor_value_info("y_then", TensorProto.FLOAT, row)])
+    else_branch = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["y_else"])],
+        "else", [], [helper.make_tensor_value_info("y_else", TensorProto.FLOAT, row)])
+    init = [numpy_helper.from_array(np.float32(0.02), "s"),
+            numpy_helper.from_array(np.int8(0), "zp"),
+            numpy_helper.from_array(np.zeros((4, 4), np.int8), "W")]
+    node = helper.make_node("If", ["cond"], ["y"], then_branch=then_branch, else_branch=else_branch)
+    return save_onnx(tmp_path, "if_qoperator", [node],
+                     [helper.make_tensor_value_info("x", TensorProto.FLOAT, row),
+                      helper.make_tensor_value_info("cond", TensorProto.BOOL, [])],
+                     [helper.make_tensor_value_info("y", TensorProto.FLOAT, row)], init, check=True)
+
+
+def _dynamic_in_loop(tmp_path):
+    """A Loop whose body is the quantize_dynamic form of a MatMul."""
+    row = [1, 4]
+    body = helper.make_graph(
+        [helper.make_node("DynamicQuantizeLinear", ["v_in"], ["q", "q_scale", "q_zero_point"]),
+         helper.make_node("MatMulInteger", ["q", "W", "q_zero_point", "W_zero_point"], ["acc"]),
+         helper.make_node("Cast", ["acc"], ["acc_float"], to=TensorProto.FLOAT),
+         helper.make_node("Mul", ["q_scale", "W_scale"], ["scale"]),
+         helper.make_node("Mul", ["acc_float", "scale"], ["v_out"]),
+         helper.make_node("Identity", ["cond_in"], ["cond_out"])],
+        "body",
+        [helper.make_tensor_value_info("i", TensorProto.INT64, []),
+         helper.make_tensor_value_info("cond_in", TensorProto.BOOL, []),
+         helper.make_tensor_value_info("v_in", TensorProto.FLOAT, row)],
+        [helper.make_tensor_value_info("cond_out", TensorProto.BOOL, []),
+         helper.make_tensor_value_info("v_out", TensorProto.FLOAT, row)])
+    init = [numpy_helper.from_array(np.int64(2), "trips"),
+            numpy_helper.from_array(np.array(True), "keep_going"),
+            numpy_helper.from_array(np.zeros((4, 4), np.uint8), "W"),
+            numpy_helper.from_array(np.float32(0.01), "W_scale"),
+            numpy_helper.from_array(np.uint8(0), "W_zero_point")]
+    node = helper.make_node("Loop", ["trips", "keep_going", "x"], ["y"], body=body)
+    return save_onnx(tmp_path, "loop_dynamic", [node],
+                     [helper.make_tensor_value_info("x", TensorProto.FLOAT, row)],
+                     [helper.make_tensor_value_info("y", TensorProto.FLOAT, row)], init, check=True)
+
+
+@pytest.mark.parametrize("model, refusal", [
+    (_qoperator_in_if, "ONNX QOperator format (QLinearMatMul); TiGrIS ingests QDQ. "
+                       "Re-export with quant_format=QuantFormat.QDQ"),
+    (_dynamic_in_loop, DYNAMIC_REFUSAL),
+], ids=["qoperator-in-if", "dynamic-in-loop"])
+def test_integer_operators_in_a_subgraph_are_refused(tmp_path, model, refusal):
+    """The main graph holds only the If or Loop; the operators the refusal
+    names are in its body."""
+    with pytest.raises(ValueError) as refused:
+        load_model(model(tmp_path))
+
+    assert str(refused.value) == refusal
+
+
+def test_int8_activations_of_an_unquantized_graph_are_reported():
     ag = AnalyzedGraph(
         ops=[OpNode(name="relu1", op_type="Relu", inputs=["a"], outputs=["b"])],
         tensors={

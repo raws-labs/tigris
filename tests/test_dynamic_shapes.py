@@ -117,11 +117,26 @@ def test_concrete_shape_loads_without_a_binding(tmp_path):
     assert graph.shape_bindings == []
 
 
-def test_unknown_rank_input_is_still_rejected(tmp_path):
+UNKNOWN_RANK = "Input 'input' has unknown rank; give its shape, e.g. --input-shape input:1x3x224x224"
+
+
+def test_unknown_rank_input_is_rejected_naming_input_shape(tmp_path):
     path = _save_relu_model(tmp_path, None, None)
 
-    with pytest.raises(ValueError, match=r"Tensor 'input' has unknown rank"):
+    with pytest.raises(ValueError) as refused:
         load_model(path)
+
+    assert str(refused.value) == UNKNOWN_RANK
+
+
+def test_input_shape_gives_an_unknown_rank_input_its_shape(tmp_path):
+    path = _save_relu_model(tmp_path, None, None)
+
+    graph = load_model(path, {"input": (1, 2, 64)})
+
+    assert graph.tensors["input"].shape == (1, 2, 64)
+    assert graph.tensors["output"].shape == (1, 2, 64)
+    assert graph.shape_bindings == []
 
 
 def test_shape_subgraph_is_folded(tmp_path):
@@ -212,5 +227,17 @@ def test_cli_reports_an_unresolvable_shape_without_traceback(tmp_path):
     result = CliRunner().invoke(cli, ["analyze", str(path), "-m", "4K"])
 
     assert result.exit_code != 0
-    assert "Error: Tensor 'input' has unknown rank" in result.output
+    assert f"Error: {UNKNOWN_RANK}" in result.output
     assert "Traceback" not in result.output
+
+
+def test_cli_takes_the_unknown_rank_input_in_the_suggested_syntax(tmp_path):
+    path = _save_relu_model(tmp_path, None, None)
+    suggested = UNKNOWN_RANK.rpartition("--input-shape ")[2]
+
+    result = CliRunner().invoke(
+        cli, ["analyze", str(path), "-m", "4K", "--input-shape", suggested.replace("1x3x224x224", "1x2x64")]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert re.search(r"input +input +1x2x64 float32", result.output)

@@ -44,9 +44,10 @@ def bind_free_dims(
     """Give every free graph-input dimension a concrete extent.
 
     An input named in ``overrides`` takes the shape given there, whatever the
-    model declared. Every other free dimension becomes 1, the deployment case
-    for embedded inference. Inferred shapes downstream are dropped so they are
-    recomputed from the bound inputs rather than kept at their symbolic extents.
+    model declared, and an input of unknown rank must be named there. Every
+    other free dimension becomes 1, the deployment case for embedded inference.
+    Inferred shapes downstream are dropped so they are recomputed from the
+    bound inputs rather than kept at their symbolic extents.
     Only the dimensions this function chose itself are returned.
     """
     overrides = overrides or {}
@@ -57,8 +58,16 @@ def bind_free_dims(
     for value_info in model.graph.input:
         if value_info.name in initializers:
             continue
-        dims = value_info.type.tensor_type.shape.dim
+        tensor_type = value_info.type.tensor_type
+        dims = tensor_type.shape.dim
         override = overrides.get(value_info.name)
+        if not tensor_type.HasField("shape"):
+            if override is None:
+                raise ValueError(f"Input {value_info.name!r} has unknown rank; give its shape, "
+                                 f"e.g. --input-shape {value_info.name}:1x3x224x224")
+            dims.extend(onnx.TensorShapeProto.Dimension(dim_value=extent) for extent in override)
+            changed = True
+            continue
         if override is not None:
             if len(override) != len(dims):
                 raise ValueError(
