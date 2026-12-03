@@ -32,6 +32,29 @@
     {
       "status": "supported",
       "compiler": {
+        "tag": "v0.15.3",
+        "commit": "959ac0738ae31ecec801eb0205c26d7776ba6320",
+        "emits_schema": 12
+      },
+      "runtime": {
+        "tag": "v0.15.3",
+        "commit": "053efe6663391748ba47bd2bf19eee8fa2ebff7b",
+        "accepts_schemas": [
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12
+        ]
+      }
+    },
+    {
+      "status": "supported",
+      "compiler": {
         "tag": "v0.15.2",
         "commit": "cd24e7ab8670794cee7d2d4dd8d3f558a9f45cf6",
         "emits_schema": 12
