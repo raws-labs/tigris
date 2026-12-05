@@ -205,6 +205,8 @@ REFERENCE_CASES = [
     ("Slice", {}, [_i64([1, 2, 3, 4]), _i64([1]), _i64([2**62])]),
     ("Slice", {}, [_i64([[1, 2], [3, 4]]), _i64([1]), _i64([2]), _i64([-1])]),
     ("Reshape", {}, [_i64([[1, 2], [3, 4]]), _i64([0, -1])]),
+    ("Transpose", {"perm": [1, 0, 2]}, [_f32(np.arange(24).reshape(2, 3, 4))]),
+    ("Transpose", {}, [_i64([[1, 2, 3], [4, 5, 6]])]),
     ("Cast", {"to": TensorProto.FLOAT}, [_i64([2, 3])]), ("Cast", {"to": TensorProto.INT32}, [_f32([2.7, -2.7])]),
     ("Max", {}, [_i64(1), _i64(8), _i64(3)]), ("Min", {}, [_f32([1, 5]), _f32([3, 2])]),
     ("Pow", {}, [_f32([2, 3]), _i64([2, 3])]), ("Sqrt", {}, [_f32([4, 2])]),
@@ -231,6 +233,17 @@ def test_static_value_matches_the_onnx_reference(kind, attrs, values):
 
     assert actual.dtype == expected.dtype and actual.shape == expected.shape
     np.testing.assert_array_equal(actual, expected)
+
+
+def test_a_regrouping_folds_at_any_size_and_arithmetic_only_up_to_a_shape_vector():
+    """A weight regrouped by Slice and Concat folds; arithmetic over it stays an operator."""
+    from tigris.loaders.onnx.shapes import MAX_FOLDED_ELEMENTS, static_value
+
+    weight = np.ones((2, MAX_FOLDED_ELEMENTS), np.float32)
+    values = {"w": weight, "two": _f32(2.0)}
+    concat = static_value("Concat", {"axis": 0}, ["w", "w"], values.get, lambda name: None)
+    assert concat.shape == (4, MAX_FOLDED_ELEMENTS)
+    assert static_value("Mul", {}, ["w", "two"], values.get, lambda name: None) is None
 
 
 @pytest.mark.parametrize("attrs,expected", [({}, [1, 3, 8]), ({"start": -1}, [8]),

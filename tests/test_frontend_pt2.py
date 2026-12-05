@@ -3,6 +3,7 @@
 import importlib
 import json
 import os
+import subprocess
 import sys
 import zipfile
 
@@ -11,6 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from tigris.cli import cli
+from tigris.emitters.binary.defs import OP_TYPE_MAP, TENSOR_FLAG_LINEAR
 from tigris.emitters.binary.reader import read_binary_plan
 from tigris.frontends import pt2
 from tigris.inspection import inspect_file
@@ -186,3 +188,261 @@ def test_a_transformer_encoder_layer_runs_tiled(tmp_path):
         (output,) = session.run({item["name"]: x.numpy().transpose(0, 2, 1).copy()}).values()
     expected = layer(x).detach().numpy()
     np.testing.assert_allclose(output.reshape(1, 16, 8).transpose(0, 2, 1), expected, atol=1e-5)
+
+
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("batch_first", [False, True])
+def test_a_gru_runs_as_torch_computes_it(tmp_path, batch_first):
+    """torch.onnx writes linear_before_reset=1 and reorders the gate weights."""
+    torch = _require("torch")
+    _require("onnxscript")
+    from tigris.runtime import Session
+
+    torch.manual_seed(0)
+
+    class Last(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gru = torch.nn.GRU(6, 10, batch_first=batch_first)
+
+        def forward(self, x):
+            sequence, final = self.gru(x)
+            return sequence, final
+
+    model = Last().eval()
+    x = torch.randn(1, 5, 6) if batch_first else torch.randn(5, 1, 6)
+    program = tmp_path / "gru.pt2"
+    torch.export.save(torch.export.export(model, (x,)), program)
+    plan = tmp_path / "gru.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(program), "-m", "64K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    with Session(plan) as session:
+        (item,) = session.inputs
+        # The runtime stores a rank-3 input channels-last.
+        outputs = session.run({item["name"]: x.numpy().transpose(0, 2, 1).copy()})
+    expected = [value.detach().numpy() for value in model(x)]
+    stored = {t["name"]: t["flags"] for t in read_binary_plan(plan.read_bytes())["tensors"]}
+    for (name, actual), wanted in zip(outputs.items(), expected):
+        if not stored[name] & TENSOR_FLAG_LINEAR:
+            actual = np.moveaxis(actual, -1, 1)
+        np.testing.assert_allclose(actual, wanted, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("batch_first", [False, True])
+def test_an_lstm_runs_as_torch_computes_it(tmp_path, batch_first):
+    """torch.onnx reorders the gate weights into ONNX's i, o, f, c."""
+    torch = _require("torch")
+    _require("onnxscript")
+    from tigris.runtime import Session
+
+    torch.manual_seed(0)
+
+    class Last(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lstm = torch.nn.LSTM(6, 10, batch_first=batch_first)
+
+        def forward(self, x):
+            sequence, (hidden, cell) = self.lstm(x)
+            return sequence, hidden, cell
+
+    model = Last().eval()
+    x = torch.randn(1, 5, 6) if batch_first else torch.randn(5, 1, 6)
+    program = tmp_path / "lstm.pt2"
+    torch.export.save(torch.export.export(model, (x,)), program)
+    plan = tmp_path / "lstm.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(program), "-m", "64K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    with Session(plan) as session:
+        (item,) = session.inputs
+        # The runtime stores a rank-3 input channels-last.
+        outputs = session.run({item["name"]: x.numpy().transpose(0, 2, 1).copy()})
+    expected = [value.detach().numpy() for value in model(x)]
+    stored = {t["name"]: t["flags"] for t in read_binary_plan(plan.read_bytes())["tensors"]}
+    assert len(outputs) == 3
+    for (name, actual), wanted in zip(outputs.items(), expected):
+        if not stored[name] & TENSOR_FLAG_LINEAR:
+            actual = np.moveaxis(actual, -1, 1)
+        np.testing.assert_allclose(actual, wanted, rtol=1e-5, atol=1e-5)
+
+
+
+def _batch_norm_model(torch):
+    """Convolutions and a linear layer each followed by a BatchNorm, whose
+    statistics are set so that the fold moves every weight and bias."""
+    torch.manual_seed(2)
+    nn = torch.nn
+    model = nn.Sequential(
+        nn.Conv2d(3, 8, 3, padding=1), nn.BatchNorm2d(8), nn.ReLU(),
+        nn.Conv2d(8, 8, 3, padding=1, groups=8), nn.BatchNorm2d(8), nn.ReLU(),
+        nn.Conv2d(8, 8, 1, bias=False), nn.BatchNorm2d(8),
+        # Reduces to one pixel, which Flatten reads in either layout.
+        nn.Conv2d(8, 8, 6), nn.Flatten(), nn.Linear(8, 6), nn.BatchNorm1d(6), nn.ReLU(),
+        nn.Linear(6, 4)).eval()
+    for layer in model:
+        if isinstance(layer, (nn.BatchNorm1d, nn.BatchNorm2d)):
+            layer.running_mean.uniform_(-1, 1)
+            layer.running_var.uniform_(0.5, 2)
+            layer.weight.data.uniform_(0.5, 2)
+            layer.bias.data.uniform_(-1, 1)
+    return model
+
+
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("channels_last", [True, False])
+def test_a_program_with_folded_batch_norms_runs_as_executorch_lowers_it(tmp_path, channels_last):
+    """The quantizer folds each BatchNorm into the layer before it. On
+    channels-last inputs, as the guide quantizes, every layer is int8 with an
+    int32 bias; on contiguous inputs it leaves the convolutions out, and the
+    plan keeps them in float32 between a Dequantize and a Quantize as
+    ExecuTorch's Cortex-M lowering does. The reference is that lowering run on
+    its operators' Python implementations; with TIGRIS_PTE_RUNNER, the
+    channels-last program also runs on ExecuTorch's runtime and its output
+    bytes are the plan's."""
+    torch = _require("torch")
+    _require("onnxscript")
+    _require("executorch")
+    from executorch.backends.cortex_m.edge_compile_config import cortex_m_edge_compile_config
+    from executorch.backends.cortex_m.passes.cortex_m_pass_manager import CortexMPassManager
+    from executorch.backends.cortex_m.quantizer.quantizer import CortexMQuantizer
+    from executorch.backends.cortex_m.target_config import CortexM, CortexMTargetConfig
+    from executorch.exir import ExecutorchBackendConfig, to_edge
+    from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+
+    from tigris.runtime import Session
+
+    torch.manual_seed(3)
+    layout = torch.channels_last if channels_last else torch.contiguous_format
+    samples = [torch.randn(1, 3, 6, 6).to(memory_format=layout) for _ in range(8)]
+    graph = torch.export.export(_batch_norm_model(torch), (samples[0],)).module(check_guards=False)
+    graph = prepare_pt2e(graph, CortexMQuantizer())
+    for x in samples:
+        graph(x)
+    path = tmp_path / "bn.pt2"
+    torch.export.save(torch.export.export(convert_pt2e(graph), (samples[0],)), path)
+    plan = tmp_path / "bn.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(path), "-m", "64K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+
+    edge = to_edge(torch.export.load(path), compile_config=cortex_m_edge_compile_config())
+    edge._edge_programs["forward"] = CortexMPassManager(
+        edge.exported_program(), target_config=CortexMTargetConfig(cpu=CortexM.M7)).transform()
+    lowered = edge.exported_program()
+    kernels = {str(node.target) for node in lowered.graph.nodes if node.op == "call_function"}
+    assert any("aten.convolution" in kernel for kernel in kernels) != channels_last
+    ops = [op["op_type"] for op in read_binary_plan(plan.read_bytes())["ops"]]
+    assert (OP_TYPE_MAP["Dequantize"] in ops) != channels_last
+    inputs = [x.numpy().transpose(0, 2, 3, 1).copy() for x in samples]
+    with Session(plan) as session:
+        (item,) = session.inputs
+        outputs = [next(iter(session.run({item["name"]: x}).values())) for x in inputs]
+    for x, actual in zip(samples, outputs):
+        np.testing.assert_array_equal(actual, lowered.module()(x).detach().numpy())
+
+    runner = os.environ.get("TIGRIS_PTE_RUNNER")
+    if channels_last and runner:
+        program = tmp_path / "bn.pte"
+        program.write_bytes(edge.to_executorch(ExecutorchBackendConfig()).buffer)
+        for k, (x, actual) in enumerate(zip(inputs, outputs)):
+            x.tofile(tmp_path / f"{k}.in")
+            subprocess.run([runner, str(program), str(tmp_path / f"{k}.in"),
+                            str(tmp_path / f"{k}.out")], check=True, capture_output=True)
+            assert (tmp_path / f"{k}.out").read_bytes() == actual.tobytes()
+
+
+@pytest.mark.usefixtures("require_host_library")
+def test_a_hard_sigmoid_gate_folds_into_its_quantized_convolution(tmp_path):
+    """The quantizer encodes a Conv followed by Hardsigmoid, a squeeze-excitation
+    gate, at the Hardsigmoid's result only, so its alpha and beta fold into the
+    Conv; the plan holds no HardSigmoid and stays within one output step of
+    the program's own arithmetic."""
+    torch = _require("torch")
+    _require("onnxscript")
+    _require("executorch")
+    from executorch.backends.cortex_m.quantizer.quantizer import CortexMQuantizer
+    from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+
+    from tigris.runtime import Session
+
+    torch.manual_seed(4)
+    nn = torch.nn
+
+    class Gate(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = nn.AdaptiveAvgPool2d(1)
+            self.squeeze = nn.Conv2d(8, 4, 1)
+            self.excite = nn.Conv2d(4, 8, 1)
+
+        def forward(self, x):
+            return nn.functional.hardsigmoid(self.excite(torch.relu(self.squeeze(self.pool(x)))))
+
+    samples = [torch.randn(1, 8, 6, 6) for _ in range(8)]
+    graph = torch.export.export(Gate().eval(), (samples[0],)).module(check_guards=False)
+    graph = prepare_pt2e(graph, CortexMQuantizer())
+    for x in samples:
+        graph(x)
+    path = tmp_path / "gate.pt2"
+    torch.export.save(torch.export.export(convert_pt2e(graph), (samples[0],)), path)
+    plan = tmp_path / "gate.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(path), "-m", "64K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    contents = read_binary_plan(plan.read_bytes())
+    assert OP_TYPE_MAP["HardSigmoid"] not in [op["op_type"] for op in contents["ops"]]
+    output = next(t for t in contents["tensors"] if t["flags"] & 4)
+    step = contents["quant_params"][output["quant_param_idx"]]["scale"]
+    program = torch.export.load(path).module()
+    with Session(plan) as session:
+        (item,) = session.inputs
+        for x in samples:
+            (actual,) = session.run({item["name"]: x.numpy().transpose(0, 2, 3, 1).copy()}).values()
+            expected = program(x).detach().numpy().transpose(0, 2, 3, 1)
+            assert np.abs(actual - expected).max() <= step * 1.001
+
+
+def test_the_clamp_before_a_hard_swish_folds_into_its_quantized_convolution(tmp_path):
+    """The quantizer writes a Conv followed by Hardswish as Conv, a clamp at -3
+    and a quantize, so the Conv result has no encoding of its own; the Conv
+    takes the clamp's encoding and the whole plan runs in int8. A Conv code one
+    step off the program's float rounding moves the Hardswish result by at most
+    the largest step between adjacent entries of its table."""
+    torch = _require("torch")
+    _require("onnxscript")
+    _require("executorch")
+    from executorch.backends.cortex_m.quantizer.quantizer import CortexMQuantizer
+    from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+
+    from tigris.runtime import Session
+
+    torch.manual_seed(5)
+    nn = torch.nn
+    model = nn.Sequential(nn.Conv2d(3, 8, 3, padding=1), nn.BatchNorm2d(8), nn.Hardswish()).eval()
+    samples = [torch.randn(1, 3, 8, 8).to(memory_format=torch.channels_last) for _ in range(8)]
+    graph = torch.export.export(model, (samples[0],)).module(check_guards=False)
+    graph = prepare_pt2e(graph, CortexMQuantizer())
+    for x in samples:
+        graph(x)
+    converted = torch.export.export(convert_pt2e(graph), (samples[0],))
+    assert any(node.target == torch.ops.aten.clamp.default for node in converted.graph.nodes)
+    path = tmp_path / "block.pt2"
+    torch.export.save(converted, path)
+    plan = tmp_path / "block.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(path), "-m", "64K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    contents = read_binary_plan(plan.read_bytes())
+    assert all(t["dtype"] == 3 for t in contents["tensors"])
+    assert OP_TYPE_MAP["Max"] not in [op["op_type"] for op in contents["ops"]]
+    (clamped, swished) = [node.args[1:3] for node in converted.graph.nodes
+                          if node.target == torch.ops.quantized_decomposed.quantize_per_tensor.default][1:3]
+    codes = torch.arange(-128, 128, dtype=torch.float32)
+    table = torch.ops.quantized_decomposed.quantize_per_tensor(
+        nn.functional.hardswish((codes - clamped[1]) * clamped[0]), *swished, -128, 127, torch.int8)
+    tolerance = int(table.int().diff().abs().max()) * swished[0]
+    program = converted.module()
+    with Session(plan) as session:
+        (item,) = session.inputs
+        for x in samples:
+            (actual,) = session.run({item["name"]: x.numpy().transpose(0, 2, 3, 1).copy()}).values()
+            expected = program(x).detach().numpy().transpose(0, 2, 3, 1)
+            assert np.abs(actual - expected).max() <= tolerance * 1.001

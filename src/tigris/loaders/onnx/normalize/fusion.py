@@ -4,9 +4,12 @@ from dataclasses import replace
 
 import numpy as np
 
+from tigris.frontends.qdq import quantize_int8
 from tigris.graph.ir import AnalyzedGraph, OpNode, QuantParam, TensorInfo
 from tigris.loaders.onnx.normalize.common import _forget_unread, _fresh_name, _own_constant, _Uses
-from tigris.loaders.onnx.normalize.quantization import _fold_bn_into_quantized_conv
+from tigris.loaders.onnx.normalize.quantization import (
+    _fold_affine_into_quantized_conv, _fold_bn_into_quantized_conv
+)
 
 
 def _split_axis_before_reshape(
@@ -495,6 +498,96 @@ def _fold_bn(ag: AnalyzedGraph) -> AnalyzedGraph:
         ag.ops = [op for i, op in enumerate(ag.ops) if i not in removed]
         _forget_unread(ag, folded_parameters)
 
+    return ag
+
+
+def _fold_hard_sigmoid_into_quantized_conv(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Fold the alpha and beta of a HardSigmoid into the quantized Conv it reads.
+
+    A quantizer that treats Conv -> HardSigmoid as one pattern encodes only
+    the HardSigmoid's result, so the Conv result has no encoding of its own.
+    HardSigmoid is max(0, min(1, alpha * x + beta)): the affine part moves into
+    the Conv, which then writes the HardSigmoid's encoding, and a HardSigmoid
+    with alpha 1 and beta 0 stays as the clamp. The clamp goes too when that
+    encoding holds 0 at its lowest code and 1 at or above its highest, where
+    int8 saturation clamps alike.
+    """
+    uses = _Uses(ag)
+    removed: set[int] = set()
+    for i, op in enumerate(ag.ops):
+        if op.op_type != "HardSigmoid":
+            continue
+        source, result = op.inputs[0], ag.tensors.get(op.outputs[0])
+        producer = uses.producer(source)
+        if (producer is None or producer.op_type != "Conv" or uses.sole_reader(source) is None
+                or ag.tensors[source].quant is not None
+                or result is None or result.quant is None or result.quant.scale.size != 1):
+            continue
+        if not _fold_affine_into_quantized_conv(
+                ag, producer, op.attrs.get("alpha", 0.2), op.attrs.get("beta", 0.5), uses.reads):
+            continue
+        scale, zero_point = np.float32(result.quant.scale[0]), int(result.quant.zero_point[0])
+        if zero_point == -128 and np.rint(np.float32(1.0) / scale) + zero_point >= 127:
+            producer.outputs = [op.outputs[0]]
+            del ag.tensors[source]
+            removed.add(i)
+        else:
+            ag.tensors[source].dtype = result.dtype
+            ag.tensors[source].quant = result.quant
+            op.attrs = {**op.attrs, "alpha": 1.0, "beta": 0.0}
+    if removed:
+        ag.ops = [op for i, op in enumerate(ag.ops) if i not in removed]
+    return ag
+
+
+def _fold_clamp_into_quantized_producer(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Give a quantized Conv or Gemm the encoding of the Max or Min that bounds it.
+
+    A quantizer that treats Conv -> clamp as one pattern encodes only the
+    clamp's result, as for the clamp at -3 written before a HardSwish.
+    Quantization is monotone, so it commutes with the clamp: the producer
+    writes the clamp's encoding and the clamp runs in int8 on its bound at that
+    encoding. The clamp goes when the bound lands on the encoding's end code,
+    where int8 saturation clamps alike.
+    """
+    uses = _Uses(ag)
+    removed: set[int] = set()
+    for i, op in enumerate(ag.ops):
+        if op.op_type not in ("Max", "Min") or len(op.inputs) != 2 or len(op.outputs) != 1:
+            continue
+        constants = [n for n in op.inputs if n in ag.weight_data]
+        if len(constants) != 1:
+            continue
+        bound_name = constants[0]
+        source = next(n for n in op.inputs if n != bound_name)
+        bound = np.asarray(ag.weight_data[bound_name])
+        producer = uses.producer(source)
+        result = ag.tensors.get(op.outputs[0])
+        if (bound.dtype.kind != "f" or bound.size != 1 or not np.isfinite(bound).all()
+                or producer is None or producer.op_type not in ("Conv", "Gemm")
+                or uses.sole_reader(source) is None or source not in ag.tensors
+                or ag.tensors[source].quant is not None
+                or ag.tensors.get(producer.inputs[0]) is None
+                or ag.tensors[producer.inputs[0]].quant is None
+                or result is None or result.dtype != 3 or result.quant is None
+                or result.quant.scale.size != 1):
+            continue
+        code = int(quantize_int8(bound.reshape(-1), result.quant.scale[0],
+                                 result.quant.zero_point[0], ag.quantize_ties_even)[0])
+        if code == (-128 if op.op_type == "Max" else 127):
+            producer.outputs = [op.outputs[0]]
+            del ag.tensors[source]
+            removed.add(i)
+            continue
+        ag.tensors[source].dtype = result.dtype
+        ag.tensors[source].quant = result.quant
+        encoded = _fresh_name(ag, f"{bound_name}_int8")
+        ag.tensors[encoded] = replace(ag.tensors[bound_name], name=encoded, dtype=result.dtype,
+                                      quant=result.quant)
+        ag.weight_data[encoded] = np.full(bound.shape, code, dtype=np.int8)
+        op.inputs = [encoded if n == bound_name else n for n in op.inputs]
+    if removed:
+        ag.ops = [op for i, op in enumerate(ag.ops) if i not in removed]
     return ag
 
 

@@ -45,9 +45,11 @@ def _normalize_movement(ag: AnalyzedGraph) -> AnalyzedGraph:
         if (source.is_constant and op.op_type not in _GATHER_OPS) or not 1 <= rank <= 6 or any(d <= 0 for d in shape):
             raise ValueError(f"{op.op_type} requires a nonempty data tensor of rank 1 through 6")
         output = ag.tensors[op.outputs[0]]
-        if source.dtype != output.dtype or source.dtype not in {1, 3}:
+        if source.dtype not in {1, 3} or output.dtype not in {1, 3}:
             raise ValueError(f"{op.op_type} requires matching float32 or int8 data")
-        if source.dtype == 3 and (source.quant is None or output.quant is None
+        # Data a QDQ fold encodes on one side only would be a conversion no
+        # movement operator makes; the plan's dtype check refuses it by name.
+        if source.dtype == output.dtype == 3 and (source.quant is None or output.quant is None
                 or source.quant.scale.size != 1 or source.quant.zero_point.size != 1
                 or not source.quant.same_scale_and_zero_point(output.quant)):
             raise ValueError(f"{op.op_type} requires identical per-tensor quantization")

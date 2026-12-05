@@ -62,6 +62,8 @@ from .defs import (
     OP_ATTR_CONSTANTS,
     OP_ATTR_SVDF,
     OP_ATTR_LSTM,
+    OP_ATTR_GRU,
+    OP_ATTR_HARD_SIGMOID,
     OP_ATTR_DETECTION,
     OP_ATTR_SUBGRAPHS,
     OP_ATTR_ALPHA,
@@ -918,6 +920,14 @@ def _op_attribute_records(
         if op.op_type == "Lstm":
             records.append((op_index, OP_ATTR_LSTM, _lstm_payload(ag, op)))
             continue
+        if op.op_type == "Gru":
+            records.append((op_index, OP_ATTR_GRU, struct.pack(
+                "<2i", int(op.attrs["time_major"]), int(op.attrs["linear_before_reset"]))))
+            continue
+        if op.op_type == "HardSigmoid":
+            records.append((op_index, OP_ATTR_HARD_SIGMOID, struct.pack(
+                "<2f", float(op.attrs.get("alpha", 0.2)), float(op.attrs.get("beta", 0.5)))))
+            continue
         if op.op_type == "DetectionPostProcess":
             a = op.attrs
             records.append((op_index, OP_ATTR_DETECTION, struct.pack(
@@ -1061,7 +1071,7 @@ def _build_op_attributes(records: list[tuple[int, int, bytes]]) -> bytes:
 
 
 # Operators whose constants are listed by OP_ATTR_CONSTANTS, not weight and bias.
-_MANY_CONSTANTS = {"Svdf", "Lstm", "DetectionPostProcess"}
+_MANY_CONSTANTS = {"Svdf", "Lstm", "Gru", "DetectionPostProcess"}
 
 
 def _operator_weights(

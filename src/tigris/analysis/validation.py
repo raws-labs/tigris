@@ -177,7 +177,9 @@ def validate_operator_support(ag: AnalyzedGraph) -> OperatorSupportValidation:
     for op in ag.ops:
         contract = OPERATOR_CONTRACT.get(op.op_type)
         if contract is None:
-            issues.append(UnsupportedOperatorIssue(op_name=op.name, op_type=op.op_type))
+            # A recurrent layer the lowering cannot restate keeps its ONNX form and says why.
+            issues.append(UnsupportedOperatorIssue(op_name=op.name, op_type=op.op_type,
+                                                   reason=op.attrs.get("recurrent_error", "")))
             continue
 
         if not contract.backends and not contract.executor:
@@ -229,7 +231,7 @@ def validate_operator_support(ag: AnalyzedGraph) -> OperatorSupportValidation:
         elementwise_unary = {
             "Abs", "Rsqrt", "Neg", "Exp", "Log", "Sqrt", "Square",
             "Floor", "Ceil", "Round", "Sin", "Cos",
-            "LeakyRelu", "Elu", "LogSoftmax", "L2Normalization", "Gelu",
+            "LeakyRelu", "Elu", "LogSoftmax", "L2Normalization", "Gelu", "HardSigmoid",
         }
         elementwise_binary = {"Div", "SquaredDifference", "Max", "Min", "FloorDiv", "FloorMod", "PRelu"}
         constant_operand = (

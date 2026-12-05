@@ -9,8 +9,9 @@ from tigris.loaders.onnx.normalize.attributes import (
     _validate_transposes
 )
 from tigris.loaders.onnx.normalize.fusion import (
-    _absorb_activations, _fold_bn, _fold_channel_bias_add, _fold_elementwise_patterns, _fold_gelu,
-    _fold_pad_into_conv, _fold_split_into_its_weight
+    _absorb_activations, _fold_bn, _fold_channel_bias_add, _fold_clamp_into_quantized_producer,
+    _fold_elementwise_patterns, _fold_gelu, _fold_hard_sigmoid_into_quantized_conv, _fold_pad_into_conv,
+    _fold_split_into_its_weight
 )
 from tigris.loaders.onnx.normalize.layout import (
     _align_state_layouts, _assign_tensor_layouts, _gather_one_index_to_split, _lower_linear_matmul,
@@ -19,9 +20,10 @@ from tigris.loaders.onnx.normalize.layout import (
 from tigris.loaders.onnx.normalize.movement import _narrow_index_casts, _normalize_movement
 from tigris.loaders.onnx.normalize.outputs import _restore_output_names
 from tigris.loaders.onnx.normalize.quantization import (
-    _fold_qdq, _quantize_float_biases, _quantize_inputs_first, _quantize_uniform_constants,
+    _fold_qdq, _quantize_float_biases, _quantize_before_layout_steps, _quantize_uniform_constants,
     _transpose_quantized_weights
 )
+from tigris.loaders.onnx.normalize.recurrent import _lower_recurrent
 from tigris.loaders.onnx.normalize.relabels import (
     _clip_to_relu6, _fold_div_constant_to_mul, _fold_float_square,
     _fold_gemm_scalars, _fold_sub_constant_to_add, _lower_legacy_softmax, _reduce_mean_to_gap,
@@ -49,9 +51,11 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _drop_inference_identities(ag)
     ag = _lower_legacy_softmax(ag)
     ag = _fold_static_subgraphs(ag)
+    # After the fold, which makes the exporter's reordered gate weights constants.
+    ag = _lower_recurrent(ag)
     ag = _fold_gelu(ag)
     ag = _fold_elementwise_patterns(ag)
-    ag = _quantize_inputs_first(ag)
+    ag = _quantize_before_layout_steps(ag)
     ag = _transpose_quantized_weights(ag)
     ag = _fold_qdq(ag, subgraph)
     ag = _quantize_float_biases(ag)
@@ -59,6 +63,8 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _fold_gemm_scalars(ag)
     ag = _relabel_matmul_to_gemm(ag, transposed)
     ag = _fold_bn(ag)
+    ag = _fold_hard_sigmoid_into_quantized_conv(ag)
+    ag = _fold_clamp_into_quantized_producer(ag)
     ag = _standalone_bn_as_affine(ag)
     ag = _fold_sub_constant_to_add(ag)
     ag = _fold_div_constant_to_mul(ag)

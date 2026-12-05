@@ -153,20 +153,26 @@ def _quantize_float_biases(ag: AnalyzedGraph) -> AnalyzedGraph:
 _LAYOUT_OPS = frozenset({"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze"})
 
 
-def _quantize_inputs_first(ag: AnalyzedGraph) -> AnalyzedGraph:
-    """Quantize a float model input before the layout steps that lead to its
-    first QuantizeLinear.
+def _quantize_before_layout_steps(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Quantize a float model input, or the unencoded result of an operator
+    with an int8 kernel, before the layout steps that lead to its first
+    QuantizeLinear.
 
     Exporters put a Transpose or Reshape on the float input and quantize its
-    result, so the layout step reads float32 and writes int8. Per-tensor
-    quantization commutes with moving elements, so a QuantizeLinear and
-    DequantizeLinear with the same parameters on the input and after each
-    intermediate step give the same values, and the fold turns the input into
-    an int8 boundary and every step into an int8 one.
+    result, and a quantizer that leaves an operator out, as ONNX Runtime's does
+    a ReduceMean before a Reshape, encodes only the Reshape's result; either
+    way the layout step reads float32 and writes int8. Per-tensor quantization
+    commutes with moving elements, so a QuantizeLinear and DequantizeLinear
+    with the same parameters on the value and after each intermediate step
+    give the same values, and the fold turns the value into an int8 one and
+    every step into an int8 one.
     """
     uses = _Uses(ag)
     inserted: dict[int, list[OpNode]] = {}
-    for name in ag.model_inputs:
+    integer = effective_operators("s8_ref") - _TYPED_OPS
+    results = [op.outputs[0] for op in ag.ops
+               if op.op_type in integer and len(op.outputs) == 1 and op.outputs[0] in ag.tensors]
+    for name in [*ag.model_inputs, *results]:
         info = ag.tensors.get(name)
         if info is None or info.dtype != 1 or name in ag.model_outputs:
             continue
@@ -215,6 +221,7 @@ def _quantize_inputs_first(ag: AnalyzedGraph) -> AnalyzedGraph:
 _QDQ_TYPES = frozenset({"QuantizeLinear", "DequantizeLinear"})
 _BINARY_OPS = frozenset({"Add", "Sub", "Mul", "Div", "PRelu", "Max", "Min",
                          "SquaredDifference", "FloorDiv", "FloorMod"})
+_PRODUCT_OPS = frozenset({"Conv", "ConvTranspose", "Gemm", "MatMul"})
 _TYPED_OPS = frozenset({"ArgMax", "ArgMin", "Cast", "DetectionPostProcess", "If", "While",
                         "Quantize", "Dequantize", "Svdf", "Lstm"})
 
@@ -348,15 +355,20 @@ def _from_activation_dequantize(ag: AnalyzedGraph, uses: _Uses, op: OpNode) -> b
 def _float_constant_boundary(
     ag: AnalyzedGraph, uses: _Uses, op: OpNode, float_required: set[int],
 ) -> bool:
-    """Whether ``op``, a binary operator over a dequantized activation and a
-    float32 constant, retains its float arithmetic.
+    """Whether ``op``, a product with a float32 weight or a binary operator over
+    a dequantized activation and a float32 constant, retains its float
+    arithmetic.
 
-    It does when its result is required in float, or when it is not an Add or
-    Mul, or a Sub or Div by a constant on the right, over one constant holding
-    a single finite value (for Div, a finite reciprocal).
+    A product does: its weight states no scale, as in a convolution the
+    quantizer left out. A binary operator does when its result is required in
+    float, or when it is not an Add or Mul, or a Sub or Div by a constant on
+    the right, over one constant holding a single finite value (for Div, a
+    finite reciprocal).
     """
     constants = [n for n in op.inputs if n in ag.weight_data
                  and ag.weight_data[n].dtype == np.float32]
+    if op.op_type in _PRODUCT_OPS and any(n in constants for n in op.inputs[:2]):
+        return True
     if op.op_type not in _BINARY_OPS or not constants or not _from_activation_dequantize(ag, uses, op):
         return False
     if any(uses.producers.get(n) in float_required for n in op.outputs):
@@ -675,7 +687,15 @@ def _fold_activation_pairs(ag: AnalyzedGraph, fold: _QdqFold) -> list[tuple[int,
 
 def _fold_bn_into_quantized_conv(ag: AnalyzedGraph, conv_op: OpNode, gamma, beta,
                                  mean, var, eps: float, reads: Counter) -> bool:
-    """Fold y = a * x + c, the BN after a quantized Conv, into the Conv.
+    """Fold the BN after a quantized Conv into the Conv, as y = a * x + c."""
+    a = np.asarray(gamma, np.float64) / np.sqrt(np.asarray(var, np.float64) + eps)
+    c = np.asarray(beta, np.float64) - np.asarray(mean, np.float64) * a
+    return _fold_affine_into_quantized_conv(ag, conv_op, a, c, reads)
+
+
+def _fold_affine_into_quantized_conv(ag: AnalyzedGraph, conv_op: OpNode, a, c,
+                                     reads: Counter) -> bool:
+    """Fold y = a * x + c, per output channel or for all, into a quantized Conv.
 
     The Conv output is s_in * s_w[k] * (acc + bias[k]) per output channel k, so
     a moves into the weight scale and c into the int32 bias at the new
@@ -692,11 +712,14 @@ def _fold_bn_into_quantized_conv(ag: AnalyzedGraph, conv_op: OpNode, gamma, beta
             or x_info.quant.scale.size != 1):
         return False
     channels = weights.shape[0]
-    a = (np.asarray(gamma, np.float64) / np.sqrt(np.asarray(var, np.float64) + eps)).reshape(-1)
-    c = (np.asarray(beta, np.float64) - np.asarray(mean, np.float64) * a).reshape(-1)
+    a = np.asarray(a, np.float64).reshape(-1)
+    c = np.asarray(c, np.float64).reshape(-1)
+    if a.size not in (1, channels) or c.size not in (1, channels):
+        return False
+    a, c = np.broadcast_to(a, (channels,)), np.broadcast_to(c, (channels,))
     w_scale = np.broadcast_to(np.asarray(w_info.quant.scale, np.float64), (channels,))
     w_zero = np.broadcast_to(np.asarray(w_info.quant.zero_point), (channels,))
-    if a.size != channels or np.any(w_zero != 0) or np.any(a == 0):
+    if np.any(w_zero != 0) or np.any(a == 0):
         return False
     negative = a < 0
     if np.any(weights[negative] == -128):

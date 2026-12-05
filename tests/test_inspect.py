@@ -6,10 +6,11 @@ import struct
 import sys
 from pathlib import Path
 
+import numpy as np
 import onnx
 import pytest
 from click.testing import CliRunner
-from onnx import TensorProto, helper
+from onnx import TensorProto, helper, numpy_helper
 
 from tigris import TILE_AXIS_HW
 from tigris.cli import cli
@@ -188,6 +189,23 @@ def test_every_attribute_kind_is_named_and_decoded(tmp_path):
         path.write_bytes(emit_binary_bytes(plan_model(str(TFLITE_OPS / f"{name}.tflite"), ("256K",))))
         for op in inspect_file(path)["plan"]["ops"]:
             attributes.update((attr["type"], attr["values"]) for attr in op["attributes"])
+    # GRU comes from ONNX: a batch-first one that applies the reset after its product.
+    weights = [numpy_helper.from_array(np.full(shape, 0.1, np.float32), name)
+               for name, shape in (("W", (1, 6, 3)), ("R", (1, 6, 2)))]
+    source = save_onnx(tmp_path, "gru", [helper.make_node(
+        "GRU", ["x", "W", "R"], ["", "h"], hidden_size=2, layout=1, linear_before_reset=1)],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4, 3])],
+        [helper.make_tensor_value_info("h", TensorProto.FLOAT, [2, 1, 2])], weights, opset=14)
+    (tmp_path / "gru.tgrs").write_bytes(emit_binary_bytes(plan_model(str(source), ("256K",))))
+    for op in inspect_file(tmp_path / "gru.tgrs")["plan"]["ops"]:
+        attributes.update((attr["type"], attr["values"]) for attr in op["attributes"])
+    source = save_onnx(tmp_path, "hard_sigmoid", [helper.make_node(
+        "HardSigmoid", ["x"], ["y"], alpha=0.25)],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 8])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 8])])
+    (tmp_path / "hard_sigmoid.tgrs").write_bytes(emit_binary_bytes(plan_model(str(source), ("256K",))))
+    for op in inspect_file(tmp_path / "hard_sigmoid.tgrs")["plan"]["ops"]:
+        attributes.update((attr["type"], attr["values"]) for attr in op["attributes"])
     assert not [kind for kind in attributes if kind.startswith("unknown")]
     assert {name for name, _, _ in defs.OP_ATTR_KINDS.values()} == attributes.keys() | {
         "epsilon", "alpha", "clip_bounds", "pads", "binary_requant", "pool_rounding", "resize_scales"}
@@ -201,6 +219,10 @@ def test_every_attribute_kind_is_named_and_decoded(tmp_path):
     assert attributes["subgraphs"] == [1, 2]
     assert attributes["gelu_approximate"] == [1]
     assert attributes["table_shape"] == [32, 16]
+    # Gru: int32 time_major, then int32 linear_before_reset.
+    assert attributes["gru"] == [0, 1]
+    # HardSigmoid: float32 alpha, then beta, ONNX's 0.5 when absent.
+    assert attributes["hard_sigmoid"] == [0.25, 0.5]
 
 
 def test_compressed_metadata_without_decompression(linear_3op_path, tmp_path, monkeypatch):

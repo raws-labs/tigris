@@ -151,7 +151,8 @@ OPERATOR_CONSTRAINTS: dict[str, tuple[str, ...]] = {
     "Quantize": ("float32, or int8 in another encoding, to a per-tensor int8 encoding; float32 is divided by the scale in float32 and rounded as the plan states, ties to even from ONNX and away from zero from TFLite; float32 only where an int8 plan keeps a control-flow boundary in float32; pointwise",),
     "Dequantize": ("a per-tensor int8 encoding to float32 as TFLite Micro's DEQUANTIZE; only where an int8 plan keeps a control-flow boundary in float32; pointwise",),
     "DetectionPostProcess": ("SSD center-size box decoding and fast or regular non-max suppression as TFLite Micro runs them; float32 anchors; int8 or float32 encodings and scores; float32 results no operator reads; one class per detection in the fast form; untiled",),
-    "Lstm": ("hidden and cell state kept between runs; every gate, no peepholes, projection or layer normalization; tanh cell activation; int8 with an int16 cell state; untiled",),
+    "Lstm": ("hidden and cell state kept between runs, or for a forward ONNX LSTM started each run from constant initial states; every gate, no peepholes, projection or layer normalization; tanh cell activation; int8 with an int16 cell state, the ONNX form float32 only; untiled",),
+    "Gru": ("forward GRU with Sigmoid and Tanh gates, linear_before_reset 0 or 1, sequence first or batch first; constant weights, biases and initial hidden state; full-length sequences; float32; bands along the batch",),
     "ReduceSum": ("one axis of a rank-3 tensor; independent height or row bands; int8 rejects reference arithmetic overflow",),
     "Gather": ("constant or runtime int32 indices; independent bands with constant indices; identical int8 quantization",),
     "GatherND": ("constant or runtime int32 indices; independent bands with constant indices; identical int8 quantization",),
@@ -191,6 +192,7 @@ OPERATOR_CONSTRAINTS: dict[str, tuple[str, ...]] = {
     "Sigmoid": ("rank-3 pointwise length tiling on serialized axis 1",),
     "Tanh": ("rank-3 pointwise length tiling on serialized axis 1",),
     "HardSwish": ("rank-3 pointwise length tiling on serialized axis 1",),
+    "HardSigmoid": ("alpha and beta as ONNX defines them; int8 per-tensor, each code dequantized, mapped in float32 and quantized as the plan states; pointwise",),
     "Abs": ("int8 requantization must stay within the 32-bit reference arithmetic domain",),
     "Rsqrt": ("int8 requires nonnegative centered inputs and reference shifts in range",),
     "Div": (

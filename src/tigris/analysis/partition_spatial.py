@@ -658,7 +658,7 @@ def _independent_band(ag: AnalyzedGraph, op: OpNode, row_tiled: bool = True,
             if any(a not in (1, b) for a, b in zip(other, shape)):
                 return False
         return True
-    if op.op_type in {"Svdf", "Lstm"}:
+    if op.op_type in {"Svdf", "Lstm", "Gru"}:
         views = [_batch_view(ag.tensors[n], op.attrs.get("time_major", False))
                  for n in [*op.inputs, *op.outputs] if not ag.tensors[n].is_constant]
         return (leading and bool(views) and all(v is not None for v in views)
@@ -795,7 +795,7 @@ def _independent_mode(ag: AnalyzedGraph, op: OpNode) -> int:
 
 def _band_mode(op: OpNode, mode: int) -> int:
     """The tile record's band mode for an `_independent_mode` result."""
-    if op.op_type in {"Svdf", "Lstm"}:
+    if op.op_type in {"Svdf", "Lstm", "Gru"}:
         return TILE_BAND_MODE_TIME_MAJOR_BATCH if op.attrs.get("time_major", False) else TILE_BAND_MODE_BATCH
     if mode == 1:
         return TILE_BAND_MODE_LEADING
@@ -830,7 +830,7 @@ def _leading_band_axis(ag: AnalyzedGraph, op: OpNode, mode: int) -> int:
     """
     source = next(ag.tensors[n] for n in op.inputs if n and not ag.tensors[n].is_constant)
     shape = serialized_shape(source.shape, source.layout)
-    if op.op_type in {"Svdf", "Lstm"}:
+    if op.op_type in {"Svdf", "Lstm", "Gru"}:
         return int(bool(op.attrs.get("time_major", False)) and len(shape) == 3)
     if mode == 1:
         return next((i for i in range(len(shape) - 1) if shape[i] != 1), len(shape) - 1)
@@ -1643,7 +1643,7 @@ def _assign_tile_plans(ag: AnalyzedGraph) -> AnalyzedGraph:
             op = stage_ops[0]
             mode = _independent_mode(ag, op)
             view = (lambda info: _batch_view(info, op.attrs.get("time_major", False))) \
-                if op.op_type in {"Svdf", "Lstm"} else \
+                if op.op_type in {"Svdf", "Lstm", "Gru"} else \
                 (lambda info: _leading_view(info, mode == 2, mode - 3 if mode >= 3 else None))
             stage.tile_plan = _banded(_solve_row_tile(
                 ag, stage, stage_ops, budget, view, independent=True,
