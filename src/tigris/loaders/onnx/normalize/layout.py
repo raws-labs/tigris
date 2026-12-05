@@ -39,6 +39,7 @@ _SPATIAL_LAYOUT_OPS = frozenset({
 _LINEAR_LAYOUT_OPS = frozenset({
     "MatMul",
     "Lstm",
+    "Gru",
 })
 
 

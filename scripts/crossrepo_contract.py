@@ -1599,6 +1599,33 @@ def _assert_runtime_rejects_incompatible_plan(
     print("PASS incompatible_plan_rejection")
 
 
+def _gru_cases() -> list[ContractCase]:
+    """Float GRUs of both reset orders, hidden wider and narrower than the
+    features, with and without bias and initial state, sequence or batch first."""
+    return [
+        models._gru_case("gru", linear_before_reset=1),
+        models._gru_case("gru_reset_first", linear_before_reset=0, steps=3, features=6, hidden=4,
+                         final=False, bias=False, initial=False),
+        models._gru_case("gru_batch_first", linear_before_reset=1, layout=1, features=8,
+                         sequence=False),
+        models._gru_case("gru_batch_first_reset_first", linear_before_reset=0, layout=1, steps=3,
+                         features=7, hidden=3),
+    ]
+
+
+def _onnx_lstm_cases() -> list[ContractCase]:
+    """Float ONNX LSTMs with and without initial states, hidden wider and
+    narrower than the features, sequence or batch first, reading each result."""
+    return [
+        models._onnx_lstm_case("onnx_lstm"),
+        models._onnx_lstm_case("onnx_lstm_from_zero", steps=3, features=6, hidden=4,
+                               results=("y_h",), initial=False),
+        # One batch row of each operand fits the 256 B band budget.
+        models._onnx_lstm_case("onnx_lstm_batch_first", layout=1, steps=3, features=6,
+                               results=("y", "y_c")),
+    ]
+
+
 def _run_gate(runtime: Path, work_dir: Path) -> None:
     cases = [
         *[reduction._nonadjacent_mean_case(s) for s in ("tokens", "keep", "image", "negative")],
@@ -1687,6 +1714,16 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
         convolution._inferred_kernel_chain_case(quantized=True),
         elementwise._hardswish_case(quantized=False),
         elementwise._hardswish_case(quantized=True),
+        elementwise._hard_sigmoid_case(None),
+        elementwise._hard_sigmoid_case(1.0 / 6.0),
+        qdq._qdq_hard_sigmoid_case("default", None, None, (0.05, 3), (1.0 / 255.0, -128)),
+        qdq._qdq_hard_sigmoid_case("torch", 1.0 / 6.0, 0.5, (0.04, -7), (0.005, -100)),
+        # Every odd input code lands on a tie between two output codes.
+        qdq._qdq_hard_sigmoid_case("ties", 0.5, 0.5, (0.25, 0), (0.25, 0)),
+        qdq._qdq_conv_hard_sigmoid_case(clamped=False),
+        qdq._qdq_conv_hard_sigmoid_case(clamped=True),
+        models._mobilenet_v3_block_case(quantized=False),
+        models._mobilenet_v3_block_case(quantized=True),
         elementwise._constant_operand_case(op_type="Add", quantized=True, extent="channels", first=False),
         elementwise._constant_operand_case(op_type="Sub", quantized=True, extent="scalar", first=True),
         elementwise._constant_operand_case(op_type="Mul", quantized=True, extent="full", first=False),
@@ -1867,6 +1904,8 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
         tiling_2d._convtranspose_2d_partial_edge_case(),
         models._svdf_case(),
         models._lstm_case(),
+        *_gru_cases(),
+        *_onnx_lstm_cases(),
         *[replace(case, name=case.name + "_lz4", compression="lz4", exact_uncompressed=True)
           for case in (models._svdf_case(), models._lstm_case())],
         # One operator per stage, so the SVDF reads its constants from the second stage's block.
@@ -1905,7 +1944,7 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
     cases.extend(movement._leading_index_case(kind, q)
                  for q in (False, True) for kind in ("GatherND", "EmbeddingLookup"))
     tight_cases = [
-        models._svdf_case(), models._lstm_case(),
+        models._svdf_case(), models._lstm_case(), *_gru_cases(), *_onnx_lstm_cases(),
         movement._channel_split_case(quantized=True),
         movement._inner_axis_concat_case(axis=2, quantized=True),
         movement._inner_axis_concat_case(axis=3, quantized=True),
@@ -1916,7 +1955,8 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
     ]
     cases.extend(replace(case, name=case.name + "_bands", mem_budget="256",
                          slow_budget="64K", expect_tiled=True, exact_untiled=True,
-                         tiled_operators=tuple(k for k in case.expected_operators if k not in {"Conv", "Mul", "Transpose"}))
+                         tiled_operators=tuple(k for k in case.expected_operators
+                                               if k not in {"Conv", "Mul", "Transpose", "Reshape"}))
                  for case in tight_cases)
     cases.extend(reduction._arg_case(kind, 2, q, False, tiled=True, leading=True)
                  for q in (False, True) for kind in ("ArgMax", "ArgMin"))

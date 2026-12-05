@@ -1130,7 +1130,7 @@
     },
     {
       "constraints": [
-        "hidden and cell state kept between runs; every gate, no peepholes, projection or layer normalization; tanh cell activation; int8 with an int16 cell state; untiled"
+        "hidden and cell state kept between runs, or for a forward ONNX LSTM started each run from constant initial states; every gate, no peepholes, projection or layer normalization; tanh cell activation; int8 with an int16 cell state, the ONNX form float32 only; untiled"
       ],
       "opcode": 86,
       "operator": "Lstm",
@@ -1209,6 +1209,32 @@
     {
       "opcode": 92,
       "operator": "Gelu",
+      "routes": {
+        "cmsis-nn": "fallback:s8_ref",
+        "esp-nn": "fallback:s8_ref",
+        "reference": "native",
+        "s8_ref": "native"
+      }
+    },
+    {
+      "constraints": [
+        "forward GRU with Sigmoid and Tanh gates, linear_before_reset 0 or 1, sequence first or batch first; constant weights, biases and initial hidden state; full-length sequences; float32; bands along the batch"
+      ],
+      "opcode": 93,
+      "operator": "Gru",
+      "routes": {
+        "cmsis-nn": "unsupported",
+        "esp-nn": "unsupported",
+        "reference": "native",
+        "s8_ref": "unsupported"
+      }
+    },
+    {
+      "constraints": [
+        "alpha and beta as ONNX defines them; int8 per-tensor, each code dequantized, mapped in float32 and quantized as the plan states; pointwise"
+      ],
+      "opcode": 94,
+      "operator": "HardSigmoid",
       "routes": {
         "cmsis-nn": "fallback:s8_ref",
         "esp-nn": "fallback:s8_ref",

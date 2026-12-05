@@ -89,6 +89,8 @@ OP_ATTR_DETECTION = 18  # uint16 max detections, detections per class, classes; 
 
 OP_ATTR_GELU_APPROXIMATE = 19  # uint8[1], exact (0) or tanh approximation (1)
 OP_ATTR_TABLE_SHAPE = 20  # int32 extents of a constant Gather data operand
+OP_ATTR_GRU = 21  # int32 time_major (0 or 1), int32 linear_before_reset (0 or 1)
+OP_ATTR_HARD_SIGMOID = 22  # float32 alpha, then beta
 
 # Each kind's name and payload layout: struct codes for a fixed head, then one
 # code repeated to the end of the payload.
@@ -113,6 +115,8 @@ OP_ATTR_KINDS = {
     OP_ATTR_DETECTION: ("detection", "3H2B", "f"),
     OP_ATTR_GELU_APPROXIMATE: ("gelu_approximate", "", "B"),
     OP_ATTR_TABLE_SHAPE: ("table_shape", "", "i"),
+    OP_ATTR_GRU: ("gru", "", "i"),
+    OP_ATTR_HARD_SIGMOID: ("hard_sigmoid", "", "f"),
 }
 
 # Compression types

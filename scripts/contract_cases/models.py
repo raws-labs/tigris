@@ -196,6 +196,112 @@ def _lstm_case() -> ContractCase:
                         expected_operators=("Transpose", "Lstm", "Transpose"))
 
 
+def _gru_case(name: str, *, linear_before_reset: int, layout: int = 0, batch: int = 2,
+              steps: int = 4, features: int = 3, hidden: int = 5, sequence: bool = True,
+              final: bool = True, bias: bool = True, initial: bool = True) -> ContractCase:
+    """An ONNX GRU, forward with its default gates, against ONNX Runtime's.
+    ONNX Runtime runs the time-major layout only, so its reference for
+    ``layout`` 1 transposes around a layout-0 GRU."""
+    rng = np.random.default_rng(93 + 2 * linear_before_reset + layout)
+    w = rng.normal(0.0, 0.5, (1, 3 * hidden, features)).astype(np.float32)
+    r = rng.normal(0.0, 0.5, (1, 3 * hidden, hidden)).astype(np.float32)
+    b = rng.normal(0.0, 0.3, (1, 6 * hidden)).astype(np.float32)
+    h0 = rng.uniform(-1.0, 1.0, (1, batch, hidden)).astype(np.float32)
+    time_major = layout == 0
+    shape_x = [steps, batch, features] if time_major else [batch, steps, features]
+    x = rng.uniform(-2.0, 2.0, shape_x).astype(np.float32)
+    shape_y = [steps, 1, batch, hidden] if time_major else [batch, steps, 1, hidden]
+    shape_h = [1, batch, hidden] if time_major else [batch, 1, hidden]
+    constants = [numpy_helper.from_array(w, "W"), numpy_helper.from_array(r, "R")]
+    operands = ["x", "W", "R", "B" if bias else "", "", "initial_h" if initial else ""]
+    if bias:
+        constants.append(numpy_helper.from_array(b, "B"))
+    results = ["y" if sequence else "", "y_h" if final else ""]
+    outputs = [helper.make_tensor_value_info(n, TensorProto.FLOAT, s)
+               for n, s in (("y", shape_y), ("y_h", shape_h)) if n in results]
+    attrs = dict(hidden_size=hidden, linear_before_reset=linear_before_reset)
+
+    def model(model_name, nodes, values):
+        return _model(model_name, nodes, [helper.make_tensor_value_info("x", TensorProto.FLOAT, shape_x)],
+                      outputs, values, opset=14)
+
+    initial_h = numpy_helper.from_array(h0 if time_major else h0.transpose(1, 0, 2), "initial_h")
+    compile_model = model(name, [helper.make_node("GRU", operands, results, layout=layout, **attrs)],
+                          constants + ([initial_h] if initial else []))
+    if time_major:
+        reference = compile_model
+    else:
+        steps_first = [f"{n}_steps_first" if n else "" for n in results]
+        nodes = [helper.make_node("Transpose", ["x"], ["x_steps_first"], perm=[1, 0, 2]),
+                 helper.make_node("GRU", ["x_steps_first", *operands[1:5],
+                                          "h0" if initial else ""], steps_first, **attrs)]
+        if sequence:
+            nodes.append(helper.make_node("Transpose", [steps_first[0]], ["y"], perm=[2, 0, 1, 3]))
+        if final:
+            nodes.append(helper.make_node("Transpose", [steps_first[1]], ["y_h"], perm=[1, 0, 2]))
+        reference = model(f"{name}_reference", nodes,
+                          constants + ([numpy_helper.from_array(h0, "h0")] if initial else []))
+    return ContractCase(name=name, compile_model=compile_model, reference_model=reference,
+                        inputs={"x": x},
+                        # Rank-3 and rank-4 boundaries are stored channels-last; Gru reads
+                        # model order, and a Reshape drops ONNX's direction axis per result.
+                        expected_operators=("Transpose", "Gru",
+                                            *("Reshape", "Transpose") * len(outputs)))
+
+
+def _onnx_lstm_case(name: str, *, layout: int = 0, batch: int = 2, steps: int = 4,
+                    features: int = 3, hidden: int = 5, results: tuple[str, ...] = ("y", "y_h", "y_c"),
+                    initial: bool = True) -> ContractCase:
+    """An ONNX LSTM, forward with its default gates, against ONNX Runtime's.
+    The plan keeps no state and starts each run from the initial states.
+    ONNX Runtime runs the time-major layout only, so its reference for
+    ``layout`` 1 transposes around a layout-0 LSTM."""
+    rng = np.random.default_rng(87 + layout)
+    w = rng.normal(0.0, 0.5, (1, 4 * hidden, features)).astype(np.float32)
+    r = rng.normal(0.0, 0.5, (1, 4 * hidden, hidden)).astype(np.float32)
+    b = rng.normal(0.0, 0.3, (1, 8 * hidden)).astype(np.float32)
+    states = rng.uniform(-1.0, 1.0, (2, 1, batch, hidden)).astype(np.float32)
+    time_major = layout == 0
+    shape_x = [steps, batch, features] if time_major else [batch, steps, features]
+    x = rng.uniform(-2.0, 2.0, shape_x).astype(np.float32)
+    shape_y = [steps, 1, batch, hidden] if time_major else [batch, steps, 1, hidden]
+    shape_s = [1, batch, hidden] if time_major else [batch, 1, hidden]
+    constants = [numpy_helper.from_array(w, "W"), numpy_helper.from_array(r, "R"),
+                 numpy_helper.from_array(b, "B")]
+    initial_names = ["h0", "c0"] if initial else ["", ""]
+    outputs = [helper.make_tensor_value_info(n, TensorProto.FLOAT, shape_y if n == "y" else shape_s)
+               for n in ("y", "y_h", "y_c") if n in results]
+    names = [n if n in results else "" for n in ("y", "y_h", "y_c")]
+
+    def model(model_name, nodes, values):
+        return _model(model_name, nodes, [helper.make_tensor_value_info("x", TensorProto.FLOAT, shape_x)],
+                      outputs, values, opset=14)
+
+    given = [numpy_helper.from_array(s if time_major else s.transpose(1, 0, 2), n)
+             for s, n in zip(states, ("h0", "c0"))] if initial else []
+    compile_model = model(name, [helper.make_node("LSTM", ["x", "W", "R", "B", "", *initial_names],
+                                                  names, hidden_size=hidden, layout=layout)],
+                          constants + given)
+    if time_major:
+        reference = compile_model
+    else:
+        steps_first = [f"{n}_steps_first" if n else "" for n in names]
+        nodes = [helper.make_node("Transpose", ["x"], ["x_steps_first"], perm=[1, 0, 2]),
+                 helper.make_node("LSTM", ["x_steps_first", "W", "R", "B", "", *initial_names],
+                                  steps_first, hidden_size=hidden)]
+        nodes += [helper.make_node("Transpose", [first], [n], perm=[2, 0, 1, 3] if n == "y" else [1, 0, 2])
+                  for first, n in zip(steps_first, names) if n]
+        reference = model(f"{name}_reference", nodes,
+                          constants + ([numpy_helper.from_array(s, n)
+                                        for s, n in zip(states, ("h0", "c0"))] if initial else []))
+    return ContractCase(name=name, compile_model=compile_model, reference_model=reference,
+                        inputs={"x": x},
+                        # Rank-3 and rank-4 boundaries are stored channels-last; Lstm reads
+                        # model order, and a Reshape drops ONNX's direction axis per result.
+                        expected_operators=("Transpose", "Lstm",
+                                            *("Reshape", "Transpose") * len(outputs)))
+
+
 def _squeeze_excitation_case(*, quantized: bool) -> ContractCase:
     """A squeeze-and-excitation gate: one value per channel scales the map.
 
@@ -251,6 +357,118 @@ def _squeeze_excitation_case(*, quantized: bool) -> ContractCase:
     return ContractCase(label, model, copy.deepcopy(model), {"input": data},
                         ("GlobalAveragePool", "Conv", "Sigmoid", "Mul"),
                         mem_budget="2K", expect_tiled=True)
+
+
+def _mobilenet_v3_block_case(*, quantized: bool) -> ContractCase:
+    """A MobileNetV3 inverted residual in bands: expand and depthwise
+    convolutions with BatchNormalization and HardSwish, a squeeze-excitation
+    gate through HardSigmoid with torch's alpha 1/6, a projection with
+    BatchNormalization and the residual Add.
+
+    The int8 form encodes each activation at the range the float model gives
+    on the case's input, as a calibrating quantizer would, and leaves the gate
+    convolution's result unencoded, as PT2E does for a Conv followed by
+    HardSigmoid, so the HardSigmoid folds into that convolution.
+    """
+    channels, expanded, squeezed, side = 8, 16, 4, 16
+    rng = np.random.default_rng(37)
+    data = rng.uniform(-1.0, 1.0, size=(1, channels, side, side)).astype(np.float32)
+    weights = {
+        "w_expand": rng.normal(0.0, 0.4, (expanded, channels, 1, 1)),
+        "w_depthwise": rng.normal(0.0, 0.4, (expanded, 1, 3, 3)),
+        "w_squeeze": rng.normal(0.0, 0.4, (squeezed, expanded, 1, 1)),
+        "w_excite": rng.normal(0.0, 0.6, (expanded, squeezed, 1, 1)),
+        "w_project": rng.normal(0.0, 0.3, (channels, expanded, 1, 1)),
+    }
+    biases = {"b_squeeze": rng.normal(0.0, 0.2, squeezed), "b_excite": rng.normal(0.0, 0.5, expanded)}
+    norms = []
+    for name, width in (("bn_expand", expanded), ("bn_depthwise", expanded), ("bn_project", channels)):
+        norms += [numpy_helper.from_array(value.astype(np.float32), f"{name}_{part}") for part, value in (
+            ("gamma", rng.uniform(0.5, 1.5, width)), ("beta", rng.normal(0.0, 0.2, width)),
+            ("mean", rng.normal(0.0, 0.2, width)), ("var", rng.uniform(0.5, 1.5, width)))]
+
+    def bn(name, source, out):
+        return helper.make_node("BatchNormalization", [source, *(f"{name}_{part}" for part in (
+            "gamma", "beta", "mean", "var"))], [out])
+
+    # Each entry: (node, the name of the value it writes that int8 encodes).
+    def graph(weight_name, bias_name, encode):
+        conv = {"kernel_shape": [1, 1]}
+        steps = [
+            (helper.make_node("Conv", [encode("input"), weight_name("w_expand")], ["expand_raw"], **conv), None),
+            (bn("bn_expand", "expand_raw", "expand_bn"), "expand_bn"),
+            (helper.make_node("HardSwish", [encode("expand_bn")], ["expand"]), "expand"),
+            (helper.make_node("Conv", [encode("expand"), weight_name("w_depthwise")], ["depthwise_raw"],
+                              kernel_shape=[3, 3], pads=[1, 1, 1, 1], group=expanded), None),
+            (bn("bn_depthwise", "depthwise_raw", "depthwise_bn"), "depthwise_bn"),
+            (helper.make_node("HardSwish", [encode("depthwise_bn")], ["depthwise"]), "depthwise"),
+            (helper.make_node("GlobalAveragePool", [encode("depthwise")], ["pooled"]), "pooled"),
+            (helper.make_node("Conv", [encode("pooled"), weight_name("w_squeeze"), bias_name("b_squeeze")],
+                              ["squeeze_raw"], **conv), None),
+            (helper.make_node("Relu", ["squeeze_raw"], ["squeeze"]), "squeeze"),
+            (helper.make_node("Conv", [encode("squeeze"), weight_name("w_excite"), bias_name("b_excite")],
+                              ["excite"], **conv), None),
+            (helper.make_node("HardSigmoid", ["excite"], ["gate"], alpha=1.0 / 6.0, beta=0.5), "gate"),
+            (helper.make_node("Mul", [encode("depthwise"), encode("gate")], ["scaled"]), "scaled"),
+            (helper.make_node("Conv", [encode("scaled"), weight_name("w_project")], ["project_raw"], **conv),
+             None),
+            (bn("bn_project", "project_raw", "project"), "project"),
+            (helper.make_node("Add", [encode("input"), encode("project")], ["sum"]), "sum"),
+        ]
+        return steps
+
+    shape = [1, channels, side, side]
+    float_values = [numpy_helper.from_array(v.astype(np.float32), k) for k, v in {**weights, **biases}.items()]
+
+    steps = graph(lambda n: n, lambda n: n, lambda n: n)
+    model = _model("float_mobilenet_v3_block",
+                   [node for node, _ in steps] + [helper.make_node("Identity", ["sum"], ["output"])],
+                   [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
+                   [helper.make_tensor_value_info("output", TensorProto.FLOAT, shape)],
+                   float_values + norms, opset=14)
+    if not quantized:
+        return ContractCase("float_mobilenet_v3_block", model, copy.deepcopy(model), {"input": data},
+                            ("Conv", "HardSwish", "DepthwiseConv", "HardSwish", "GlobalAveragePool",
+                             "Conv", "Conv", "HardSigmoid", "Mul", "Conv", "Add"),
+                            mem_budget="4K", slow_budget="64K", expect_tiled=True, expect_chain=True)
+
+    import onnxruntime as ort
+
+    encoded = ["input"] + [value for _, value in steps if value is not None]
+    calibration = onnx.shape_inference.infer_shapes(model)
+    known = {info.name: info for info in calibration.graph.value_info}
+    calibration.graph.output.extend(known[name] for name in encoded[1:])
+    session = ort.InferenceSession(calibration.SerializeToString(),
+                                   providers=["CPUExecutionProvider"])
+    ranges = dict(zip(encoded, [data, *session.run(encoded[1:], {"input": data})]))
+    initializers = []
+    for name, value in ranges.items():
+        low, high = min(float(value.min()), 0.0), max(float(value.max()), 0.0)
+        scale = np.float32((high - low) / 255.0)
+        zero = int(np.clip(np.round(-128.0 - low / scale), -128, 127))
+        initializers += _scalars(**{name: (float(scale), zero)})
+    for name, value in weights.items():
+        initializers += _scalars(**{name: (float(np.abs(value).max() / 127.0), 0)})
+        initializers.append(numpy_helper.from_array(value.astype(np.float32), name))
+    for name, value in biases.items():
+        initializers.append(numpy_helper.from_array(value.astype(np.float32), name))
+    nodes = [*_qdq("input", "input_s", "input_z", "input_dq")]
+    for name in weights:
+        nodes += _qdq(name, f"{name}_s", f"{name}_z", f"{name}_dq")
+    for node, value in graph(lambda n: f"{n}_dq", lambda n: n, lambda n: f"{n}_dq"):
+        nodes.append(node)
+        if value is not None and value != "input":
+            nodes += _qdq(value, f"{value}_s", f"{value}_z", f"{value}_dq")
+    nodes.append(helper.make_node("Identity", ["sum_dq"], ["output"]))
+    model = _model("int8_mobilenet_v3_block", nodes,
+                   [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
+                   [helper.make_tensor_value_info("output", TensorProto.FLOAT, shape)],
+                   initializers + norms, opset=14)
+    return ContractCase("int8_mobilenet_v3_block", model, copy.deepcopy(model), {"input": data},
+                        ("Conv", "HardSwish", "DepthwiseConv", "HardSwish", "GlobalAveragePool",
+                         "Conv", "Conv", "Mul", "Conv", "Add"),
+                        mem_budget="2K", slow_budget="64K", expect_tiled=True, expect_chain=True,
+                        expect_line_buffered=True, reference_unoptimized=True)
 
 
 def _many_stage_case() -> ContractCase:

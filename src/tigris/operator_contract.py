@@ -66,6 +66,8 @@ ATTRIBUTES: dict[int, AttributeContract] = {
     18: AttributeContract('DETECTION', (32,), 32, 32, 1),
     19: AttributeContract('GELU_APPROXIMATE', (1,), 1, 1, 1),
     20: AttributeContract('TABLE_SHAPE', (), 4, 24, 4),
+    21: AttributeContract('GRU', (8,), 8, 8, 1),
+    22: AttributeContract('HARD_SIGMOID', (8,), 8, 8, 1),
 }
 
 
@@ -165,13 +167,15 @@ OPERATOR_CONTRACT: dict[str, OperatorContract] = {
     'Sum': OperatorContract(83, 'TIGRIS_OP_ADD_N', (1, 255), (1, 1), DTypeSignature((0, 0, 0), (0,)), 'none', 'none', (), (), frozenset(('row', 'axis_binary', 'height')), frozenset(('reference', 's8_ref')), False, 'validate_contract_equal'),
     'ReduceAll': OperatorContract(84, 'TIGRIS_OP_REDUCE_ALL', (1, 1), (1, 1), DTypeSignature((9, 9, 9), (9,)), 'none', 'none', (6,), (6,), frozenset(()), frozenset(('reference', 's8_ref')), False, 'validate_contract_arg_max'),
     'Svdf': OperatorContract(85, 'TIGRIS_OP_SVDF', (2, 2), (2, 2), DTypeSignature((0, 254, 254), (254,)), 'specific', 'specific', (14, 15), (), frozenset(('fused_float',)), frozenset(('reference', 's8_ref')), False, 'validate_contract_svdf'),
-    'Lstm': OperatorContract(86, 'TIGRIS_OP_LSTM', (3, 3), (3, 3), DTypeSignature((0, 254, 254), (254,)), 'specific', 'specific', (14, 16), (), frozenset(()), frozenset(('reference', 's8_ref')), False, 'validate_contract_lstm'),
+    'Lstm': OperatorContract(86, 'TIGRIS_OP_LSTM', (1, 3), (3, 3), DTypeSignature((0, 254, 254), (254,)), 'specific', 'specific', (14, 16), (), frozenset(()), frozenset(('reference', 's8_ref')), False, 'validate_contract_lstm'),
     'If': OperatorContract(87, 'TIGRIS_OP_IF', (1, 255), (1, 255), DTypeSignature((9, 251, 251), (251,)), 'none', 'none', (17,), (), frozenset(()), frozenset(('reference', 's8_ref')), True, 'validate_contract_if'),
     'While': OperatorContract(88, 'TIGRIS_OP_WHILE', (1, 255), (1, 255), DTypeSignature((251, 251, 251), (251,)), 'specific', 'specific', (14, 17), (), frozenset(()), frozenset(('reference', 's8_ref')), True, 'validate_contract_if'),
     'DetectionPostProcess': OperatorContract(89, 'TIGRIS_OP_DETECTION_POSTPROCESS', (2, 2), (5, 5), DTypeSignature((0, 0, 0), (1,)), 'specific', 'specific', (14, 18), (), frozenset(()), frozenset(('reference', 's8_ref')), False, 'validate_contract_detection_postprocess'),
     'Quantize': OperatorContract(90, 'TIGRIS_OP_QUANTIZE', (1, 1), (1, 1), DTypeSignature((250, 250, 250), (0,)), 'none', 'none', (), (), frozenset(('axis_unary', 'row', 'height')), frozenset(('reference', 's8_ref')), False, 'validate_contract_quantize'),
     'Dequantize': OperatorContract(91, 'TIGRIS_OP_DEQUANTIZE', (1, 1), (1, 1), DTypeSignature((0, 0, 0), (1,)), 'none', 'none', (), (), frozenset(('axis_unary', 'row', 'height')), frozenset(('reference', 's8_ref')), False, 'validate_contract_quantize'),
     'Gelu': OperatorContract(92, 'TIGRIS_OP_GELU', (1, 1), (1, 1), DTypeSignature((0, 0, 0), (0,)), 'none', 'none', (19,), (), frozenset(('axis_unary', 'row', 'height')), frozenset(('reference', 's8_ref')), False, 'validate_contract_gelu'),
+    'Gru': OperatorContract(93, 'TIGRIS_OP_GRU', (1, 1), (2, 3), DTypeSignature((0, 0, 0), (0,)), 'specific', 'specific', (14, 21), (), frozenset(()), frozenset(('reference',)), False, 'validate_contract_gru'),
+    'HardSigmoid': OperatorContract(94, 'TIGRIS_OP_HARD_SIGMOID', (1, 1), (1, 1), DTypeSignature((0, 0, 0), (0,)), 'none', 'none', (22,), (22,), frozenset(('axis_unary', 'row', 'height')), frozenset(('reference', 's8_ref')), False, 'validate_contract_hard_sigmoid'),
 }
 
 OP_TYPE_MAP = {name: row.opcode for name, row in OPERATOR_CONTRACT.items()}

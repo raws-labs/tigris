@@ -1023,6 +1023,47 @@ def test_int8_product_with_a_non_int32_bias_is_refused(tmp_path):
     assert "bias" in result.describe()
 
 
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("op_type", ["Conv", "Gemm"])
+@pytest.mark.parametrize("bias", [True, False])
+def test_product_with_a_float_weight_between_quantized_tensors_runs_in_float(
+        tmp_path, op_type, bias):
+    """A weight with no DequantizeLinear states no scale, as in a convolution a
+    PT2E quantizer left out: the product runs in float between a Dequantize
+    and a Quantize, as ONNX Runtime evaluates it."""
+    from tigris.runtime import Session
+
+    path = _qdq_float_bias_model(tmp_path, op_type)
+    model = onnx.load(path)
+    weights = {t.name: numpy_helper.to_array(t) for t in model.graph.initializer}
+    scale = weights["w_scale"].reshape([4] + [1] * (weights["w_q"].ndim - 1))
+    model.graph.initializer.append(numpy_helper.from_array(
+        (weights["w_q"].astype(np.float32) * scale).astype(np.float32), "w_float"))
+    product = next(node for node in model.graph.node if node.op_type == op_type)
+    product.input[1] = "w_float"
+    if not bias:
+        del product.input[2]
+    kept = [node for node in model.graph.node if node.output[0] != "w_dq"]
+    del model.graph.node[:]
+    model.graph.node.extend(kept)
+    onnx.save(model, path)
+
+    ag = plan_model(str(path), ("16K",))
+    assert [op.op_type for op in ag.ops] == ["Dequantize", op_type, "Quantize"]
+    assert ag.weight_data[ag.ops[1].inputs[1]].dtype == np.float32
+    shape = [1, 3, 6, 6] if op_type == "Conv" else [1, 6]
+    values = np.random.default_rng(3).uniform(-1, 1, shape).astype(np.float32)
+    (expected,) = _onnx_runtime(model, ["output"], {"input": values})
+    binary = tmp_path / "float_weight.tgrs"
+    binary.write_bytes(emit_binary_bytes(ag))
+    stored = np.transpose(values, (0, 2, 3, 1)) if op_type == "Conv" else values
+    with Session(binary) as session:
+        actual = session.run({"input": np.ascontiguousarray(stored)})["output"]
+    if op_type == "Conv":
+        actual = np.transpose(actual, (0, 3, 1, 2))
+    np.testing.assert_array_equal(actual, expected)
+
+
 def _qdq_linear_transposed_weight(tmp_path):
     """PyTorch's nn.Linear in QDQ form: the weight is dequantized as [out, in]
     and transposed before the Gemm."""

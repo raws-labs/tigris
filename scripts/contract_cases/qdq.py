@@ -438,6 +438,62 @@ def _qdq_gelu_case(approximate: str, shape: list[int], *, two_dimensional=False)
         expect_2d=two_dimensional, exact_untiled=True)
 
 
+def _qdq_hard_sigmoid_case(name: str, alpha: float | None, beta: float | None,
+                           inp: tuple[float, int], out: tuple[float, int]) -> ContractCase:
+    """DequantizeLinear, HardSigmoid and QuantizeLinear in bands, byte for byte
+    as ONNX Runtime evaluates them: the input spans every int8 code twice."""
+    shape = [1, 8, 8, 8]
+    attrs = {key: value for key, value in (("alpha", alpha), ("beta", beta)) if value is not None}
+    nodes = [
+        *_qdq("input", "inp_s", "inp_z", "x"),
+        helper.make_node("HardSigmoid", ["x"], ["raw"], **attrs),
+        *_qdq("raw", "out_s", "out_z", "output"),
+    ]
+    model = _model(
+        f"int8_hard_sigmoid_{name}", nodes,
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, shape)],
+        _scalars(inp=inp, out=out),
+    )
+    codes = np.tile(np.arange(-128, 128, dtype=np.float32), 2) - np.float32(inp[1])
+    data = (codes * np.float32(inp[0])).astype(np.float32).reshape(shape)
+    return ContractCase(
+        f"int8_hard_sigmoid_{name}", model, model, {"input": data}, ("HardSigmoid",),
+        mem_budget="128", slow_budget="32K", expect_tiled=True, exact_untiled=True,
+        reference_unoptimized=True, exact=True)
+
+
+def _qdq_conv_hard_sigmoid_case(*, clamped: bool) -> ContractCase:
+    """A Conv whose result only its HardSigmoid's encoding states, as PT2E
+    writes the pair. The HardSigmoid's alpha and beta fold into the Conv; an
+    output encoding past [0, 1] keeps a clamp, one within it leaves int8
+    saturation to clamp."""
+    channels, side = 8, 12
+    rng = np.random.default_rng(29)
+    weight = (rng.normal(size=(channels, channels, 3, 3)) * 0.3).astype(np.float32)
+    data = rng.uniform(-1.0, 1.0, size=(1, channels, side, side)).astype(np.float32)
+    out = (0.008, -28) if clamped else (1.0 / 255.0, -128)
+    nodes = [
+        *_qdq("input", "inp_s", "inp_z", "x"),
+        *_qdq("weight", "w_s", "w_z", "wdq"),
+        helper.make_node("Conv", ["x", "wdq"], ["conv"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        helper.make_node("HardSigmoid", ["conv"], ["raw"], alpha=1.0 / 6.0, beta=0.5),
+        *_qdq("raw", "out_s", "out_z", "output"),
+    ]
+    label = f"int8_conv_hard_sigmoid_{'clamped' if clamped else 'saturated'}"
+    model = _model(
+        label, nodes,
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, channels, side, side])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, channels, side, side])],
+        [numpy_helper.from_array(weight, "weight"), *_scalars(inp=(0.008, 0), w=(0.01, 0), out=out)],
+    )
+    return ContractCase(label, model, copy.deepcopy(model), {"input": data},
+                        ("Conv", "HardSigmoid") if clamped else ("Conv",),
+                        mem_budget="512", expect_tiled=True, reference_unoptimized=True,
+                        # The kept clamp streams with the Conv as a line-buffered chain.
+                        expect_chain=clamped, expect_line_buffered=clamped)
+
+
 def _qdq_layer_norm_case() -> ContractCase:
     """The int8 sibling of _layer_norm_case.
 

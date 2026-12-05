@@ -106,8 +106,11 @@ def bind_free_dims(
 MAX_FOLDED_ELEMENTS = 4096
 
 _ARITHMETIC = frozenset({"Add", "Sub", "Mul", "Div", "Pow"})
-_COMPUTED = _ARITHMETIC | {"Cast", "Sqrt", "Reciprocal", "Neg", "Min", "Max", "Concat", "Gather",
-                           "Unsqueeze", "Squeeze", "Reshape", "Slice"}
+# These only regroup or reorder the elements of their constant operands, as an
+# exporter does to the gate weights of a recurrent layer, so the result is never
+# larger than those operands and is folded at any size.
+_REARRANGING = frozenset({"Concat", "Unsqueeze", "Squeeze", "Reshape", "Slice", "Transpose"})
+_COMPUTED = _ARITHMETIC | _REARRANGING | {"Cast", "Sqrt", "Reciprocal", "Neg", "Min", "Max", "Gather"}
 
 
 def constant_value(attrs: dict) -> np.ndarray | None:
@@ -133,7 +136,7 @@ def static_value(
     ``attrs`` holds the attribute values, ``value_of`` gives a constant's value
     and ``shape_of`` a tensor's concrete shape, both None when unknown. Returns
     None for an operator outside this set, an unsettled operand, an input ONNX
-    leaves undefined, or a computed value larger than a shape vector.
+    leaves undefined, or an arithmetic value larger than a shape vector.
     """
     if kind == "Constant":
         return constant_value(attrs)
@@ -156,7 +159,7 @@ def static_value(
     if result is None:
         return None
     result = np.asarray(result, order="C")
-    return None if result.size > MAX_FOLDED_ELEMENTS else result
+    return None if result.size > MAX_FOLDED_ELEMENTS and kind not in _REARRANGING else result
 
 
 def _ints(attrs: dict, values: list, name: str, index: int) -> list[int] | None:
@@ -209,6 +212,9 @@ def _compute(kind: str, attrs: dict, values: list) -> np.ndarray | None:
     if kind == "Squeeze":
         axes = _ints(attrs, values, "axes", 1)
         return np.squeeze(first) if axes is None else np.squeeze(first, tuple(axes))
+    if kind == "Transpose":
+        perm = attrs.get("perm")
+        return np.transpose(first, None if perm is None else [int(axis) for axis in perm])
     if kind == "Reshape":
         dims = [int(d) for d in np.atleast_1d(values[1])]
         if not attrs.get("allowzero", 0):

@@ -477,6 +477,30 @@ def _hardswish_case(*, quantized: bool) -> ContractCase:
                         expect_chain=quantized, expect_line_buffered=quantized)
 
 
+def _hard_sigmoid_case(alpha: float | None) -> ContractCase:
+    """HardSigmoid banded behind a convolution, with torch's alpha 1/6 or
+    ONNX's default 0.2. The convolution's outputs span both clamps."""
+    channels, side = 8, 16
+    rng = np.random.default_rng(23)
+    weight = (rng.normal(size=(channels, channels, 3, 3)) * 0.4).astype(np.float32)
+    data = rng.uniform(-1.0, 1.0, size=(1, channels, side, side)).astype(np.float32)
+    attrs = {} if alpha is None else {"alpha": alpha, "beta": 0.5}
+    nodes = [
+        helper.make_node("Conv", ["input", "weight"], ["raw"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        helper.make_node("HardSigmoid", ["raw"], ["output"], **attrs),
+    ]
+    label = f"float_hard_sigmoid_{'default' if alpha is None else 'torch'}"
+    model = _model(
+        label, nodes,
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, channels, side, side])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, channels, side, side])],
+        [numpy_helper.from_array(weight, "weight")],
+    )
+    return ContractCase(label, model, copy.deepcopy(model), {"input": data},
+                        ("Conv", "HardSigmoid"), mem_budget="2K", expect_tiled=True,
+                        tiled_operators=("HardSigmoid",))
+
+
 def _constant_operand_case(*, op_type: str, quantized: bool, extent: str,
                            first: bool) -> ContractCase:
     """A binary operator with a constant operand behind a convolution: one
