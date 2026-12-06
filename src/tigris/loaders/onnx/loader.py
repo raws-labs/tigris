@@ -10,7 +10,8 @@ from onnx import numpy_helper, shape_inference
 
 from tigris.frontends import load_onnx
 from tigris.frontends.tflite import (
-    BOUNDARY_LAYOUT_KEY, QUANTIZE_ROUNDING, QUANTIZE_ROUNDING_KEY, STATE_KEY)
+    BOUNDARY_LAYOUT_KEY, QUANTIZE_ROUNDING, QUANTIZE_ROUNDING_KEY, QUANTIZE_SCALING,
+    QUANTIZE_SCALING_KEY, STATE_KEY)
 from tigris.graph.ir import AnalyzedGraph, OpNode, StatePort, TensorInfo
 from tigris.graph.subgraphs import CONTROL_FLOW, all_graphs
 from tigris.loaders.onnx.shapes import (
@@ -151,6 +152,11 @@ def load_model(
     if rounding not in QUANTIZE_ROUNDING:
         raise ValueError(f"Model metadata {QUANTIZE_ROUNDING_KEY} is {rounding!r}; expected "
                          + " or ".join(repr(name) for name in QUANTIZE_ROUNDING))
+    scaling = next((prop.value for prop in model.metadata_props
+                    if prop.key == QUANTIZE_SCALING_KEY), "divide")
+    if scaling not in QUANTIZE_SCALING:
+        raise ValueError(f"Model metadata {QUANTIZE_SCALING_KEY} is {scaling!r}; expected "
+                         + " or ".join(repr(name) for name in QUANTIZE_SCALING))
     if channels_last and input_shapes:
         input_shapes = _file_shapes_only(model, input_shapes)
     _refuse_integer_ops(model.graph)
@@ -164,6 +170,7 @@ def load_model(
     ag.channels_last_source = channels_last
     for graph in all_graphs(ag):
         graph.quantize_ties_even = QUANTIZE_ROUNDING[rounding]
+        graph.quantize_reciprocal = QUANTIZE_SCALING[scaling]
     ag.shape_bindings = bindings
     state = next((json.loads(prop.value) for prop in model.metadata_props
                   if prop.key == STATE_KEY), [])

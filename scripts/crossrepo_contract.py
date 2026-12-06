@@ -1496,11 +1496,6 @@ def _assert_compile_rejected(work_dir: Path) -> None:
                 [helper.make_node("Softmax", ["input"], ["output"], axis=0)],
                 [value("input", [2, 4])], [value("output", [2, 4])]),
          "Softmax axis must map to the runtime's final dimension"),
-        (_model("unsupported_concat_axis",
-                [helper.make_node("Concat", ["left", "right"], ["output"], axis=0)],
-                [value("left", [1, 2, 3, 4]), value("right", [1, 2, 3, 4])],
-                [value("output", [2, 2, 3, 4])]),
-         "runtime does not concatenate on the batch axis"),
         # Nearest and bilinear both execute. Cubic resampling reads a
         # four-by-four neighborhood and has no kernel, so it is refused.
         # The nearest convention is valid, so the mode is the only cause.
@@ -1743,6 +1738,8 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
         replace(convolution._depthwise_multiplier_case(quantized=True),
                 name="int8_depthwise_multiplier_untiled", mem_budget="64K", expect_tiled=False),
         movement._inner_axis_concat_case(axis=2, quantized=False),
+        movement._outermost_axis_concat_case(quantized=False),
+        movement._outermost_axis_concat_case(quantized=True),
         movement._inner_axis_concat_case(axis=2, quantized=True),
         movement._inner_axis_concat_case(axis=3, quantized=False),
         movement._inner_axis_concat_case(axis=3, quantized=True),

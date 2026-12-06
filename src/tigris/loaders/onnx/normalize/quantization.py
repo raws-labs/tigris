@@ -570,7 +570,7 @@ def _fold_weight_dequantizers(ag: AnalyzedGraph, fold: _QdqFold) -> None:
                     bc_shape[ql_qp.axis % float_w.ndim] = scale.size
                     s = scale.reshape(bc_shape)
                     z = zp.reshape(bc_shape)
-                int8_w = quantize_int8(float_w, s, z, ag.quantize_ties_even)
+                int8_w = quantize_int8(float_w, s, z, ag.quantize_ties_even, ag.quantize_reciprocal)
                 encoding = ("quantized", scale.tobytes(), zp.tobytes(), ql_qp.axis)
                 source = _encoded_constant(ag, folds, original_weight, encoding, int8_w, qp,
                                            not _folded_reads_only(ag, uses, params, original_weight))

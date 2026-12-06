@@ -605,6 +605,50 @@ def _gather_one_index_to_split(ag: AnalyzedGraph) -> AnalyzedGraph:
     return ag
 
 
+def _concat_leading_axis_as_rows(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Restate a Concat on the outermost axis as one along axis 1 of rows.
+
+    Joining on the outermost axis appends each part's elements, as a stacked
+    recurrent layer's final states are joined. Each part becomes a single
+    [1, extent, rest] row block and the joined rows take the result's shape.
+    """
+    replacements: list[tuple[int, list[OpNode]]] = []
+    for index, op in enumerate(ag.ops):
+        if op.op_type != "Concat" or len(op.outputs) != 1 or not op.inputs:
+            continue
+        result = ag.tensors.get(op.outputs[0])
+        parts = [ag.tensors.get(name) for name in op.inputs]
+        if result is None or not result.shape or any(
+                part is None or name in ag.weight_data or len(part.shape) != len(result.shape)
+                for name, part in zip(op.inputs, parts)):
+            continue
+        rank = len(result.shape)
+        axis = int(op.attrs.get("axis", 0))
+        if axis < 0:
+            axis += rank
+        if axis != 0:
+            continue
+        rest = int(np.prod(result.shape[1:], dtype=np.int64))
+        rewritten: list[OpNode] = []
+        rows: list[str] = []
+        for name, part in zip(op.inputs, parts):
+            row = _fresh_name(ag, f"{name}_rows")
+            ag.tensors[row] = replace(part, name=row, shape=(1, int(part.shape[0]), rest))
+            rewritten.append(OpNode(name=f"{op.name}_{row}", op_type="Reshape",
+                                    inputs=[name], outputs=[row], attrs={}))
+            rows.append(row)
+        joined = _fresh_name(ag, f"{op.outputs[0]}_rows")
+        ag.tensors[joined] = replace(result, name=joined, shape=(1, int(result.shape[0]), rest))
+        rewritten.append(OpNode(name=f"{op.name}_rows", op_type="Concat", inputs=rows,
+                                outputs=[joined], attrs={"axis": 1}))
+        rewritten.append(OpNode(name=op.name, op_type="Reshape", inputs=[joined],
+                                outputs=[op.outputs[0]], attrs={}))
+        replacements.append((index, rewritten))
+    for index, rewritten in reversed(replacements):
+        ag.ops[index:index + 1] = rewritten
+    return ag
+
+
 def _normalize_concat_axis(ag: AnalyzedGraph) -> AnalyzedGraph:
     """Restate the Concat axis in the order the runtime stores the tensor.
 

@@ -1001,6 +1001,9 @@ def test_float_bias_of_an_int8_product_matches_onnx_runtime(tmp_path, op_type):
     expected = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"]).run(
         None, {"input": values})[0]
     ag = plan_model(str(path), ("16K",))
+    from tigris.analysis.findings import compute_findings
+
+    assert compute_findings(ag).float_operators == {}
     binary = tmp_path / "float_bias.tgrs"
     binary.write_bytes(emit_binary_bytes(ag))
     stored = np.transpose(values, (0, 2, 3, 1)) if op_type == "Conv" else values
@@ -1051,6 +1054,9 @@ def test_product_with_a_float_weight_between_quantized_tensors_runs_in_float(
     ag = plan_model(str(path), ("16K",))
     assert [op.op_type for op in ag.ops] == ["Dequantize", op_type, "Quantize"]
     assert ag.weight_data[ag.ops[1].inputs[1]].dtype == np.float32
+    from tigris.analysis.findings import compute_findings
+
+    assert compute_findings(ag).float_operators == {op_type: 1}
     shape = [1, 3, 6, 6] if op_type == "Conv" else [1, 6]
     values = np.random.default_rng(3).uniform(-1, 1, shape).astype(np.float32)
     (expected,) = _onnx_runtime(model, ["output"], {"input": values})

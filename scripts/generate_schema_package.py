@@ -30,6 +30,7 @@ def schema_package() -> dict[str, object]:
             "payload_length_bits": 8,
         },
         "header_flags": {
+            "quantize_reciprocal": defs.FLAG_QUANTIZE_RECIPROCAL,
             "quantize_ties_even": defs.FLAG_QUANTIZE_TIES_EVEN,
             "xip": defs.FLAG_XIP,
         },
@@ -63,8 +64,10 @@ def schema_package() -> dict[str, object]:
             "quantize_rule_v12": (
                 "header flag quantize_ties_even set: float32 quantizes to int8 with ties to "
                 "even, as ONNX QuantizeLinear; clear, or before schema 12, ties away from zero, "
-                "as TFLite QUANTIZE; both divide by the scale in float32; from schema 12 the "
-                "runtime refuses a header flag it does not know"
+                "as TFLite QUANTIZE; both divide by the scale in float32, or with header flag "
+                "quantize_reciprocal set multiply by its float32 reciprocal, as PyTorch "
+                "quantize_per_tensor; from schema 12 the runtime refuses a header flag it does "
+                "not know"
             ),
             "memory_v11": (
                 "every plan is written at schema 11 with a memory section; scheduled_peak "

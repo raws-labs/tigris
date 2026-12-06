@@ -12,7 +12,12 @@ import pytest
 from click.testing import CliRunner
 
 from tigris.cli import cli
-from tigris.emitters.binary.defs import OP_TYPE_MAP, TENSOR_FLAG_LINEAR
+from tigris.emitters.binary.defs import (
+    FLAG_QUANTIZE_RECIPROCAL,
+    HEADER_STRUCT,
+    OP_TYPE_MAP,
+    TENSOR_FLAG_LINEAR,
+)
 from tigris.emitters.binary.reader import read_binary_plan
 from tigris.frontends import pt2
 from tigris.inspection import inspect_file
@@ -122,7 +127,11 @@ def test_a_quantized_program_compiles_as_its_onnx_export(quantized_program, tmp_
                                           "-o", str(out)])
         assert result.exit_code == 0, result.output
         plans.append(out.read_bytes())
-    assert plans[0] == plans[1]
+    flags = [read_binary_plan(plan)["flags"] for plan in plans]
+    # PyTorch scales by the reciprocal of the scale; the ONNX export states a division.
+    assert [bool(f & FLAG_QUANTIZE_RECIPROCAL) for f in flags] == [True, False]
+    header = HEADER_STRUCT.size
+    assert plans[0][:header - 4] == plans[1][:header - 4] and plans[0][header:] == plans[1][header:]
 
 
 def test_analyze_reports_executorchs_arena(quantized_program):
@@ -268,6 +277,44 @@ def test_an_lstm_runs_as_torch_computes_it(tmp_path, batch_first):
 
 
 
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("kind", ["LSTM", "GRU"])
+def test_a_stacked_recurrent_layer_runs_as_torch_computes_it(tmp_path, kind):
+    """torch.onnx joins each layer's final state on the outermost axis."""
+    torch = _require("torch")
+    _require("onnxscript")
+    from tigris.runtime import Session
+
+    torch.manual_seed(0)
+
+    class Stacked(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.rnn = getattr(torch.nn, kind)(6, 10, num_layers=2, batch_first=True)
+
+        def forward(self, x):
+            sequence, state = self.rnn(x)
+            return sequence, state[0] if kind == "LSTM" else state
+
+    model = Stacked().eval()
+    x = torch.randn(3, 5, 6)
+    program = tmp_path / "stacked.pt2"
+    torch.export.save(torch.export.export(model, (x,)), program)
+    plan = tmp_path / "stacked.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(program), "-m", "64K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    with Session(plan) as session:
+        (item,) = session.inputs
+        outputs = session.run({item["name"]: x.numpy().transpose(0, 2, 1).copy()})
+    expected = [value.detach().numpy() for value in model(x)]
+    stored = {t["name"]: t["flags"] for t in read_binary_plan(plan.read_bytes())["tensors"]}
+    assert expected[1].shape == (2, 3, 10)
+    for (name, actual), wanted in zip(outputs.items(), expected):
+        if not stored[name] & TENSOR_FLAG_LINEAR:
+            actual = np.moveaxis(actual, -1, 1)
+        np.testing.assert_allclose(actual, wanted, rtol=1e-5, atol=1e-5)
+
+
 def _batch_norm_model(torch):
     """Convolutions and a linear layer each followed by a BatchNorm, whose
     statistics are set so that the fold moves every weight and bias."""
@@ -349,6 +396,57 @@ def test_a_program_with_folded_batch_norms_runs_as_executorch_lowers_it(tmp_path
             subprocess.run([runner, str(program), str(tmp_path / f"{k}.in"),
                             str(tmp_path / f"{k}.out")], check=True, capture_output=True)
             assert (tmp_path / f"{k}.out").read_bytes() == actual.tobytes()
+
+
+@pytest.mark.usefixtures("require_host_library")
+def test_inputs_quantize_by_the_reciprocal_of_the_scale_as_executorch_does(tmp_path):
+    """ExecuTorch quantizes x * (1 / scale) in float32, rounded half to even.
+    The inputs are values where that and x / scale round to different codes."""
+    torch = _require("torch")
+    _require("onnxscript")
+    _require("executorch")
+    from executorch.backends.cortex_m.edge_compile_config import cortex_m_edge_compile_config
+    from executorch.backends.cortex_m.passes.cortex_m_pass_manager import CortexMPassManager
+    from executorch.backends.cortex_m.quantizer.quantizer import CortexMQuantizer
+    from executorch.backends.cortex_m.target_config import CortexM, CortexMTargetConfig
+    from executorch.exir import to_edge
+    from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+
+    from tigris.runtime import Session
+
+    torch.manual_seed(4)
+    model = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 1)).eval()
+    samples = [torch.randn(1, 3, 6, 6).to(memory_format=torch.channels_last) for _ in range(8)]
+    graph = prepare_pt2e(torch.export.export(model, (samples[0],)).module(check_guards=False),
+                         CortexMQuantizer())
+    for x in samples:
+        graph(x)
+    path = tmp_path / "conv.pt2"
+    torch.export.save(torch.export.export(convert_pt2e(graph), (samples[0],)), path)
+    plan = tmp_path / "conv.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(path), "-m", "64K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    stored = read_binary_plan(plan.read_bytes())
+    assert stored["quantize_reciprocal"]
+    tensor = stored["tensors"][stored["model_inputs"][0]]
+    scale = np.float32(stored["quant_params"][tensor["quant_param_idx"]]["scale"])
+
+    rng = np.random.default_rng(0)
+    split = []
+    while len(split) < 108:
+        candidates = rng.uniform(-1, 1, 4_000_000).astype(np.float32)
+        divided, multiplied = np.rint(candidates / scale), np.rint(candidates * (np.float32(1) / scale))
+        split.extend(candidates[(divided != multiplied) & (np.abs(multiplied) < 127)].tolist())
+    x = torch.from_numpy(np.array(split[:108], np.float32).reshape(1, 6, 6, 3)).permute(0, 3, 1, 2)
+
+    edge = to_edge(torch.export.load(path), compile_config=cortex_m_edge_compile_config())
+    edge._edge_programs["forward"] = CortexMPassManager(
+        edge.exported_program(), target_config=CortexMTargetConfig(cpu=CortexM.M7)).transform()
+    with Session(plan) as session:
+        (item,) = session.inputs
+        actual = next(iter(session.run({item["name"]: x.numpy().transpose(0, 2, 3, 1).copy()}).values()))
+    expected = edge.exported_program().module()(x).detach().numpy()
+    np.testing.assert_array_equal(np.moveaxis(actual, -1, 1), expected)
 
 
 @pytest.mark.usefixtures("require_host_library")

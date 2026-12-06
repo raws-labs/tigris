@@ -109,3 +109,51 @@ def test_tflite_gelu_matches_builtin_reference(name, tmp_path):
                     np.testing.assert_allclose(actual, expected, rtol=0, atol=tolerance)
                 else:
                     np.testing.assert_array_equal(actual, expected)
+
+
+def test_int8_gelu_reads_a_per_channel_convolution(tmp_path):
+    rng = np.random.default_rng(3)
+    shape = [1, 3, 8, 8]
+    w_scale = np.array([0.01, 0.02, 0.005, 0.015], np.float32)
+    weight = rng.integers(-100, 100, size=(4, 3, 3, 3)).astype(np.int8)
+    bias = rng.integers(-500, 500, size=4).astype(np.int32)
+
+    def scalar(name, scale, zero):
+        return [numpy_helper.from_array(np.array(scale, np.float32), f"{name}_s"),
+                numpy_helper.from_array(np.array(zero, np.int8), f"{name}_z")]
+
+    def qdq(source, key, out):
+        return [helper.make_node("QuantizeLinear", [source, f"{key}_s", f"{key}_z"], [f"{out}_q"]),
+                helper.make_node("DequantizeLinear", [f"{out}_q", f"{key}_s", f"{key}_z"], [out])]
+
+    initializers = [numpy_helper.from_array(weight, "w_q"), numpy_helper.from_array(w_scale, "w_s"),
+                    numpy_helper.from_array(np.zeros(4, np.int8), "w_z"),
+                    numpy_helper.from_array(bias, "b_q"), numpy_helper.from_array(w_scale * 0.02, "b_s"),
+                    numpy_helper.from_array(np.zeros(4, np.int32), "b_z"),
+                    *scalar("inp", 0.02, 0), *scalar("mid", 0.03, -10), *scalar("out", 0.02, -110)]
+    nodes = [*qdq("input", "inp", "x"),
+             helper.make_node("DequantizeLinear", ["w_q", "w_s", "w_z"], ["w"], axis=0),
+             helper.make_node("DequantizeLinear", ["b_q", "b_s", "b_z"], ["b"], axis=0),
+             helper.make_node("Conv", ["x", "w", "b"], ["conv"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+             *qdq("conv", "mid", "y"),
+             helper.make_node("Gelu", ["y"], ["raw"]),
+             *qdq("raw", "out", "output")]
+    out_shape = [1, 4, 8, 8]
+    graph = helper.make_graph(nodes, "gelu", [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
+                              [helper.make_tensor_value_info("output", TensorProto.FLOAT, out_shape)],
+                              initializers)
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 20)], ir_version=10)
+    onnx.checker.check_model(model)
+    path = tmp_path / "model.onnx"
+    onnx.save(model, path)
+    values = rng.uniform(-2.5, 2.5, shape).astype(np.float32)
+    expected = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"]).run(
+        None, {"input": values})[0]
+    ag = plan_model(str(path), ("1M", "8M"))
+    assert [op.op_type for op in ag.ops] == ["Conv", "Gelu"]
+    plan = tmp_path / "model.tgrs"
+    plan.write_bytes(emit_binary_bytes(ag))
+    with Session(plan, slow_capacity=8 * 1024 * 1024) as session:
+        actual = session.run({"input": values.transpose(0, 2, 3, 1)})["output"].transpose(0, 3, 1, 2)
+    # A GELU table rounds as the other int8 tables do, within one output step of ONNX Runtime.
+    assert np.abs(actual - expected).max() <= 0.02 + 1e-6

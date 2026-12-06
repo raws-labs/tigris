@@ -291,7 +291,10 @@ def _plan_kinds(plan):
 
 
 def _plan_summary(plan, needs):
-    weights = sum(weight["size_bytes"] for weight in plan["weights"])
+    # Uncompressed entries may share stored bytes; a stage block holds its own.
+    stored = ({(w["offset"], w["size_bytes"]): w for w in plan["weights"]}.values()
+              if plan["weight_blocks_compression"] != 1 else plan["weights"])
+    weights = sum(weight["size_bytes"] for weight in stored)
     text.section("operators", _cost_rows(_plan_kinds(plan), weights, None, with_macs=False), "<>>>")
     compression = "LZ4" if plan["weight_blocks_compression"] == 1 else "uncompressed"
     storage = "read in place (XIP)" if plan["flags"] & FLAG_XIP else "loaded by stage"

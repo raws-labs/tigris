@@ -49,7 +49,12 @@ def _exported(path: str, mtime_ns: int, size: int) -> bytes:
             exported = torch.onnx.export(program, dynamo=True, verbose=False)
     except Exception as exc:
         raise ValueError(f"cannot export {Path(path).name} to ONNX: {_first_line(exc)}") from exc
-    return exported.model_proto.SerializeToString()
+    from tigris.frontends.tflite import QUANTIZE_SCALING_KEY
+
+    model = exported.model_proto
+    # PyTorch quantizes by multiplying with the reciprocal of the scale.
+    model.metadata_props.add(key=QUANTIZE_SCALING_KEY, value="reciprocal")
+    return model.SerializeToString()
 
 
 def _program(path: str):

@@ -288,8 +288,6 @@ def test_unrepresentable_pool_attributes_are_rejected(
     ("op_type", "attrs", "shapes", "message"),
     [
         ("Softmax", {"axis": 0}, ([2, 4], [2, 4]), "Softmax axis must map"),
-        ("Concat", {"axis": 0}, ([1, 2, 3, 4], [1, 2, 3, 4], [2, 2, 3, 4]),
-         "does not concatenate on the batch axis"),
         ("Resize", {"mode": "cubic", "coordinate_transformation_mode": "asymmetric"},
          ([1, 1, 2, 2], [1, 1, 4, 4]), "Resize mode=cubic is not encoded"),
     ],
@@ -315,6 +313,44 @@ def test_onnx_operator_variants_outside_the_encoding_are_not_emitted(
 
     with pytest.raises(ValueError, match=message):
         emit_binary_bytes(graph)
+
+
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize(("shapes", "axis"), [
+    (([2, 3], [1, 3]), 0),
+    (([1, 2, 5], [3, 2, 5]), 0),
+    (([1, 2, 3, 4], [2, 2, 3, 4]), -4),
+])
+def test_concat_on_the_outermost_axis_appends_its_parts(tmp_path, shapes, axis):
+    """The runtime joins stored axes after the first; the parts are joined as rows."""
+    import onnxruntime as ort
+
+    from tigris.emitters.binary.defs import TENSOR_FLAG_LINEAR
+    from tigris.emitters.binary.reader import read_binary_plan
+    from tigris.runtime import Session
+
+    names = [f"input{index}" for index in range(len(shapes))]
+    output_shape = [sum(shape[0] for shape in shapes), *shapes[0][1:]]
+    path = _save(tmp_path, "concat",
+                 [helper.make_node("Concat", names, ["output"], axis=axis)],
+                 [helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+                  for name, shape in zip(names, shapes)],
+                 [helper.make_tensor_value_info("output", TensorProto.FLOAT, output_shape)])
+    rng = np.random.default_rng(0)
+    values = {name: rng.standard_normal(shape).astype(np.float32) for name, shape in zip(names, shapes)}
+    expected = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"]).run(None, values)[0]
+    plan = tmp_path / "concat.tgrs"
+    plan.write_bytes(emit_binary_bytes(plan_model(str(path), ("4K",))))
+    flags = {t["name"]: t["flags"] for t in read_binary_plan(plan.read_bytes())["tensors"]}
+
+    def stored(name, value):
+        return value if flags[name] & TENSOR_FLAG_LINEAR or value.ndim < 3 else np.moveaxis(value, 1, -1)
+
+    with Session(plan) as session:
+        actual = session.run({name: stored(name, value).copy() for name, value in values.items()})["output"]
+    if not flags["output"] & TENSOR_FLAG_LINEAR and actual.ndim >= 3:
+        actual = np.moveaxis(actual, -1, 1)
+    np.testing.assert_array_equal(actual, expected)
 
 
 @pytest.mark.parametrize(

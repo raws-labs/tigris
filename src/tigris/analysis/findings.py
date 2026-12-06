@@ -2,6 +2,8 @@
 
 Pure data, no formatting. Used by the compile and analyze commands."""
 
+
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -51,6 +53,9 @@ class Findings:
     # quantization
     is_float32: bool = False
     is_quantized: bool = False
+    # Operators of an int8 plan that compute in float32, between a Dequantize
+    # and a Quantize, counted by kind, most first.
+    float_operators: dict[str, int] = field(default_factory=dict)
 
     # deployment / plan size
     total_weight_bytes: int = 0
@@ -76,12 +81,21 @@ class Findings:
 
 def _weight_sizes(ag: AnalyzedGraph) -> tuple[list[int], list[int], int]:
     """Per-weight stored sizes, as written and with float weights as int8, and
-    the LZ4 size of the stored weights."""
-    from tigris.emitters.binary.writer import serialized_weight_bytes
+    the LZ4 size of the stored weights. A weight whose stored bytes equal an
+    earlier one's shares them, as the uncompressed writer stores it."""
+    from tigris.emitters.binary.writer import _serialized_weights, _StringTable, serialized_weight_bytes
 
-    raws = [serialized_weight_bytes(arr) for arr in ag.weight_data.values()]
-    int8_sizes = [arr.size if np.issubdtype(arr.dtype, np.floating) else len(raw)
-                  for arr, raw in zip(ag.weight_data.values(), raws)]
+    try:
+        raws = [raw for raw, _ in _serialized_weights(ag, _StringTable())[1]]
+    except ValueError:  # the plan does not serialize; size the weights as they are
+        raws = [serialized_weight_bytes(arr) for arr in ag.weight_data.values()]
+    sizes, int8_sizes, stored = [], [], set()
+    for arr, raw in zip(ag.weight_data.values(), raws):
+        if raw and raw in stored:
+            continue
+        stored.add(raw)
+        sizes.append(len(raw))
+        int8_sizes.append(arr.size if np.issubdtype(arr.dtype, np.floating) else len(raw))
 
     # LZ4 on the actual weight data (meaningful for the current dtype only)
     import lz4.block
@@ -91,7 +105,7 @@ def _weight_sizes(ag: AnalyzedGraph) -> tuple[list[int], list[int], int]:
     if blob:
         lz4_total = len(lz4.block.compress(blob, store_size=False))
 
-    return [len(raw) for raw in raws], int8_sizes, lz4_total
+    return sizes, int8_sizes, lz4_total
 
 
 def _aligned_weight_blob_size(sizes: list[int], alignment: int) -> int:
@@ -197,6 +211,11 @@ def compute_findings(ag: AnalyzedGraph, names: bool = False) -> Findings:
         for lt in ag.lifetimes.values()
     )
     f.is_quantized = ag.is_quantized
+    if ag.is_quantized:
+        kinds = Counter(op.op_type for op in ag.ops
+                        if op.op_type not in ("Dequantize", "Quantize") and op.outputs
+                        and (info := ag.tensors.get(op.outputs[0])) is not None and info.dtype == 1)
+        f.float_operators = dict(sorted(kinds.items(), key=lambda item: (-item[1], item[0])))
 
     # Deployment size: the plan as the writer serializes it, its subgraphs'
     # weights included; the int8 and LZ4 variants swap the weight blob.

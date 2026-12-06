@@ -573,7 +573,8 @@ def _fold_clamp_into_quantized_producer(ag: AnalyzedGraph) -> AnalyzedGraph:
                 or result.quant.scale.size != 1):
             continue
         code = int(quantize_int8(bound.reshape(-1), result.quant.scale[0],
-                                 result.quant.zero_point[0], ag.quantize_ties_even)[0])
+                                 result.quant.zero_point[0], ag.quantize_ties_even,
+                                 ag.quantize_reciprocal)[0])
         if code == (-128 if op.op_type == "Max" else 127):
             producer.outputs = [op.outputs[0]]
             del ag.tensors[source]

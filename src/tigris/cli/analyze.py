@@ -41,6 +41,7 @@ def _report(ag, findings, budget: int, source: str, tflm_arena: int | None, smal
             "unsupported_operators": list(f.unsupported_operators),
             "output_errors": list(f.output_errors),
             "dtype_errors": list(f.dtype_errors),
+            "float32_operators": dict(f.float_operators),
         },
         "tflite_micro": None if tflm_arena is None else {
             "tensor_arena_bytes": tflm_arena,
@@ -282,6 +283,10 @@ def summary(model: str, ag, findings, budget: int, tflm_arena: int | None,
         text.echo(line)
     for line in verdict_lines(f, budget, ag):
         text.echo(line)
+    if f.float_operators:
+        count = sum(f.float_operators.values())
+        text.echo(text.warn(f"{plural(count, 'operator')} run{'s' if count == 1 else ''} in float32") + ": "
+                  + ", ".join(f"{kind} {n}" for kind, n in f.float_operators.items()))
 
     memory = []
     if tflm_arena is not None:

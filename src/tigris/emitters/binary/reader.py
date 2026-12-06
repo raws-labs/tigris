@@ -16,6 +16,7 @@ from tigris import (
 )
 
 from .defs import (
+    FLAG_QUANTIZE_RECIPROCAL,
     FLAG_QUANTIZE_TIES_EVEN,
     FLAG_XIP,
     HEADER_SIZE,
@@ -85,7 +86,7 @@ def read_binary_plan(data: bytes, *, decompress_weights: bool = True) -> dict:
     """Parse a binary plan, optionally leaving weight blocks compressed.
 
     Returns a dict with keys: magic, version, file_size, num_tensors, num_ops,
-    num_stages, num_tile_plans, flags, quantize_ties_even, budget, peak,
+    num_stages, num_tile_plans, flags, quantize_ties_even, quantize_reciprocal, budget, peak,
     scheduled_peak (None before schema 11), model_name, tensors, ops, stages,
     tile_plans, model_inputs, model_outputs.
     """
@@ -110,7 +111,8 @@ def read_binary_plan(data: bytes, *, decompress_weights: bool = True) -> dict:
         raise ValueError(
             f"Unsupported schema version: {version} (expected one of: {supported})"
         )
-    if version >= SCHEMA_VERSION_QUANTIZE_RULE and flags & ~(FLAG_XIP | FLAG_QUANTIZE_TIES_EVEN):
+    known = FLAG_XIP | FLAG_QUANTIZE_TIES_EVEN | FLAG_QUANTIZE_RECIPROCAL
+    if version >= SCHEMA_VERSION_QUANTIZE_RULE and flags & ~known:
         raise ValueError(f"Unknown header flags: {flags:#010x}")
     if file_size != len(data):
         raise ValueError(f"File size mismatch: header says {file_size}, got {len(data)}")
@@ -532,6 +534,8 @@ def read_binary_plan(data: bytes, *, decompress_weights: bool = True) -> dict:
         # Before schema 12 every plan rounds ties away from zero, whatever its flags.
         "quantize_ties_even": (version >= SCHEMA_VERSION_QUANTIZE_RULE
                                and bool(flags & FLAG_QUANTIZE_TIES_EVEN)),
+        "quantize_reciprocal": (version >= SCHEMA_VERSION_QUANTIZE_RULE
+                                and bool(flags & FLAG_QUANTIZE_RECIPROCAL)),
         "budget": budget,
         "peak": peak,
         "scheduled_peak": scheduled_peak,

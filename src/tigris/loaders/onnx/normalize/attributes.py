@@ -133,7 +133,7 @@ def _lift_pad_operands(ag: AnalyzedGraph) -> AnalyzedGraph:
         name = _fresh_name(ag, f"{op.name}_fill")
         if output is not None and output.quant is not None:
             data = quantize_int8([value], output.quant.scale[0], output.quant.zero_point[0],
-                                  ag.quantize_ties_even)
+                                  ag.quantize_ties_even, ag.quantize_reciprocal)
             dtype = 3
         else:
             data = np.array([value], np.float32)

@@ -592,15 +592,17 @@ def test_reader_rejects_count_crossing_section_end(reader_plan, field, kind, siz
 
 
 @pytest.mark.parametrize("flags", [0, defs.FLAG_XIP, defs.FLAG_QUANTIZE_TIES_EVEN,
-                                   defs.FLAG_XIP | defs.FLAG_QUANTIZE_TIES_EVEN])
+                                   defs.FLAG_XIP | defs.FLAG_QUANTIZE_TIES_EVEN,
+                                   defs.FLAG_QUANTIZE_TIES_EVEN | defs.FLAG_QUANTIZE_RECIPROCAL])
 def test_reader_accepts_known_header_flags(flags):
     data = bytearray((Path(__file__).parent / "schema_compat" / "schema-v12-quantize-ties-even.tgrs").read_bytes())
     struct.pack_into("<I", data, 44, flags)
     plan = read_binary_plan(bytes(data))
     assert plan["quantize_ties_even"] == bool(flags & defs.FLAG_QUANTIZE_TIES_EVEN)
+    assert plan["quantize_reciprocal"] == bool(flags & defs.FLAG_QUANTIZE_RECIPROCAL)
 
 
-@pytest.mark.parametrize("flags", [0x4, 0x80000000])
+@pytest.mark.parametrize("flags", [0x8, 0x80000000])
 def test_reader_rejects_unknown_header_flags_from_schema_12(flags):
     data = bytearray((Path(__file__).parent / "schema_compat" / "schema-v12-quantize-ties-even.tgrs").read_bytes())
     struct.pack_into("<I", data, 44, flags | defs.FLAG_QUANTIZE_TIES_EVEN)
@@ -992,3 +994,39 @@ def test_loader_refuses_incomplete_group_geometry(tmp_path, field_offset):
     path.write_bytes(data)
     with pytest.raises(HostError):
         Session(path)
+
+
+@pytest.mark.usefixtures("require_host_library")
+def test_weights_with_equal_stored_bytes_share_them(tmp_path):
+    """A tied embedding: Gather reads E, MatMul reads its transpose, which the
+    writer stores in E's own byte order, so the plan holds E once."""
+    from tigris.analysis.findings import compute_findings
+    from tigris.runtime import Session
+
+    rng = np.random.default_rng(0)
+    table = rng.standard_normal((64, 16)).astype(np.float32)
+    graph = helper.make_graph(
+        [helper.make_node("Gather", ["E", "ids"], ["emb"]),
+         helper.make_node("Transpose", ["E"], ["Et"], perm=[1, 0]),
+         helper.make_node("MatMul", ["x", "Et"], ["logits"])],
+        "tied",
+        [helper.make_tensor_value_info("ids", TensorProto.INT64, [1, 4]),
+         helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 16])],
+        [helper.make_tensor_value_info("emb", TensorProto.FLOAT, [1, 4, 16]),
+         helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 64])],
+        [numpy_helper.from_array(table, "E")])
+    path = tmp_path / "tied.onnx"
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8), path)
+    ag = plan_model(str(path), ("8M",))
+    data = emit_binary_bytes(ag)
+    weights = read_binary_plan(data)["weights"]
+    assert len(weights) == 2 and weights[0]["offset"] == weights[1]["offset"]
+    assert compute_findings(ag).total_weight_bytes == table.nbytes
+    plan = tmp_path / "tied.tgrs"
+    plan.write_bytes(data)
+    ids = np.array([[3, 63, 0, 17]], np.int64)
+    x = rng.standard_normal((1, 16)).astype(np.float32)
+    with Session(plan) as session:
+        out = session.run({"ids": ids, "x": x})
+    np.testing.assert_array_equal(out["emb"].transpose(0, 2, 1), table[ids])
+    np.testing.assert_allclose(out["logits"], x @ table.T, rtol=1e-6, atol=1e-6)
