@@ -147,7 +147,11 @@ def test_int8_gelu_reads_a_per_channel_convolution(tmp_path):
     path = tmp_path / "model.onnx"
     onnx.save(model, path)
     values = rng.uniform(-2.5, 2.5, shape).astype(np.float32)
-    expected = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"]).run(
+    # Fused into QLinearConv, ONNX Runtime's u8s8 kernels on x86 without VNNI
+    # saturate these 8-bit weights, so the reference runs the graph as written.
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    expected = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"]).run(
         None, {"input": values})[0]
     ag = plan_model(str(path), ("1M", "8M"))
     assert [op.op_type for op in ag.ops] == ["Conv", "Gelu"]
