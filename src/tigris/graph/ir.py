@@ -272,6 +272,10 @@ class AnalyzedGraph:
     # even, as ONNX QuantizeLinear does; False for a TFLite model, whose
     # QUANTIZE rounds ties away from zero. The plan's header flags record it.
     quantize_ties_even: bool = True
+    # True when float32 is scaled by the float32 reciprocal of the scale before
+    # rounding, as PyTorch's quantize_per_tensor does; False when it is divided
+    # by the scale. The plan's header flags record it.
+    quantize_reciprocal: bool = False
     # Variables kept across invocations: each a model input holding the value
     # from the last invocation and, when this one assigns it, a model output,
     # by position in model_inputs and model_outputs, with its initial value.

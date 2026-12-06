@@ -556,6 +556,45 @@ def _inner_axis_concat_case(*, axis: int, quantized: bool) -> ContractCase:
                         ("Conv", "Concat"), mem_budget="16K")
 
 
+def _outermost_axis_concat_case(*, quantized: bool) -> ContractCase:
+    """A feature map behind a convolution and a second one joined on the
+    outermost axis, which appends the second's elements to the first's."""
+    channels, height, width = 4, 6, 6
+    rng = np.random.default_rng(25)
+    weight = (rng.normal(size=(channels, channels, 3, 3)) * 0.25).astype(np.float32)
+    data = rng.uniform(-1.0, 1.0, size=(1, channels, height, width)).astype(np.float32)
+    other = rng.uniform(-1.0, 1.0, size=(2, channels, height, width)).astype(np.float32)
+    initializers = [numpy_helper.from_array(weight, "weight")]
+    conv = dict(kernel_shape=[3, 3], pads=[1, 1, 1, 1])
+    if quantized:
+        initializers += _scalars(inp=(0.008, 0), w=(0.01, 0), act=(0.03, 0))
+        nodes = [
+            *_qdq("input", "inp_s", "inp_z", "x"),
+            *_qdq("other", "act_s", "act_z", "y"),
+            *_qdq("weight", "w_s", "w_z", "wdq"),
+            helper.make_node("Conv", ["x", "wdq"], ["raw"], **conv),
+            *_qdq("raw", "act_s", "act_z", "c"),
+            helper.make_node("Concat", ["c", "y"], ["joined"], axis=0),
+            *_qdq("joined", "act_s", "act_z", "output"),
+        ]
+    else:
+        nodes = [
+            helper.make_node("Conv", ["input", "weight"], ["c"], **conv),
+            helper.make_node("Concat", ["c", "other"], ["output"], axis=0),
+        ]
+    label = f"{'int8' if quantized else 'float'}_concat_axis0"
+    model = _model(
+        label, nodes,
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, channels, height, width]),
+         helper.make_tensor_value_info("other", TensorProto.FLOAT, [2, channels, height, width])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [3, channels, height, width])],
+        initializers, opset=14,
+    )
+    return ContractCase(label, model, copy.deepcopy(model), {"input": data, "other": other},
+                        ("Conv", "Transpose", "Reshape", "Transpose", "Reshape", "Concat",
+                         "Reshape", "Transpose"), mem_budget="16K")
+
+
 def _channel_split_case(*, quantized: bool) -> ContractCase:
     """A feature map cut into unequal channel groups, each an interleaved run
     per pixel, recombined by a product."""

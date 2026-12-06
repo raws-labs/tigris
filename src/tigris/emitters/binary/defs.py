@@ -128,6 +128,9 @@ FLAG_XIP = 0x01  # weights are execute-in-place from flash
 # Schema 12+: float32 quantizes to int8 with ties to even (ONNX QuantizeLinear);
 # clear, ties go away from zero (TFLite QUANTIZE). Both divide in float32.
 FLAG_QUANTIZE_TIES_EVEN = 0x02
+# Schema 12+: float32 is multiplied by the float32 reciprocal of the scale
+# (PyTorch quantize_per_tensor) instead of divided by it, then rounded as above.
+FLAG_QUANTIZE_RECIPROCAL = 0x04
 
 # Tensor flags
 TENSOR_FLAG_CONSTANT = 0x01

@@ -43,6 +43,7 @@ from .defs import (
     ACT_RELU,
     ACT_RELU6,
     COMPRESS_LZ4,
+    FLAG_QUANTIZE_RECIPROCAL,
     FLAG_QUANTIZE_TIES_EVEN,
     FLAG_XIP,
     HEADER_SIZE,
@@ -482,18 +483,23 @@ def serialized_weight_bytes(arr: np.ndarray) -> bytes:
     return arr.astype(np.float32).tobytes()
 
 
-def _aligned_blob(raws) -> tuple[bytes, list[int]]:
+def _aligned_blob(raws, share: bool = False) -> tuple[bytes, list[int]]:
     """Concatenate weights so each starts WEIGHT_ALIGN-aligned; return the blob and offsets.
 
     Combined with a WEIGHT_ALIGN-aligned base (the plan section, or the fast
     arena a block decompresses into) every weight/bias pointer is aligned for
-    the opt kernels.
+    the opt kernels. With ``share``, weights with equal bytes are stored once.
     """
     blob = bytearray()
     offsets: list[int] = []
+    stored: dict[bytes, int] = {}
     for raw in raws:
+        if share and raw and raw in stored:
+            offsets.append(stored[raw])
+            continue
         blob.extend(b"\x00" * ((-len(blob)) % WEIGHT_ALIGN))
         offsets.append(len(blob))
+        stored[raw] = len(blob)
         blob.extend(raw)
     return bytes(blob), offsets
 
@@ -511,7 +517,9 @@ def _build_weights(
         return b"", {}
 
     weight_idx, weights = _serialized_weights(ag, strings)
-    blob, offsets = _aligned_blob(raw for raw, _ in weights)
+    # A loaded plan reads its weights in place, so entries may share bytes; a
+    # stage block refuses that, so compressed weights stay separate.
+    blob, offsets = _aligned_blob((raw for raw, _ in weights), share=True)
     entries = b"".join(
         WEIGHT_ENTRY_STRUCT.pack(name_off, offset, len(raw))
         for (raw, name_off), offset in zip(weights, offsets)
@@ -1150,7 +1158,8 @@ def _compute_act_bounds(
     if fused_act == ACT_RELU:
         return act_min, 127
     # ACT_RELU6: 6.0 in the output encoding, by the plan's float32 quantization rule.
-    return act_min, int(quantize_int8([6.0], qp.scale[0], output_zp, ag.quantize_ties_even)[0])
+    return act_min, int(quantize_int8([6.0], qp.scale[0], output_zp, ag.quantize_ties_even,
+                                      ag.quantize_reciprocal)[0])
 
 
 def _fused_activation(op: OpNode) -> int:
@@ -1857,6 +1866,8 @@ def _emit(
 
     num_qp = len(quant_idx_map) if quant_idx_map else 0
     header_flags = FLAG_QUANTIZE_TIES_EVEN if ag.quantize_ties_even else 0
+    if ag.quantize_reciprocal:
+        header_flags |= FLAG_QUANTIZE_RECIPROCAL
     if xip:
         header_flags |= FLAG_XIP
     header = HEADER_STRUCT.pack(

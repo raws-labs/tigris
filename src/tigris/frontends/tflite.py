@@ -34,6 +34,8 @@ STATE_KEY = "tigris.state"
 # the default when absent, or "half_away_from_zero" as TFLite's QUANTIZE.
 QUANTIZE_ROUNDING_KEY = "tigris.quantize_rounding"
 QUANTIZE_ROUNDING = {"half_to_even": True, "half_away_from_zero": False}
+QUANTIZE_SCALING_KEY = "tigris.quantize_scaling"
+QUANTIZE_SCALING = {"divide": False, "reciprocal": True}
 
 _ACTIVATIONS = {0: "none", 1: "relu", 2: "relu_n1_to_1", 3: "relu6", 4: "tanh", 5: "sign_bit"}
 _NUMPY = {"FLOAT32": np.float32, "INT32": np.int32, "INT8": np.int8, "UINT8": np.uint8,

@@ -78,13 +78,15 @@ def same_padding(input_size: int, output_size: int, kernel: int, stride: int) ->
     return total // 2, total - total // 2
 
 
-def quantize_int8(values, scale, zero_point, ties_even: bool) -> np.ndarray:
+def quantize_int8(values, scale, zero_point, ties_even: bool, reciprocal: bool = False) -> np.ndarray:
     """Float values in an int8 encoding as the plan's rule computes it: a
-    float32 division by the scale, rounded with ties to even (ONNX
-    QuantizeLinear) or away from zero (TFLite QUANTIZE), plus the zero point,
-    clamped; NaN gives -128, as the runtime and ONNX Runtime give.
+    float32 division by the scale, or with ``reciprocal`` a float32 product
+    with its reciprocal (PyTorch quantize_per_tensor), rounded with ties to
+    even (ONNX QuantizeLinear) or away from zero (TFLite QUANTIZE), plus the
+    zero point, clamped; NaN gives -128, as the runtime and ONNX Runtime give.
     ``scale`` and ``zero_point`` broadcast against ``values``."""
-    ratio = (np.asarray(values, np.float32) / np.asarray(scale, np.float32)).astype(np.float64)
+    values, scale = np.asarray(values, np.float32), np.asarray(scale, np.float32)
+    ratio = (values * (np.float32(1) / scale) if reciprocal else values / scale).astype(np.float64)
     rounded = np.rint(ratio) if ties_even else np.sign(ratio) * np.floor(np.abs(ratio) + 0.5)
     level = np.where(np.isnan(rounded), -128.0, rounded + np.asarray(zero_point, np.float64))
     return np.clip(level, -128, 127).astype(np.int8)
