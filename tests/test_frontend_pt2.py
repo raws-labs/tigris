@@ -278,8 +278,9 @@ def test_an_lstm_runs_as_torch_computes_it(tmp_path, batch_first):
 
 
 @pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("batch", [1, 3])
 @pytest.mark.parametrize("kind", ["LSTM", "GRU"])
-def test_a_stacked_recurrent_layer_runs_as_torch_computes_it(tmp_path, kind):
+def test_a_stacked_recurrent_layer_runs_as_torch_computes_it(tmp_path, kind, batch):
     """torch.onnx joins each layer's final state on the outermost axis."""
     torch = _require("torch")
     _require("onnxscript")
@@ -297,7 +298,7 @@ def test_a_stacked_recurrent_layer_runs_as_torch_computes_it(tmp_path, kind):
             return sequence, state[0] if kind == "LSTM" else state
 
     model = Stacked().eval()
-    x = torch.randn(3, 5, 6)
+    x = torch.randn(batch, 5, 6)
     program = tmp_path / "stacked.pt2"
     torch.export.save(torch.export.export(model, (x,)), program)
     plan = tmp_path / "stacked.tgrs"
@@ -308,7 +309,7 @@ def test_a_stacked_recurrent_layer_runs_as_torch_computes_it(tmp_path, kind):
         outputs = session.run({item["name"]: x.numpy().transpose(0, 2, 1).copy()})
     expected = [value.detach().numpy() for value in model(x)]
     stored = {t["name"]: t["flags"] for t in read_binary_plan(plan.read_bytes())["tensors"]}
-    assert expected[1].shape == (2, 3, 10)
+    assert expected[1].shape == (2, batch, 10)
     for (name, actual), wanted in zip(outputs.items(), expected):
         if not stored[name] & TENSOR_FLAG_LINEAR:
             actual = np.moveaxis(actual, -1, 1)

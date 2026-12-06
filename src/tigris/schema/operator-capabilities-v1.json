@@ -1117,7 +1117,7 @@
     },
     {
       "constraints": [
-        "state kept between runs; int8 with int16 state and time weights; untiled"
+        "state kept between runs; int8 with int16 state and time weights; bands along the batch"
       ],
       "opcode": 85,
       "operator": "Svdf",
@@ -1130,7 +1130,7 @@
     },
     {
       "constraints": [
-        "hidden and cell state kept between runs, or for a forward ONNX LSTM started each run from constant initial states; every gate, no peepholes, projection or layer normalization; tanh cell activation; int8 with an int16 cell state, the ONNX form float32 only; untiled"
+        "hidden and cell state kept between runs, or for a forward ONNX LSTM started each run from constant initial states; every gate, no peepholes, projection or layer normalization; tanh cell activation; int8 with an int16 cell state, the ONNX form float32 only; bands along the batch"
       ],
       "opcode": 86,
       "operator": "Lstm",
