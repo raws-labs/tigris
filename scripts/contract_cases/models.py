@@ -12,7 +12,7 @@ from onnx import TensorProto, helper, numpy_helper
 from tigris.frontends.tflite import STATE_KEY
 
 from .common import ContractCase, _model, _qdq, _scalars, _vi
-from .fixtures import build_ds_cnn, build_fc_autoencoder, build_tcn
+from .fixtures import build_ds_cnn, build_fc_autoencoder, build_tcn, recurrent_between_qdq
 
 
 def _svdf_case(projected: bool = False) -> ContractCase:
@@ -300,6 +300,19 @@ def _onnx_lstm_case(name: str, *, layout: int = 0, batch: int = 2, steps: int = 
                         # model order, and a Reshape drops ONNX's direction axis per result.
                         expected_operators=("Transpose", "Lstm",
                                             *("Reshape", "Transpose") * len(outputs)))
+
+
+def _int8_onnx_lstm_case(name: str, *, encoded: bool) -> ContractCase:
+    """An ONNX LSTM in an int8 model, its sequence quantized after it, against
+    ONNX Runtime's. It runs in float32 on the float32 model input, or with
+    ``encoded`` on the values the DequantizeLinear operators of its input and
+    int8 weights give."""
+    float_case = _onnx_lstm_case(name, results=("y",), initial=False)
+    model = recurrent_between_qdq(float_case.compile_model, encoded, encoded)
+    return ContractCase(name=name, compile_model=model, reference_model=model,
+                        inputs=float_case.inputs, reference_unoptimized=True,
+                        expected_operators=(*("Dequantize",) * encoded, "Transpose", "Lstm",
+                                            "Reshape", "Quantize", "Transpose"))
 
 
 def _squeeze_excitation_case(*, quantized: bool) -> ContractCase:

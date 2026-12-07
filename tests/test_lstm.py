@@ -13,6 +13,8 @@ from tigris.cli import cli
 from tigris.loaders import load_model
 from tigris.runtime import Session
 
+from scripts.contract_cases.fixtures import recurrent_between_qdq
+
 STEPS, BATCH, FEATURES, HIDDEN = 4, 2, 3, 5
 
 
@@ -190,19 +192,20 @@ def test_a_computed_operand_is_refused(tmp_path, position, reason):
     assert f"LSTM_0 (LSTM: {reason})" in " ".join(result.output.split())
 
 
-def test_an_lstm_in_a_quantized_graph_is_refused_as_int8(tmp_path):
-    model = _lstm_model(results=("y", "", ""))
-    scale = numpy_helper.from_array(np.asarray(0.02, np.float32), "scale")
-    zero = numpy_helper.from_array(np.asarray(0, np.int8), "zero")
-    model.graph.initializer.extend([scale, zero])
-    nodes = list(model.graph.node)
-    nodes[-1].input[0] = "xd"
-    del model.graph.node[:]
-    model.graph.node.extend([
-        helper.make_node("QuantizeLinear", ["x", "scale", "zero"], ["xq"]),
-        helper.make_node("DequantizeLinear", ["xq", "scale", "zero"], ["xd"]),
-        *nodes])
-    result, _ = _compile(tmp_path, model)
-    assert result.exit_code != 0
-    assert "(LSTM: int8 LSTM is not supported; LSTM runs in float32 models only)" in \
-        " ".join(result.output.split())
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("encoded_input", [False, True], ids=["float_input", "int8_input"])
+@pytest.mark.parametrize("encoded_weights", [False, True], ids=["float_weights", "int8_weights"])
+def test_an_lstm_in_an_int8_model_runs_in_float32(tmp_path, encoded_input, encoded_weights):
+    """The Lstm computes in float32 on the values the DequantizeLinear operators
+    give, as ONNX Runtime does; its sequence is quantized after it."""
+    model = recurrent_between_qdq(_lstm_model(results=("y", "", "")), encoded_input, encoded_weights)
+    result, plan = _compile(tmp_path, model)
+    assert result.exit_code == 0, result.output
+    assert "Lstm 1" in next(line for line in result.output.splitlines() if "run in float32" in line)
+    x = np.random.default_rng(14).uniform(-2, 2, (STEPS, BATCH, FEATURES)).astype(np.float32)
+    (expected,) = ort.InferenceSession(model.SerializeToString(),
+                                       providers=["CPUExecutionProvider"]).run(None, {"x": x})
+    with Session(plan) as session:
+        actual = session.run({"x": np.moveaxis(x, 1, -1).copy()})["out"]
+    # A float32 sum in another order can land on the other side of a rounding step.
+    assert np.abs(np.moveaxis(actual, -1, 1) - expected).max() <= 1.001 / 127

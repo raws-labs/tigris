@@ -500,6 +500,48 @@ def test_a_hard_sigmoid_gate_folds_into_its_quantized_convolution(tmp_path):
             assert np.abs(actual - expected).max() <= step * 1.001
 
 
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("quantizer", ["cortex-m", "xnnpack"])
+def test_a_quantized_model_runs_its_lstm_in_float32(tmp_path, quantizer):
+    """Neither quantizer annotates an LSTM, so it reads the float32 input or
+    the values a DequantizeLinear gives and runs in float32 between the int8
+    operators. A float32 sum in another order can move the encoded output by
+    one step."""
+    torch = _require("torch")
+    _require("onnxscript")
+    from tigris.runtime import Session
+
+    class Tagger(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lstm = torch.nn.LSTM(6, 10, batch_first=True)
+            self.fc = torch.nn.Linear(10, 4)
+
+        def forward(self, x):
+            return self.fc(self.lstm(x)[0])
+
+    torch.manual_seed(0)
+    samples = [torch.randn(1, 5, 6) for _ in range(16)]
+    converted = _quantized_program(Tagger().eval(), samples, quantizer)
+    path = tmp_path / "tagger.pt2"
+    torch.export.save(converted, path)
+    plan = tmp_path / "tagger.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(path), "-m", "64K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    assert "Lstm 1" in next(line for line in result.output.splitlines() if "run in float32" in line)
+    contents = read_binary_plan(plan.read_bytes())
+    output = contents["tensors"][contents["model_outputs"][0]]
+    step = contents["quant_params"][output["quant_param_idx"]]["scale"]
+    program = converted.module()
+    with Session(plan) as session:
+        (item,) = session.inputs
+        for x in samples:
+            (actual,) = session.run({item["name"]: x.numpy().transpose(0, 2, 1).copy()}).values()
+            if not output["flags"] & TENSOR_FLAG_LINEAR:
+                actual = np.moveaxis(actual, -1, 1)
+            assert np.abs(actual - program(x).detach().numpy()).max() <= step * 1.001
+
+
 def test_the_clamp_before_a_hard_swish_folds_into_its_quantized_convolution(tmp_path):
     """The quantizer writes a Conv followed by Hardswish as Conv, a clamp at -3
     and a quantize, so the Conv result has no encoding of its own; the Conv
@@ -547,6 +589,27 @@ def test_the_clamp_before_a_hard_swish_folds_into_its_quantized_convolution(tmp_
             assert np.abs(actual - expected).max() <= tolerance * 1.001
 
 
+def _quantized_program(model, samples, quantizer):
+    """``model`` through PT2E with the Cortex-M or the XNNPACK quantizer,
+    calibrated on ``samples``."""
+    torch = _require("torch")
+    _require("executorch")
+    from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+
+    if quantizer == "cortex-m":
+        from executorch.backends.cortex_m.quantizer.quantizer import CortexMQuantizer
+        chosen = CortexMQuantizer()
+    else:
+        from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
+            XNNPACKQuantizer, get_symmetric_quantization_config)
+        chosen = XNNPACKQuantizer().set_global(get_symmetric_quantization_config())
+    graph = prepare_pt2e(torch.export.export(model, (samples[0],)).module(check_guards=False),
+                         chosen)
+    for x in samples:
+        graph(x)
+    return torch.export.export(convert_pt2e(graph), (samples[0],))
+
+
 @pytest.mark.usefixtures("require_host_library")
 @pytest.mark.parametrize("quantizer", ["cortex-m", "xnnpack"])
 def test_a_quantized_linear_over_a_sequence_runs_in_int8(tmp_path, quantizer):
@@ -558,28 +621,13 @@ def test_a_quantized_linear_over_a_sequence_runs_in_int8(tmp_path, quantizer):
     within one output step of the program, which rounds in float."""
     torch = _require("torch")
     _require("onnxscript")
-    _require("executorch")
-    from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
-
     from tigris.runtime import Session
-
-    if quantizer == "cortex-m":
-        from executorch.backends.cortex_m.quantizer.quantizer import CortexMQuantizer
-        chosen = CortexMQuantizer()
-    else:
-        from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
-            XNNPACKQuantizer, get_symmetric_quantization_config)
-        chosen = XNNPACKQuantizer().set_global(get_symmetric_quantization_config())
 
     torch.manual_seed(6)
     nn = torch.nn
     model = nn.Sequential(nn.Linear(6, 10), nn.ReLU(), nn.Linear(10, 4)).eval()
     samples = [torch.randn(2, 5, 6) for _ in range(8)]
-    graph = prepare_pt2e(torch.export.export(model, (samples[0],)).module(check_guards=False),
-                         chosen)
-    for x in samples:
-        graph(x)
-    converted = torch.export.export(convert_pt2e(graph), (samples[0],))
+    converted = _quantized_program(model, samples, quantizer)
     path = tmp_path / "linear.pt2"
     torch.export.save(converted, path)
     plan = tmp_path / "linear.tgrs"

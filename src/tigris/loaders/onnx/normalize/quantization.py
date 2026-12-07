@@ -331,7 +331,9 @@ def _float_sections(
         from_section = any(uses.producers.get(n) in float_ops and n in ag.tensors
                            and ag.tensors[n].dtype == 1 for n in op.inputs)
         float_output = any(n in ag.tensors and ag.tensors[n].dtype == 1 for n in op.outputs)
-        if (op.op_type not in _TYPED_OPS and float_output
+        # An Lstm states its types when its weights are int8 and its scales stated.
+        typed = op.op_type in _TYPED_OPS and not (op.op_type == "Lstm" and unencoded_constant)
+        if (not typed and float_output
                 and (unencoded_constant or from_section or (from_dequantize and i not in integer_ops))):
             float_ops.add(i)
     float_results = {n for i in float_ops for n in ag.ops[i].outputs}
@@ -355,11 +357,11 @@ def _from_activation_dequantize(ag: AnalyzedGraph, uses: _Uses, op: OpNode) -> b
 def _float_constant_boundary(
     ag: AnalyzedGraph, uses: _Uses, op: OpNode, float_required: set[int],
 ) -> bool:
-    """Whether ``op``, a product with a float32 weight or a binary operator over
-    a dequantized activation and a float32 constant, retains its float
-    arithmetic.
+    """Whether ``op``, a product or Lstm with a float32 weight or a binary
+    operator over a dequantized activation and a float32 constant, retains its
+    float arithmetic.
 
-    A product does: its weight states no scale, as in a convolution the
+    A product or Lstm does: its weight states no scale, as in a convolution the
     quantizer left out. A binary operator does when its result is required in
     float, or when it is not an Add or Mul, or a Sub or Div by a constant on
     the right, over one constant holding a single finite value (for Div, a
@@ -368,6 +370,8 @@ def _float_constant_boundary(
     constants = [n for n in op.inputs if n in ag.weight_data
                  and ag.weight_data[n].dtype == np.float32]
     if op.op_type in _PRODUCT_OPS and any(n in constants for n in op.inputs[:2]):
+        return True
+    if op.op_type == "Lstm" and op.inputs[1:2] and op.inputs[1] in constants:
         return True
     if op.op_type not in _BINARY_OPS or not constants or not _from_activation_dequantize(ag, uses, op):
         return False

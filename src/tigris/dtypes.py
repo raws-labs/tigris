@@ -37,6 +37,10 @@ def check_dtype_signatures(tensors, operators, model_inputs, model_outputs, stat
               for name in outputs}
     sections = {name for kind, _, outputs in operators if kind in _FLOAT_WRITERS
                 for name in outputs if name in by_name and by_name[name][0] == 1}
+    # In an int8 plan a float32 model input also starts a section.
+    if any(dtype == 3 and not constant for dtype, constant, _ in by_name.values()):
+        sections.update(name for name in model_inputs
+                        if name in by_name and by_name[name][0] == 1 and not by_name[name][1])
     section_ops = set()
     changed = True
     while changed:
@@ -57,7 +61,9 @@ def check_dtype_signatures(tensors, operators, model_inputs, model_outputs, stat
     for name in stated | sections:
         if any(name in inputs and kind not in _FLOAT_READERS and index not in section_ops
                for index, (kind, inputs, _) in enumerate(operators)):
-            issues.append(f"float32 result {name} must not be read by another operator")
+            issues.append(f"float32 input {name} must not be read by an int8 operator"
+                          if name in model_inputs else
+                          f"float32 result {name} must not be read by another operator")
     stated.update(sections)
     if any(dtype == 3 and not constant for dtype, constant, _ in by_name.values()):
         for name, (dtype, constant, _) in by_name.items():

@@ -1610,7 +1610,8 @@ def _gru_cases() -> list[ContractCase]:
 
 def _onnx_lstm_cases() -> list[ContractCase]:
     """Float ONNX LSTMs with and without initial states, hidden wider and
-    narrower than the features, sequence or batch first, reading each result."""
+    narrower than the features, sequence or batch first, reading each result,
+    and an ONNX LSTM in an int8 model on a float32 or an encoded input."""
     return [
         models._onnx_lstm_case("onnx_lstm"),
         models._onnx_lstm_case("onnx_lstm_from_zero", steps=3, features=6, hidden=4,
@@ -1618,6 +1619,8 @@ def _onnx_lstm_cases() -> list[ContractCase]:
         # One batch row of each operand fits the 256 B band budget.
         models._onnx_lstm_case("onnx_lstm_batch_first", layout=1, steps=3, features=6,
                                results=("y", "y_c")),
+        models._int8_onnx_lstm_case("int8_onnx_lstm_float_input", encoded=False),
+        models._int8_onnx_lstm_case("int8_onnx_lstm_encoded", encoded=True),
     ]
 
 
@@ -1953,7 +1956,8 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
     cases.extend(replace(case, name=case.name + "_bands", mem_budget="256",
                          slow_budget="64K", expect_tiled=True, exact_untiled=True,
                          tiled_operators=tuple(k for k in case.expected_operators
-                                               if k not in {"Conv", "Mul", "Transpose", "Reshape"}))
+                                               if k not in {"Conv", "Mul", "Transpose", "Reshape",
+                                                            "Quantize", "Dequantize"}))
                  for case in tight_cases)
     cases.extend(reduction._arg_case(kind, 2, q, False, tiled=True, leading=True)
                  for q in (False, True) for kind in ("ArgMax", "ArgMin"))

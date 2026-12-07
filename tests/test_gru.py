@@ -12,6 +12,8 @@ from tigris.cli import cli
 from tigris.loaders import load_model
 from tigris.runtime import Session
 
+from scripts.contract_cases.fixtures import recurrent_between_qdq
+
 STEPS, BATCH, FEATURES, HIDDEN = 4, 2, 3, 5
 
 
@@ -134,32 +136,21 @@ def test_a_computed_initial_state_is_refused(tmp_path):
     assert "GRU_0 (GRU: GRU initial_h must be absent or constant)" in " ".join(result.output.split())
 
 
-def test_a_gru_in_a_quantized_graph_is_refused_as_int8(tmp_path):
-    """The GRU sits between a DequantizeLinear and a QuantizeLinear; the
-    Gather after it reads float32 and writes the encoded value, which the plan
-    check refuses rather than the Gather failing on its own."""
-    model = _gru_model(results=("y", ""))
-    scale = numpy_helper.from_array(np.asarray(0.02, np.float32), "scale")
-    zero = numpy_helper.from_array(np.asarray(0, np.int8), "zero")
-    last = numpy_helper.from_array(np.asarray(-1, np.int64), "last")
-    model.graph.initializer.extend([scale, zero, last])
-    nodes = list(model.graph.node)
-    nodes[-1].input[0] = "xd"
-    del model.graph.node[:]
-    model.graph.node.extend([
-        helper.make_node("QuantizeLinear", ["x", "scale", "zero"], ["xq"]),
-        helper.make_node("DequantizeLinear", ["xq", "scale", "zero"], ["xd"]),
-        *nodes,
-        helper.make_node("Gather", ["y", "last"], ["step"], axis=0),
-        helper.make_node("QuantizeLinear", ["step", "scale", "zero"], ["stepq"]),
-        helper.make_node("DequantizeLinear", ["stepq", "scale", "zero"], ["out"])])
-    del model.graph.output[:]
-    model.graph.output.append(_input("out", [1, BATCH, HIDDEN]))
-    result, _ = _compile(tmp_path, model)
-    assert result.exit_code != 0
-    assert "(GRU: int8 GRU is not supported; GRU runs in float32 models only)" in \
-        " ".join(result.output.split())
-    assert "requires matching" not in result.output
+@pytest.mark.usefixtures("require_host_library")
+def test_a_gru_in_an_int8_model_runs_in_float32(tmp_path):
+    """The GRU sits between a DequantizeLinear and a QuantizeLinear and reads
+    int8 weights a DequantizeLinear gives; it computes in float32 on their
+    values, as ONNX Runtime does."""
+    model = recurrent_between_qdq(_gru_model(results=("y", "")), True, True)
+    result, plan = _compile(tmp_path, model)
+    assert result.exit_code == 0, result.output
+    assert "Gru 1" in next(line for line in result.output.splitlines() if "run in float32" in line)
+    x = np.random.default_rng(9).uniform(-2, 2, (STEPS, BATCH, FEATURES)).astype(np.float32)
+    (expected,) = ort.InferenceSession(model.SerializeToString(),
+                                       providers=["CPUExecutionProvider"]).run(None, {"x": x})
+    with Session(plan) as session:
+        actual = session.run({"x": np.moveaxis(x, 1, -1).copy()})["out"]
+    assert np.abs(np.moveaxis(actual, -1, 1) - expected).max() <= 1.001 / 127
 
 
 @pytest.mark.usefixtures("require_host_library")

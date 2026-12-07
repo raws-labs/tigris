@@ -437,14 +437,14 @@ def test_cli_rejects_core_only_options_for_app(linear_3op_path, option):
 
 def test_codegen_rejects_plan_with_mixed_serialized_dtypes(qdq_conv_path):
     ag = plan_model(qdq_conv_path, (4096,))
-    data = bytearray(emit_binary_bytes(ag))
-
-    data[section_entries(data)[SEC_TENSORS][1] + 11] = TensorProto.FLOAT
-
-    with pytest.raises(
-        ValueError, match="cannot select one graph-wide runtime dispatcher"
-    ):
-        generate_c(read_binary_plan(bytes(data)), "reference")
+    plan = emit_binary_bytes(ag)
+    # Tensor 0 is the model input the Conv reads, tensor 1 the output it writes.
+    for tensor, refusal in ((0, "float32 input 0 must not be read by an int8 operator"),
+                            (1, "cannot select one graph-wide runtime dispatcher")):
+        data = bytearray(plan)
+        data[section_entries(data)[SEC_TENSORS][1] + 16 * tensor + 11] = TensorProto.FLOAT
+        with pytest.raises(ValueError, match=refusal):
+            generate_c(read_binary_plan(bytes(data)), "reference")
 
 
 def test_codegen_rejects_plan_without_executable_stages(linear_3op_path):
