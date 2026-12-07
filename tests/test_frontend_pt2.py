@@ -502,8 +502,9 @@ def test_a_hard_sigmoid_gate_folds_into_its_quantized_convolution(tmp_path):
 
 @pytest.mark.usefixtures("require_host_library")
 @pytest.mark.parametrize("quantizer", ["cortex-m", "xnnpack"])
-def test_a_quantized_model_runs_its_lstm_in_float32(tmp_path, quantizer):
-    """Neither quantizer annotates an LSTM, so it reads the float32 input or
+@pytest.mark.parametrize("cell", ["LSTM", "GRU"])
+def test_a_quantized_model_runs_its_recurrent_layer_in_float32(tmp_path, quantizer, cell):
+    """Neither quantizer annotates an LSTM or GRU, so it reads the float32 input or
     the values a DequantizeLinear gives and runs in float32 between the int8
     operators. A float32 sum in another order can move the encoded output by
     one step."""
@@ -514,11 +515,11 @@ def test_a_quantized_model_runs_its_lstm_in_float32(tmp_path, quantizer):
     class Tagger(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.lstm = torch.nn.LSTM(6, 10, batch_first=True)
+            self.rnn = getattr(torch.nn, cell)(6, 10, batch_first=True)
             self.fc = torch.nn.Linear(10, 4)
 
         def forward(self, x):
-            return self.fc(self.lstm(x)[0])
+            return self.fc(self.rnn(x)[0])
 
     torch.manual_seed(0)
     samples = [torch.randn(1, 5, 6) for _ in range(16)]
@@ -528,7 +529,8 @@ def test_a_quantized_model_runs_its_lstm_in_float32(tmp_path, quantizer):
     plan = tmp_path / "tagger.tgrs"
     result = CliRunner().invoke(cli, ["compile", str(path), "-m", "64K", "-o", str(plan)])
     assert result.exit_code == 0, result.output
-    assert "Lstm 1" in next(line for line in result.output.splitlines() if "run in float32" in line)
+    float_line = next(line for line in result.output.splitlines() if "run in float32" in line)
+    assert f"{cell.capitalize()} 1" in float_line
     contents = read_binary_plan(plan.read_bytes())
     output = contents["tensors"][contents["model_outputs"][0]]
     step = contents["quant_params"][output["quant_param_idx"]]["scale"]
