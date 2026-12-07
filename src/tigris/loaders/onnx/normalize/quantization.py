@@ -327,7 +327,9 @@ def _float_sections(
         if op.op_type in _QDQ_TYPES:
             continue
         unencoded_constant = _float_constant_boundary(ag, uses, op, float_required)
-        from_dequantize = _from_activation_dequantize(ag, uses, op)
+        # A float32 model input starts a section, as a DequantizeLinear does.
+        from_dequantize = _from_activation_dequantize(ag, uses, op) or any(
+            n in ag.model_inputs and ag.tensors[n].dtype == 1 for n in op.inputs)
         from_section = any(uses.producers.get(n) in float_ops and n in ag.tensors
                            and ag.tensors[n].dtype == 1 for n in op.inputs)
         float_output = any(n in ag.tensors and ag.tensors[n].dtype == 1 for n in op.outputs)
