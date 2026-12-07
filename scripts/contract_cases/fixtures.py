@@ -194,3 +194,38 @@ def build_tcn() -> onnx.ModelProto:
     model.ir_version = 8
     onnx.checker.check_model(model)
     return model
+
+
+def recurrent_between_qdq(model, encoded_input, encoded_weights):
+    """The GRU or LSTM of ``model`` in an int8 model: its sequence encoded at
+    1/127, its input at 2/127 when ``encoded_input``, and with
+    ``encoded_weights`` its weights int8 constants a DequantizeLinear reads, as
+    ONNX Runtime writes a layer it is told to quantize."""
+    graph = model.graph
+    layer = graph.node[0]
+    zero = numpy_helper.from_array(np.asarray(0, np.int8), "zero")
+    graph.initializer.extend([numpy_helper.from_array(np.asarray(1 / 127, np.float32), "y_scale"),
+                              numpy_helper.from_array(np.asarray(2 / 127, np.float32), "x_scale"),
+                              zero])
+    nodes = []
+    if encoded_input:
+        nodes += [helper.make_node("QuantizeLinear", ["x", "x_scale", "zero"], ["xq"]),
+                  helper.make_node("DequantizeLinear", ["xq", "x_scale", "zero"], ["xd"])]
+        layer.input[0] = "xd"
+    if encoded_weights:
+        for constant in [i for i in graph.initializer if i.name in ("W", "R", "B")]:
+            values = numpy_helper.to_array(constant)
+            scale = np.float32(np.abs(values).max() / 127)
+            codes = np.clip(np.round(values / scale), -127, 127).astype(np.int8)
+            constant.CopyFrom(numpy_helper.from_array(codes, constant.name + "_q"))
+            graph.initializer.append(numpy_helper.from_array(np.asarray(scale), constant.name + "_scale"))
+            nodes.append(helper.make_node("DequantizeLinear", [constant.name, constant.name + "_scale",
+                                                               "zero"], [constant.name[:-2]]))
+    nodes += [layer,
+              helper.make_node("QuantizeLinear", ["y", "y_scale", "zero"], ["yq"]),
+              helper.make_node("DequantizeLinear", ["yq", "y_scale", "zero"], ["out"])]
+    shape = [d.dim_value for d in graph.output[0].type.tensor_type.shape.dim]
+    del graph.node[:], graph.output[:]
+    graph.node.extend(nodes)
+    graph.output.append(helper.make_tensor_value_info("out", TensorProto.FLOAT, shape))
+    return model

@@ -5,7 +5,6 @@ import numpy as np
 from tigris.graph.ir import AnalyzedGraph, OpNode, TensorInfo
 from tigris.loaders.onnx.normalize.common import _fresh_name, _Uses
 
-_QDQ_TYPES = frozenset({"QuantizeLinear", "DequantizeLinear"})
 _FLOAT32 = 1
 # Per ONNX layer: its gate count and its default activations.
 _GATES = {"GRU": 3, "LSTM": 4}
@@ -23,14 +22,14 @@ def _lower_recurrent(ag: AnalyzedGraph) -> AnalyzedGraph:
     the model reads. A layer this cannot state keeps its ONNX form, and
     ``recurrent_error`` says why for the operator check to report.
     """
-    quantized = any(op.op_type in _QDQ_TYPES for op in ag.ops)
     uses = _Uses(ag)
     lowered: list[OpNode] = []
     for op in ag.ops:
         if op.op_type not in _GATES:
             lowered.append(op)
             continue
-        reason = _refusal(ag, op, quantized)
+        _read_dequantized_constants(ag, uses, op)
+        reason = _refusal(ag, op)
         if reason:
             op.attrs["recurrent_error"] = reason
             lowered.append(op)
@@ -44,13 +43,34 @@ def _operand(op: OpNode, position: int) -> str:
     return op.inputs[position] if len(op.inputs) > position else ""
 
 
-def _refusal(ag: AnalyzedGraph, op: OpNode, quantized: bool) -> str:
+def _read_dequantized_constants(ag: AnalyzedGraph, uses: _Uses, op: OpNode) -> None:
+    """Point each operand after the sequence that a DequantizeLinear of
+    constants writes at a float32 constant holding its values.
+
+    The layer computes in float32 on the values a quantizer's DequantizeLinear
+    gives, as ONNX Runtime does.
+    """
+    for position, name in enumerate(op.inputs[1:], start=1):
+        dq = uses.producer(name) if name else None
+        if (dq is None or dq.op_type != "DequantizeLinear" or dq.attrs.get("block_size", 0)
+                or not all(n in ag.weight_data for n in dq.inputs if n)):
+            continue
+        codes = ag.weight_data[dq.inputs[0]]
+        scale = ag.weight_data[dq.inputs[1]].astype(np.float32)
+        zero = (ag.weight_data[dq.inputs[2]] if len(dq.inputs) > 2 and dq.inputs[2]
+                else np.zeros(scale.shape, codes.dtype))
+        if scale.size > 1:
+            shape = [1] * codes.ndim
+            shape[int(dq.attrs.get("axis", 1)) % codes.ndim] = scale.size
+            scale, zero = scale.reshape(shape), zero.reshape(shape)
+        values = (codes.astype(np.int32) - zero.astype(np.int32)).astype(np.float32) * scale
+        op.inputs[position] = _constant(ag, f"{name}_float", values.astype(np.float32))
+
+
+def _refusal(ag: AnalyzedGraph, op: OpNode) -> str:
     """Why the GRU or LSTM has no Gru or Lstm form, or the empty string."""
     kind, a = op.op_type, op.attrs
     gates = _GATES[kind]
-    if quantized or any(ag.tensors[name].dtype == 3 for name in (*op.inputs, *op.outputs)
-                        if name in ag.tensors):
-        return f"int8 {kind} is not supported; {kind} runs in float32 models only"
     if ag.opset and ag.opset < 7:
         return f"{kind} before opset 7 is not supported"
     if a.get("direction", "forward") != "forward":

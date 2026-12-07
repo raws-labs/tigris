@@ -120,13 +120,13 @@ def validate_execution_dtype(ag: AnalyzedGraph) -> ExecutionDTypeValidation:
         )
 
     if len(by_dtype) != 1:
-        # Float32 a Dequantize, If or While produces is a section and is not
-        # listed here; what remains is float32 an int8 plan cannot reach.
+        # Float32 a model input, Dequantize, If or While starts is a section
+        # and is not listed here; what remains is float32 an int8 plan cannot reach.
         return ExecutionDTypeValidation(
             dtype=None,
             issues=(
-                "float32 activations in an int8 plan must follow a Dequantize, "
-                f"If or While: {', '.join(sorted(by_dtype[_FLOAT32]))}",
+                "float32 activations in an int8 plan must start at a model input or follow "
+                f"a Dequantize, If or While: {', '.join(sorted(by_dtype[_FLOAT32]))}",
             ),
         )
 

@@ -44,7 +44,7 @@ def acos_model_path(tmp_path):
 
 @pytest.fixture
 def mixed_dtype_model_path(tmp_path):
-    """A float branch that no Dequantize feeds cannot run in an int8 plan."""
+    """An int8 Add that reads a float32 model input cannot run in an int8 plan."""
     quant_input = helper.make_tensor_value_info(
         "quant_input", TensorProto.FLOAT, [1, 4]
     )
@@ -71,7 +71,7 @@ def mixed_dtype_model_path(tmp_path):
             ["dequantized_input"],
         ),
         helper.make_node(
-            "Relu", ["dequantized_input"], ["quantized_relu"]
+            "Add", ["dequantized_input", "float_input"], ["quantized_relu"]
         ),
         helper.make_node(
             "QuantizeLinear",
@@ -148,10 +148,7 @@ def test_mixed_activation_dtypes_are_never_reported_deployable(
     findings = compute_findings(graph)
 
     assert not validation.supported
-    assert validation.issues == (
-        "float32 activations in an int8 plan must follow a Dequantize, If or "
-        "While: float_input, float_output",
-    )
+    assert validation.issues == ("float32 input float_input must not be read by an int8 operator",)
     assert findings.verdict == "needs_work"
     assert findings.dtype_errors
     with pytest.raises(
@@ -225,9 +222,7 @@ def test_an_output_no_operator_computes_leaves_dtype_errors_reported(mixed_dtype
     graph.model_outputs.append("scale")
     findings = compute_findings(graph)
     assert findings.output_errors == ["output 'scale' is not computed by any operator"]
-    assert findings.dtype_errors == [
-        "float32 activations in an int8 plan must follow a Dequantize, If or While: "
-        "float_input, float_output"]
+    assert findings.dtype_errors == ["float32 input float_input must not be read by an int8 operator"]
     assert findings.verdict == "needs_work"
     # The output error is the cause analyze and compile state.
     assert verdict_lines(findings, graph.mem_budget, graph) == [
@@ -1428,6 +1423,17 @@ def test_auxiliary_dtype_placement_and_operator_slots(monkeypatch):
     assert check_dtype_signatures(tensors, [("Relu", ["p"], ["y"])], ["p"], ["y"])[1]
     assert check_dtype_signatures(tensors, [("choose", ["x", "p", "x"], ["y"])], ["x"], ["y"])[1]
     assert check_dtype_signatures([("p", 9, False, True)], [], ["p"], ["p"])[1]
+
+
+def test_a_float32_model_input_starts_a_float_section_of_an_int8_plan():
+    from tigris.dtypes import check_dtype_signatures
+    tensors = [("x", 1, False, False), ("h", 1, False, False), ("q", 3, False, True),
+               ("y", 3, False, True)]
+    ops = [("Tanh", ["x"], ["h"]), ("Quantize", ["h"], ["q"]), ("Relu", ["q"], ["y"])]
+    data, issues = check_dtype_signatures(tensors, ops, ["x"], ["y"])
+    assert data == {3: ["q", "y"]} and not issues
+    _, issues = check_dtype_signatures(tensors, [("Relu", ["x"], ["y"])], ["x"], ["y"])
+    assert "float32 input x must not be read by an int8 operator" in issues
 
 
 def test_a_layout_step_that_changes_the_dtype_names_both():
