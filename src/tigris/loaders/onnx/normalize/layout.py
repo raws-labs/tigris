@@ -459,13 +459,14 @@ def _lower_linear_matmul(ag: AnalyzedGraph, transposed: dict[str, str]) -> Analy
         rewritten.append(OpNode(
             name=f"{op.name}_rows", op_type="Reshape",
             inputs=[op.inputs[0]], outputs=[flat_in]))
-        # A bias folded onto the product before lowering travels with it:
-        # the kernel reads one per output feature, which the collapse leaves
-        # in place.
+        # A bias or activation folded onto the product before lowering
+        # travels with it: the kernel reads one bias per output feature, which
+        # the collapse leaves in place.
         rewritten.append(OpNode(
             name=op.name, op_type="Gemm",
             inputs=[flat_in, *op.inputs[1:]], outputs=[flat_out],
-            attrs={"transB": 1}))
+            attrs={"transB": 1, **({"fused_activation": op.attrs["fused_activation"]}
+                                   if "fused_activation" in op.attrs else {})}))
         rewritten.append(OpNode(
             name=f"{op.name}_shape", op_type="Reshape",
             inputs=[flat_out], outputs=[op.outputs[0]]))

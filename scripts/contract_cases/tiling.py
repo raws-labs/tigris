@@ -397,7 +397,7 @@ def _tiled_matrix_rows_case() -> ContractCase:
         model,
         model,
         {"input": data},
-        ("Transpose", "Reshape", "Gemm", "Reshape", "Relu",
+        ("Transpose", "Reshape", "Gemm", "Reshape",
          "Reshape", "Gemm", "Reshape", "Transpose"),
         mem_budget="8K",
         expect_tiled=True,

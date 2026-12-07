@@ -545,3 +545,69 @@ def test_the_clamp_before_a_hard_swish_folds_into_its_quantized_convolution(tmp_
             (actual,) = session.run({item["name"]: x.numpy().transpose(0, 2, 3, 1).copy()}).values()
             expected = program(x).detach().numpy().transpose(0, 2, 3, 1)
             assert np.abs(actual - expected).max() <= tolerance * 1.001
+
+
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("quantizer", ["cortex-m", "xnnpack"])
+def test_a_quantized_linear_over_a_sequence_runs_in_int8(tmp_path, quantizer):
+    """torch.onnx writes a Linear on a rank-3 input as MatMul and Add. The
+    Cortex-M quantizer gives the Add an int32 bias at the product's scale, the
+    XNNPACK quantizer a float32 one; either way the product, its bias and the
+    Relu after it are one int8 fully connected layer. The Cortex-M plan's
+    output is the bytes of ExecuTorch's Cortex-M lowering; the XNNPACK one is
+    within one output step of the program, which rounds in float."""
+    torch = _require("torch")
+    _require("onnxscript")
+    _require("executorch")
+    from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+
+    from tigris.runtime import Session
+
+    if quantizer == "cortex-m":
+        from executorch.backends.cortex_m.quantizer.quantizer import CortexMQuantizer
+        chosen = CortexMQuantizer()
+    else:
+        from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
+            XNNPACKQuantizer, get_symmetric_quantization_config)
+        chosen = XNNPACKQuantizer().set_global(get_symmetric_quantization_config())
+
+    torch.manual_seed(6)
+    nn = torch.nn
+    model = nn.Sequential(nn.Linear(6, 10), nn.ReLU(), nn.Linear(10, 4)).eval()
+    samples = [torch.randn(2, 5, 6) for _ in range(8)]
+    graph = prepare_pt2e(torch.export.export(model, (samples[0],)).module(check_guards=False),
+                         chosen)
+    for x in samples:
+        graph(x)
+    converted = torch.export.export(convert_pt2e(graph), (samples[0],))
+    path = tmp_path / "linear.pt2"
+    torch.export.save(converted, path)
+    plan = tmp_path / "linear.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(path), "-m", "64K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    contents = read_binary_plan(plan.read_bytes())
+    assert all(t["dtype"] == 3 for t in contents["tensors"])
+    output = contents["tensors"][contents["model_outputs"][0]]
+    step = contents["quant_params"][output["quant_param_idx"]]["scale"]
+    assert OP_TYPE_MAP["Relu"] not in [op["op_type"] for op in contents["ops"]]
+    if quantizer == "cortex-m":
+        from executorch.backends.cortex_m.edge_compile_config import cortex_m_edge_compile_config
+        from executorch.backends.cortex_m.passes.cortex_m_pass_manager import CortexMPassManager
+        from executorch.backends.cortex_m.target_config import CortexM, CortexMTargetConfig
+        from executorch.exir import to_edge
+
+        edge = to_edge(torch.export.load(path), compile_config=cortex_m_edge_compile_config())
+        edge._edge_programs["forward"] = CortexMPassManager(
+            edge.exported_program(), target_config=CortexMTargetConfig(cpu=CortexM.M7)).transform()
+        program, step = edge.exported_program().module(), 0
+    else:
+        program = converted.module()
+    with Session(plan) as session:
+        (item,) = session.inputs
+        for x in samples:
+            # The runtime stores the rank-3 input and output channels-last.
+            (actual,) = session.run({item["name"]: x.numpy().transpose(0, 2, 1).copy()}).values()
+            expected = program(x).detach().numpy()
+            if not output["flags"] & TENSOR_FLAG_LINEAR:
+                actual = np.moveaxis(actual, -1, 1)
+            assert np.abs(actual - expected).max() <= step * 1.001
