@@ -58,7 +58,6 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _quantize_before_layout_steps(ag)
     ag = _transpose_quantized_weights(ag)
     ag = _fold_qdq(ag, subgraph)
-    ag = _quantize_float_biases(ag)
     ag = _fold_float_square(ag)
     ag = _fold_gemm_scalars(ag)
     ag = _relabel_matmul_to_gemm(ag, transposed)
@@ -70,6 +69,8 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _fold_div_constant_to_mul(ag)
     ag = _quantize_uniform_constants(ag)
     ag = _fold_channel_bias_add(ag)
+    # After the folds that scale a bias or move one onto its product.
+    ag = _quantize_float_biases(ag)
     ag = _explicit_auto_pad(ag)
     ag = _ceil_mode_as_padding(ag)
     ag = _fold_pad_into_conv(ag)

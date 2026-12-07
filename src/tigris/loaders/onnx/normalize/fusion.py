@@ -607,10 +607,31 @@ def _takes_a_bias(ag: AnalyzedGraph, producer: OpNode) -> bool:
     """
     if producer.op_type in _BIAS_PRODUCERS:
         return True
-    if producer.op_type != "MatMul" or len(producer.inputs) != 2:
-        return False
+    return len(producer.inputs) == 2 and _constant_weight_product(ag, producer)
+
+
+def _at_accumulator_scale(ag: AnalyzedGraph, producer: OpNode, name: str) -> bool:
+    """Whether the int32 constant ``name`` has zero point 0 and the scale of
+    ``producer``'s int8 accumulator, the input scale times the weight scale of
+    each output feature, so its codes add to the accumulator unchanged."""
+    x, w, b = (ag.tensors.get(n) for n in (producer.inputs[0], producer.inputs[1], name))
     weight = ag.weight_data.get(producer.inputs[1])
-    return weight is not None and weight.ndim == 2
+    if (x is None or w is None or b is None or weight is None or x.dtype != 3
+            or weight.dtype != np.int8 or None in (x.quant, w.quant, b.quant)
+            or np.asarray(x.quant.scale).size != 1 or np.any(np.asarray(b.quant.zero_point) != 0)):
+        return False
+    channels = ag.weight_data[name].size
+    w_scale = np.asarray(w.quant.scale, np.float32).reshape(-1)
+    # A per-feature weight scale runs along the weight's last axis, as MatMul
+    # and Gemm without transB state it.
+    if w_scale.size not in (1, channels) or (
+            w_scale.size > 1 and (producer.op_type != "MatMul" or w.quant.axis % weight.ndim != 1)):
+        return False
+    accumulator = np.float32(np.asarray(x.quant.scale).reshape(-1)[0]) * w_scale
+    b_scale = np.asarray(b.quant.scale, np.float32).reshape(-1)
+    return b_scale.size in (1, channels) and bool(
+        np.allclose(np.broadcast_to(b_scale, (channels,)), np.broadcast_to(accumulator, (channels,)),
+                    rtol=1e-6, atol=0))
 
 
 def _axis_broadcast_size(
@@ -672,6 +693,9 @@ def _fold_channel_bias_add(ag: AnalyzedGraph) -> AnalyzedGraph:
     holding exactly this quantity. Adding into that slot is exact for float.
 
     A Dequantize between the product and Add prevents folding across rounding.
+    An int32 constant folds into an int8 product when it is stated at the
+    product's accumulator scale, the bias a PyTorch quantizer writes for a
+    Linear on a rank-3 input.
     """
     uses = _Uses(ag)
     removed: set[int] = set()
@@ -702,7 +726,7 @@ def _fold_channel_bias_add(ag: AnalyzedGraph) -> AnalyzedGraph:
             continue
 
         constant = ag.weight_data[const_name]
-        if constant.dtype != np.float32:
+        if constant.dtype not in (np.float32, np.int32):
             continue
         channels = _bias_broadcast_size(
             producer.op_type, tuple(constant.shape), tuple(product_info.shape)
@@ -710,26 +734,34 @@ def _fold_channel_bias_add(ag: AnalyzedGraph) -> AnalyzedGraph:
         if channels is None or constant.size != channels:
             continue
 
-        addend = constant.reshape(-1).astype(np.float32)
-        if len(producer.inputs) == 3:
+        if constant.dtype == np.int32:
+            if len(producer.inputs) == 3 or not _at_accumulator_scale(ag, producer, const_name):
+                continue
+            ag.weight_data[const_name] = constant.reshape(-1)
+            info = ag.tensors[const_name]
+            info.shape = (channels,)
+            info.quant = replace(info.quant, axis=0)
+            producer.inputs.append(const_name)
+        elif len(producer.inputs) == 3:
             existing = ag.weight_data.get(producer.inputs[2])
             if existing is None or existing.dtype != np.float32:
                 continue
             if existing.reshape(-1).size != channels:
                 continue
             ag.weight_data[producer.inputs[2]] = (
-                existing.reshape(-1).astype(np.float32) + addend
+                existing.reshape(-1).astype(np.float32) + constant.reshape(-1).astype(np.float32)
             )
         else:
-            ag.weight_data[const_name] = addend
+            ag.weight_data[const_name] = constant.reshape(-1).astype(np.float32)
             if const_name in ag.tensors:
                 ag.tensors[const_name].shape = (channels,)
             producer.inputs.append(const_name)
 
         # Keep the Add's output name so the plan still names what the model did.
+        # A result a QuantizeLinear encoded is the int8 product's encoded output.
         result = op.outputs[0]
         result_info = ag.tensors.get(result)
-        if result_info is not None:
+        if result_info is not None and result_info.quant is None:
             result_info.dtype = product_info.dtype
         producer.outputs = [result]
         del ag.tensors[product]
@@ -937,8 +969,18 @@ _FUSABLE_PRODUCERS = frozenset(
 _FUSABLE_ACTIVATIONS = frozenset({"Relu", "Relu6"})
 
 
+def _constant_weight_product(ag: AnalyzedGraph, op: OpNode) -> bool:
+    """Whether ``op`` is a MatMul over a constant matrix, which the
+    fully-connected kernel computes once its rows are collapsed."""
+    if op.op_type != "MatMul" or len(op.inputs) not in (2, 3):
+        return False
+    weight = ag.weight_data.get(op.inputs[1])
+    return weight is not None and weight.ndim == 2
+
+
 def _absorb_activations(ag: AnalyzedGraph) -> AnalyzedGraph:
-    """Fuse Relu/Relu6 into preceding Conv/DepthwiseConv/Gemm/Conv1D.
+    """Fuse Relu/Relu6 into preceding Conv/DepthwiseConv/Gemm/Conv1D, or into a
+    MatMul over a constant matrix.
 
     Sets ``attrs["fused_activation"]`` on the producer op, rewires outputs,
     removes the activation op and its intermediate tensor.
@@ -959,7 +1001,7 @@ def _absorb_activations(ag: AnalyzedGraph) -> AnalyzedGraph:
         prod_idx = uses.producers[act_input]
         producer = ag.ops[prod_idx]
 
-        if producer.op_type not in _FUSABLE_PRODUCERS:
+        if producer.op_type not in _FUSABLE_PRODUCERS and not _constant_weight_product(ag, producer):
             continue
 
         # Exactly one consumer (the activation), and not a model output.

@@ -99,7 +99,7 @@ def _transpose_quantized_weights(ag: AnalyzedGraph) -> AnalyzedGraph:
 
 
 def _quantize_float_biases(ag: AnalyzedGraph) -> AnalyzedGraph:
-    """Restate a float32 bias of an int8 Conv, ConvTranspose or Gemm as int32.
+    """Restate a float32 bias of an int8 Conv, ConvTranspose, Gemm or MatMul as int32.
 
     The int8 kernels add an int32 bias to the accumulator, whose scale is the
     input scale times the weight scale of each output channel. ONNX QDQ models
@@ -110,7 +110,7 @@ def _quantize_float_biases(ag: AnalyzedGraph) -> AnalyzedGraph:
     """
     uses = _Uses(ag)
     for op in ag.ops:
-        if op.op_type not in {"Conv", "ConvTranspose", "Gemm"} or len(op.inputs) < 3:
+        if op.op_type not in {"Conv", "ConvTranspose", "Gemm", "MatMul"} or len(op.inputs) < 3:
             continue
         bias_name, weight_name = op.inputs[2], op.inputs[1]
         bias = ag.weight_data.get(bias_name)
