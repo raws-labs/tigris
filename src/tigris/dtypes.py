@@ -35,10 +35,12 @@ def check_dtype_signatures(tensors, operators, model_inputs, model_outputs, stat
     stated = {name for kind, _, outputs in operators
               if OP_DTYPE_SIGNATURES.get(kind, DTypeSignature()).outputs == (1,)
               for name in outputs}
+    # Float sections exist only in an int8 plan; a float32 plan is one dtype throughout.
+    int8_plan = any(dtype == 3 and not constant for dtype, constant, _ in by_name.values())
     sections = {name for kind, _, outputs in operators if kind in _FLOAT_WRITERS
                 for name in outputs if name in by_name and by_name[name][0] == 1}
     # In an int8 plan a float32 model input also starts a section.
-    if any(dtype == 3 and not constant for dtype, constant, _ in by_name.values()):
+    if int8_plan:
         sections.update(name for name in model_inputs
                         if name in by_name and by_name[name][0] == 1 and not by_name[name][1])
     section_ops = set()
@@ -59,13 +61,13 @@ def check_dtype_signatures(tensors, operators, model_inputs, model_outputs, stat
                 sections.update(n for n in outputs if by_name[n][0] == 1)
                 changed = True
     for name in stated | sections:
-        if any(name in inputs and kind not in _FLOAT_READERS and index not in section_ops
-               for index, (kind, inputs, _) in enumerate(operators)):
+        if int8_plan and any(name in inputs and kind not in _FLOAT_READERS and index not in section_ops
+                             for index, (kind, inputs, _) in enumerate(operators)):
             issues.append(f"float32 input {name} must not be read by an int8 operator"
                           if name in model_inputs else
                           f"float32 result {name} must not be read by another operator")
     stated.update(sections)
-    if any(dtype == 3 and not constant for dtype, constant, _ in by_name.values()):
+    if int8_plan:
         for name, (dtype, constant, _) in by_name.items():
             if dtype != 1 or constant or name in stated:
                 continue
