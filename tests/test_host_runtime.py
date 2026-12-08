@@ -1267,6 +1267,14 @@ def _if_reading_enclosing_values(form):
                      "then", [helper.make_node("MatMul", ["act", "w"], ["t_y"])], info("t_y")),
                      else_branch=branch("else", [helper.make_node("Add", ["act", "k"], ["e_y"])], info("e_y")))]
         constants = [const("w", np.linspace(-1, 1, 16).reshape(4, 4)), const("k", k)]
+    elif form == "result_beside_input":
+        # A float32 plan: an operator reads the If result with the model input.
+        nodes = [helper.make_node("Relu", ["x"], ["act"]),
+                 helper.make_node("If", ["cond"], ["chosen"], then_branch=branch(
+                     "then", [helper.make_node("Add", ["act", "t_one"], ["t_y"])], info("t_y"),
+                     [const("t_one", 1.0)]),
+                     else_branch=branch("else", [helper.make_node("Tanh", ["act"], ["e_y"])], info("e_y"))),
+                 helper.make_node("Add", ["chosen", "x"], ["y"])]
     elif form == "constant_node":
         nodes = [helper.make_node("Constant", [], ["k"], value=const("k", k)),
                  helper.make_node("Relu", ["x"], ["act"]),
@@ -1324,7 +1332,8 @@ def _if_reading_enclosing_values(form):
     return compiled, (built(reference) if form == "beside_operands" else compiled)
 
 
-@pytest.mark.parametrize("form", ["values", "weight", "constant_node", "nested", "beside_operands", "int8"])
+@pytest.mark.parametrize("form", ["values", "weight", "constant_node", "nested", "beside_operands",
+                                  "result_beside_input", "int8"])
 def test_an_if_whose_branches_read_enclosing_values_matches_onnx_runtime(tmp_path, form):
     """ONNX's If reads its inputs from the enclosing graphs; the compiler passes
     them as operands."""
