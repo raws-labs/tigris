@@ -493,6 +493,16 @@ def test_inspect_names_an_index_outside_the_program(edit, line, tmp_path):
     assert result.output.splitlines() == [line]
 
 
+def test_inspect_shows_a_tensor_of_an_unknown_scalar_type(tmp_path):
+    program = pte.read((FIXTURES / "bands_m7.pte").read_bytes())
+    plan = program.execution_plan[0]
+    plan.values[plan.outputs[0]].scalar_type = 99
+    source = tmp_path / "m.pte"
+    source.write_bytes(pte.write(program))
+    result = _run("inspect", source)
+    assert result.exit_code == 0, result.output
+    assert "  output   0   1x10 scalar type 99" in result.output.splitlines()
+
 def test_analyze_refuses_a_plan_that_runs_past_its_buffer(tmp_path):
     program = pte.read((FIXTURES / "chain_m7.pte").read_bytes())
     program.execution_plan[0].non_const_buffer_sizes[1] = 100

@@ -88,8 +88,10 @@ def executorch_arena(path: str | Path) -> tuple[int | None, str | None]:
                 CortexMPassManager)
             from executorch.backends.cortex_m.target_config import CortexM, CortexMTargetConfig
             from executorch.exir import ExecutorchBackendConfig, to_edge
-    except ImportError:
-        return None, "executorch is not installed"
+    except ImportError as exc:
+        if exc.name == "executorch":
+            return None, "executorch is not installed"
+        return None, f"executorch cannot be imported: {_first_line(exc)}"
     # Loaded again: lowering may change the program it is given.
     program = _program(str(Path(path).resolve()))
     try:

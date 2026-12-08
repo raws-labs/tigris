@@ -1,6 +1,7 @@
 """Exported PyTorch programs reach the compiler through torch.onnx."""
 
 import importlib
+import importlib.abc
 import json
 import os
 import subprocess
@@ -152,14 +153,45 @@ def test_analyze_reports_executorchs_arena(quantized_program):
         f"Cortex-M7 lowering: activations and CMSIS-NN scratch")
 
 
+class _Absent(importlib.abc.MetaPathFinder):
+    """Finds no module of the package `top`, as if it were not installed."""
+
+    def __init__(self, top: str):
+        self.top = top
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname.partition(".")[0] == self.top:
+            raise ModuleNotFoundError(f"No module named '{fullname}'", name=fullname)
+        return None
+
+
 def test_without_executorch_the_arena_is_not_measured(float_program, monkeypatch):
-    for name in ["executorch", *(name for name in sys.modules if name.startswith("executorch."))]:
-        monkeypatch.setitem(sys.modules, name, None)
+    for name in list(sys.modules):
+        if name.partition(".")[0] == "executorch":
+            monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [_Absent("executorch"), *sys.meta_path])
     assert pt2.executorch_arena(float_program) == (None, "executorch is not installed")
     result = CliRunner().invoke(cli, ["analyze", str(float_program), "-m", "64K"])
     assert result.exit_code == 0, result.output
     assert _row(result.output, "ExecuTorch model memory") == (
         "ExecuTorch model memory not measured: executorch is not installed")
+
+
+def test_an_executorch_that_fails_to_import_names_the_cause(float_program):
+    # A fresh interpreter: ExecuTorch registers its operators with torch once per process.
+    script = ("import sys\n"
+              "class Absent:\n"
+              "    def find_spec(self, name, path, target=None):\n"
+              "        if name.partition('.')[0] == 'tosa_serializer':\n"
+              "            raise ModuleNotFoundError(f\"No module named '{name}'\", name=name)\n"
+              "sys.meta_path.insert(0, Absent())\n"
+              "from tigris.frontends import pt2\n"
+              "print(pt2.executorch_arena(sys.argv[1])[1])\n")
+    run = subprocess.run([sys.executable, "-c", script, str(float_program)], capture_output=True,
+                         text=True)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.splitlines()[-1] == (
+        "executorch cannot be imported: No module named 'tosa_serializer'")
 
 
 def test_inspect_and_run_know_a_program(float_program, tmp_path):

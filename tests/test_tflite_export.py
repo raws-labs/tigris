@@ -883,7 +883,12 @@ def test_export_declines_when_no_rewrite_lowers_the_arena():
     result = export(b.model(x, b.max_pool(x, 2, 2, padding=1)))
     assert result.data is None and result.reason == "no smaller arena found"
     # No strided or pooling operator: no region to band.
-    assert export((FIXTURES / "ops" / "conv_bias.tflite").read_bytes()).data is None
+    convolution = export((FIXTURES / "ops" / "conv_bias.tflite").read_bytes())
+    assert convolution.data is None
+    assert convolution.reason == "no strided or pooling operator can run in row bands"
+    # A float model: no operator export bands.
+    floating = export((FIXTURES / "ops" / "float_conv_bias.tflite").read_bytes())
+    assert floating.data is None and floating.reason == "no operator can run in row bands"
 
 
 @pytest.mark.parametrize("rows", [1, 2, 7, 8, 33])
@@ -1100,6 +1105,10 @@ def test_analyze_reports_the_tflite_micro_arena_after_export():
     declined = CliRunner().invoke(cli, ["analyze", str(FIXTURES / "kws_ref_model.tflite"), "-m", "64K"])
     assert ("TFLite Micro export        none   no smaller arena found, reference kernels on "
             "arm-none-eabi") in declined.output
+    # Nothing to band: the figures did not decide, so the reason alone.
+    unbanded = CliRunner().invoke(cli, ["analyze", str(FIXTURES / "ops" / "abs.tflite"), "-m", "64K"])
+    row = next(line for line in unbanded.output.splitlines() if "TFLite Micro export" in line)
+    assert row.split("none")[1].strip() == "no strided or pooling operator can run in row bands"
     # Declined before any figure was planned: the reason alone.
     unmodeled = CliRunner().invoke(cli, ["analyze", str(FIXTURES / "ops" / "gelu.tflite"), "-m", "64K"])
     row = next(line for line in unmodeled.output.splitlines() if "TFLite Micro export" in line)
@@ -1181,11 +1190,13 @@ def test_analyze_json_reports_a_declined_export(tmp_path):
         **declined, "arena_head_before_bytes": 16000, "macs": 2656768}
     # Planned without convolutions: zero MACs, not null.
     assert _export_json(FIXTURES / "ops" / "abs.tflite") == {
-        **declined, "arena_head_before_bytes": 288, "macs": 0}
+        **declined, "arena_head_before_bytes": 288, "macs": 0,
+        "reason": "no strided or pooling operator can run in row bands"}
     # MEAN's scratch buffers count in both figures, so they agree.
     reported = _tflite_micro_json(FIXTURES / "ops" / "mean_channels.tflite")
     assert reported["tensor_arena_bytes"] == 368
-    assert reported["export"] == {**declined, "arena_head_before_bytes": 368, "macs": 0}
+    assert reported["export"] == {**declined, "arena_head_before_bytes": 368, "macs": 0,
+                                  "reason": "no operator can run in row bands"}
     # Declined before planning: no head is reported.
     model = tw.read(_inverted_residual())
     model.buffers.append(np.array([1, 0, 1, -1], np.int32).tobytes())
