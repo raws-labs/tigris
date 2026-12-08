@@ -5,7 +5,7 @@ from pathlib import Path
 
 import click
 
-from tigris.cli import _int8_io_option, _memory_sizes, _parse_input_shape, _planned, cli, text
+from tigris.cli import _int8_io_option, _memory_sizes, _parse_input_shape, _planned, cli, text, write_file
 from tigris.pipeline import parse_size
 from tigris.utils import fmt_bytes
 
@@ -90,7 +90,7 @@ def compile(model: str, mem: tuple[str, ...], output: str | None, flash: str | N
     plan_data = plan_to_write(ag, findings.gate, findings.plan, compress=compress_arg, xip=xip,
                               names=keep_names)
     out = Path(output) if output else Path(model).with_suffix(".tgrs")
-    out.write_bytes(plan_data)
+    write_file(out, plan_data)
 
     text.echo()
     note = ""

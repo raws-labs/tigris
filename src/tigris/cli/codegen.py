@@ -6,7 +6,7 @@ from pathlib import Path
 import click
 
 from tigris.capabilities import CODEGEN_BACKENDS
-from tigris.cli import cli, text
+from tigris.cli import cli, text, write_file
 from tigris.utils import fmt_bytes
 
 
@@ -50,11 +50,11 @@ def codegen(plan: str, backend: str, output: str | None,
     guard = re.sub(r"[^A-Za-z0-9_]", "_", kernels_path.name).upper()
     if guard[0].isdigit():
         guard = "_" + guard
-    out.write_text(c_source)
-    kernels_path.write_text(generate_kernel_config(parsed, guard))
+    write_file(out, c_source)
+    write_file(kernels_path, generate_kernel_config(parsed, guard))
     if output_format == "core":
         from tigris.emitters.codegen import generate_core_header
-        header_path.write_text(generate_core_header(parsed, core_name))
+        write_file(header_path, generate_core_header(parsed, core_name))
 
     details = f"{output_format}, {backend} backend, {fmt_bytes(len(c_source))}, kernels {kernels_path}"
     if output_format == "core":

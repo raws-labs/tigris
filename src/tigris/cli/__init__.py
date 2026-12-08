@@ -101,6 +101,16 @@ def _planned(model: str, mem: tuple[str, ...], *, compress: str | None = None,
     return ag
 
 
+def write_file(path, data: bytes | str, *, exclusive: bool = False) -> None:
+    """Write a file the user named; an OS error becomes an error naming the path."""
+    mode = ("x" if exclusive else "w") + ("b" if isinstance(data, bytes) else "")
+    try:
+        with open(path, mode) as stream:
+            stream.write(data)
+    except OSError as exc:
+        raise click.ClickException(f"cannot write {path}: {exc.strerror or exc}") from exc
+
+
 def _show_version(ctx, param, value):
     if not value or ctx.resilient_parsing:
         return

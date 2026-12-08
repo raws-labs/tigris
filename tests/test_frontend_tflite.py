@@ -934,3 +934,21 @@ def test_grouped_pool_preserves_recorded_outputs(name, tmp_path):
         for sample in range(len(golden["input_0"])):
             actual = session.run({session.inputs[0]["name"]: golden["input_0"][sample]})[session.outputs[0]["name"]]
             np.testing.assert_array_equal(actual, golden["output_0"][sample])
+
+
+@pytest.mark.parametrize("args", [
+    ["compile", KWS, "-m", "64K", "-o", "{missing}/x.tgrs"],
+    ["codegen", "{plan}", "-o", "{missing}/x.c"],
+    ["export", KWS, "-o", "{missing}/x.tflite"],
+    ["export", KWS, "-o", "{tmp}/x.tflite", "--json", "{missing}/x.json"],
+    ["export", FIXTURES.parent / "pte" / "bands_m7.pte", "-o", "{tmp}/x.pte",
+     "--header", "{missing}/x.h"],
+], ids=["compile", "codegen", "export", "export-json", "export-header"])
+def test_a_file_in_a_missing_directory_is_an_error_line(args, tmp_path):
+    plan = tmp_path / "plan.tgrs"
+    assert CliRunner().invoke(cli, ["compile", str(KWS), "-m", "64K", "-o", str(plan)]).exit_code == 0
+    args = [str(a).format(missing=tmp_path / "missing", plan=plan, tmp=tmp_path) for a in args]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 1
+    target = next(a for a in reversed(args) if "missing" in a)
+    assert result.output.splitlines()[-1] == f"Error: cannot write {target}: No such file or directory"

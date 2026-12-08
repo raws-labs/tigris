@@ -1,5 +1,6 @@
 """Run a plan, a TFLite model or an ExecuTorch program on the host."""
 
+import io
 import json
 import os
 import re
@@ -12,7 +13,7 @@ from pathlib import Path
 import click
 import numpy as np
 
-from tigris.cli import cli, text
+from tigris.cli import cli, text, write_file
 from tigris.cli.export import refuse_options
 from tigris.emitters.binary.defs import MAGIC
 from tigris.frontends import is_onnx, pt2, tflite
@@ -106,16 +107,17 @@ def _check_outputs(output: Path, count: int) -> None:
 def _write(output: Path, arrays: dict[str, np.ndarray], raw: dict[str, bytes]) -> None:
     """Each output as .npy in an .npz, or the one output as .npy or as its
     raw bytes in .bin."""
-    with output.open("xb") as stream:
-        if output.suffix == ".npz":
-            with zipfile.ZipFile(stream, "w") as archive:
-                for name, value in arrays.items():
-                    with archive.open(f"{name}.npy", "w", force_zip64=True) as member:
-                        np.save(member, value, allow_pickle=False)
-        elif output.suffix == ".npy":
-            np.save(stream, next(iter(arrays.values())), allow_pickle=False)
-        else:
-            stream.write(next(iter(raw.values())))
+    stream = io.BytesIO()
+    if output.suffix == ".npz":
+        with zipfile.ZipFile(stream, "w") as archive:
+            for name, value in arrays.items():
+                with archive.open(f"{name}.npy", "w", force_zip64=True) as member:
+                    np.save(member, value, allow_pickle=False)
+    elif output.suffix == ".npy":
+        np.save(stream, next(iter(arrays.values())), allow_pickle=False)
+    else:
+        stream.write(next(iter(raw.values())))
+    write_file(output, stream.getvalue(), exclusive=True)
 
 
 def _le_bytes(value: np.ndarray) -> bytes:

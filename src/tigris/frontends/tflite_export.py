@@ -42,6 +42,8 @@ from tigris.frontends.tflm import (
 MAX_BANDS = 10
 # Longest run of operators tried as one region.
 MAX_REGION = 12
+# The reason when the arena figures decided against every rewrite.
+NO_SMALLER = "no smaller arena found"
 # The TFLM_TARGETS entry export plans for unless told otherwise.
 DEFAULT_TARGET = "arm-none-eabi"
 # The tflite-micro package's interpreter: a 64-bit build with compression whose
@@ -832,6 +834,7 @@ def export(data: bytes, target: str = DEFAULT_TARGET) -> Export:
     if len(origin) < operators:
         bases.append((folded_model, origin, operators - len(origin)))
     best = None
+    bandable = banded = False
     for base, origin, folded in bases:
         sg = base.subgraphs[0]
         base_growth = persistent(base, abi, referenced=True) - tail
@@ -839,10 +842,12 @@ def export(data: bytes, target: str = DEFAULT_TARGET) -> Export:
             best = _better(best, (arena(base, referenced=True), base_growth, base, None, 0,
                                   folded, 0))
         nodes = [_node(base, sg, op) for op in sg.operators]
+        bandable = bandable or any(node is not None for node in nodes)
         before_scope, after_scope = _live_bounds(_live(base))
         # Live bytes outside a region stay as they are, so they bound its arena from below.
         regions = sorted(_regions(base, nodes), key=lambda r: max(
             before_scope[r[0]], after_scope[r[1] + 2] if r[1] + 2 < len(after_scope) else 0))
+        banded = banded or bool(regions)
         for a, b in regions:
             floor = max(before_scope[a], after_scope[b + 2] if b + 2 < len(after_scope) else 0)
             # A rewrite only adds persistent allocations to those of its base.
@@ -860,7 +865,9 @@ def export(data: bytes, target: str = DEFAULT_TARGET) -> Export:
                                       (origin[a], origin[b]), bands, folded, rewrite.macs))
     result = Export(before, operators_before=operators, macs=total_macs, target=target)
     if best is None or best[0] + best[1] >= before:
-        result.reason = "no smaller arena found"
+        result.reason = (NO_SMALLER if banded or best is not None else
+                         "no strided or pooling operator can run in row bands" if bandable else
+                         "no operator can run in row bands")
         return result
     head, growth, candidate, region, bands, folded, macs = best
     candidate = _prune(candidate)

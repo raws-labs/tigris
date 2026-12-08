@@ -8,8 +8,8 @@ from pathlib import Path
 import click
 from click.core import ParameterSource
 
-from tigris.cli import cli, text
-from tigris.frontends.tflite_export import DEFAULT_TARGET
+from tigris.cli import cli, text, write_file
+from tigris.frontends.tflite_export import DEFAULT_TARGET, NO_SMALLER
 from tigris.frontends.tflm import TFLM_TARGETS
 from tigris.pipeline import parse_size
 from tigris.utils import fmt_bytes, plural
@@ -37,7 +37,7 @@ def export_line(result) -> list[str]:
     model gets the reason, and the kernels and target when its figures decided."""
     kernels = f", reference kernels on {result.target}"
     if result.data is None:
-        decided = kernels if result.arena_before is not None else ""
+        decided = kernels if result.reason == NO_SMALLER else ""
         return ["TFLite Micro export", "none", text.dim((result.reason or "") + decided)]
     return ["TFLite Micro export", _signed(result.change),
             text.dim(f"head {fmt_bytes(result.arena_before)} -> "
@@ -236,8 +236,7 @@ def _unmet_lines(result, arena: str | None, method: str | None) -> list[str]:
 
 def _write_json(path: str | None, report: dict) -> None:
     if path:
-        Path(path).write_text(json.dumps(report, indent=2, ensure_ascii=True, allow_nan=False)
-                              + "\n")
+        write_file(path, json.dumps(report, indent=2, ensure_ascii=True, allow_nan=False) + "\n")
 
 
 def _size(ctx, param, value):
@@ -361,8 +360,8 @@ def _export_tflite(path: Path, data: bytes, output: str | None, target: str, req
                             **export_report(result)})
     out = Path(output) if output else path.with_name(path.stem + "_export.tflite")
     if result.data is None:
-        out.write_bytes(data)
-        text.echo(f"no smaller arena found; {out} is an unchanged copy")
+        write_file(out, data)
+        text.echo(f"{result.reason}; {out} is an unchanged copy")
         return LIMIT_NOT_MET if require_gain else 0
     done = []
     if result.region is not None:
@@ -378,7 +377,7 @@ def _export_tflite(path: Path, data: bytes, output: str | None, target: str, req
             ["persistent", _signed(result.persistent_growth), ""],
             ["total change", _signed(result.change), ""]]
     text.section(f"TFLite Micro arena, reference kernels on {target}", rows, "<>")
-    out.write_bytes(result.data)
+    write_file(out, result.data)
     text.echo()
     text.echo(f"wrote {out}   {fmt_bytes(len(result.data))}")
     return 0
@@ -400,9 +399,9 @@ def _export_pte(path: Path, data: bytes, output: str | None, cpu: str | None,
     reason = pte_reason(result, arena, method, max_extra_macs)
     _write_json(json_path, pte_report(result, cpu, data, reason))
     out = Path(output) if output else path.with_name(path.stem + "_export.pte")
-    out.write_bytes(result.data)
+    write_file(out, result.data)
     if header:
-        Path(header).write_text(pte_header(result, out))
+        write_file(header, pte_header(result, out))
     text.echo(pte_title(path.name, result, cpu))
     if not result.written:
         if result.unmet:

@@ -262,12 +262,14 @@ def _program(data: bytes) -> dict:
 
     def interface(index):
         value = plan.values[index]
-        if not isinstance(value, pte.Tensor) or value.scalar_type not in SCALAR_TYPES:
+        if not isinstance(value, pte.Tensor):
             return {"kind": type(value).__name__.lower()}
         sizes = tuple(value.sizes or ())
         spec = MethodTensor(value.scalar_type, sizes, tuple(value.dim_order or range(len(sizes))))
-        return {"kind": "tensor", "dtype": spec.dtype or SCALAR_TYPES[value.scalar_type][0].lower(),
-                "shape": list(sizes), "dim_order": list(spec.dim_order)}
+        known = SCALAR_TYPES.get(value.scalar_type)
+        dtype = spec.dtype or (known[0].lower() if known else f"scalar type {value.scalar_type}")
+        return {"kind": "tensor", "dtype": dtype, "shape": list(sizes),
+                "dim_order": list(spec.dim_order)}
 
     try:
         classes = list(cm.infer_class(plan))
