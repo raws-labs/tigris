@@ -6,6 +6,9 @@ each table are listed with the records in pte.py."""
 
 import struct
 
+# The ExecuTorch release series the .pte reader, the export rewrite and the host
+# runner are written for; MAGIC alone does not name it.
+EXECUTORCH_SERIES = "1.6"
 MAGIC = b"ET12"
 
 
