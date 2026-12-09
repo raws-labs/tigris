@@ -186,6 +186,27 @@ def test_mve_warning(name, line, tmp_path):
     assert "CMSIS-NN MVE kernels (Cortex-M55, M85)" in result.stdout.splitlines()[0]
 
 
+def _installed(version):
+    def lookup(name):
+        if version is None:
+            raise pe.metadata.PackageNotFoundError(name)
+        return version
+    return lookup
+
+
+@pytest.mark.parametrize("version, warned", [
+    ("1.7.0", True), ("1.6.0", False), ("1.6.1+cpu", False), ("1.60.0", True), (None, False)])
+def test_an_installed_executorch_outside_the_series_is_a_warning(version, warned, tmp_path,
+                                                                 monkeypatch):
+    monkeypatch.setattr(pe.metadata, "version", _installed(version))
+    line = (f"warning: executorch {version} is installed; this release is verified against the "
+            "1.6 series, so the reported arena size is unverified for this program")
+    exported, _ = _export("bands_m7.pte", tmp_path)
+    analyzed = _run("analyze", FIXTURES / "bands_m7.pte")
+    for result in (exported, analyzed):
+        assert result.exit_code == 0, result.output
+        assert result.stderr.splitlines() == ([line] if warned else [])
+
 def test_cpu_is_checked(tmp_path):
     result, _ = _export("bands_m7.pte", tmp_path, "--cpu", "M7")
     assert result.exit_code == 0, result.output

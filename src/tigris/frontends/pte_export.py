@@ -34,12 +34,14 @@ lowest total that meets the budgets is written.
 """
 
 import bisect
+from importlib import metadata
 from dataclasses import dataclass, field, replace
 
 from tigris.frontends import pte
 from tigris.frontends import pte_check as pc
 from tigris.frontends import pte_cortex_m as cm
 from tigris.frontends import pte_method as pm
+from tigris.frontends.pte_schema import EXECUTORCH_SERIES
 
 # Band counts tried per region, up to the rows of its output.
 BAND_COUNTS = (2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56)
@@ -963,12 +965,27 @@ def _method(program: pte.Program) -> int:
 
 
 def _warnings(base: _Base) -> list:
+    warnings = _series_warnings()
     if base.classes != (cm.MVE,):
-        return []
+        return warnings
     text = "lowered for " + cm.describe(base.classes)
     if any(c.signature.name == _LINEAR for c in base.calls):
-        return [text + "; firmware without MVE runs its linear layers without their bias"]
-    return [text + "; it runs on firmware built with MVE"]
+        return warnings + [text + "; firmware without MVE runs its linear layers without their bias"]
+    return warnings + [text + "; it runs on firmware built with MVE"]
+
+
+def _series_warnings() -> list:
+    """A warning when the installed executorch is outside EXECUTORCH_SERIES: a
+    program it wrote may plan memory differently from the rules export applies."""
+    try:
+        version = metadata.version("executorch")
+    except metadata.PackageNotFoundError:
+        return []
+    if version == EXECUTORCH_SERIES or version.startswith(EXECUTORCH_SERIES + "."):
+        return []
+    return [f"executorch {version} is installed; this release is verified against the "
+            f"{EXECUTORCH_SERIES} series, so the reported arena size is unverified for this "
+            f"program"]
 
 
 def _offsets(plan: pte.ExecutionPlan, indices) -> list:

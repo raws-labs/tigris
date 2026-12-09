@@ -17,12 +17,10 @@ from pathlib import Path
 import numpy as np
 
 from tigris.frontends import pte
-from tigris.frontends.pte_schema import SCALAR_TYPES
+from tigris.frontends.pte_schema import EXECUTORCH_SERIES, SCALAR_TYPES
 
 RUNNER_SOURCE = Path(__file__).with_name("pte_host_runner.cpp")
 RUNNER_NAME = "pte_host_runner"
-# The ExecuTorch release series whose runtime the runner source is written for.
-EXECUTORCH_SERIES = "1.6"
 # The method the runner executes.
 METHOD = "forward"
 # Submodules the runtime build reads.
