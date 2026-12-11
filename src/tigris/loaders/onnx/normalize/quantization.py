@@ -7,7 +7,7 @@ import numpy as np
 
 from tigris.capabilities import effective_operators
 from tigris.frontends.qdq import quantize_int8
-from tigris.graph.ir import AnalyzedGraph, OpNode, QuantParam, TensorInfo
+from tigris.graph.ir import AnalyzedGraph, OpNode, QuantParam, TensorInfo, weight_output_axis
 from tigris.loaders.onnx.normalize.common import _fresh_name, _own_constant, _Uses
 
 
@@ -128,9 +128,7 @@ def _quantize_float_biases(ag: AnalyzedGraph) -> AnalyzedGraph:
             continue
         if w_scale.size > 1:
             # The per-channel scale has to run along the output channels.
-            out_axis = {"Conv": 0, "ConvTranspose": 1}.get(
-                op.op_type, 0 if op.attrs.get("transB", 0) else weights.ndim - 1)
-            if w_info.quant.axis % weights.ndim != out_axis:
+            if w_info.quant.axis % weights.ndim != weight_output_axis(op, weights.ndim):
                 continue
         scale = float(x_info.quant.scale.reshape(-1)[0]) * np.broadcast_to(w_scale, (channels,))
         if np.any(scale <= 0) or not np.all(np.isfinite(bias)):
@@ -466,9 +464,17 @@ def _get_quant_param(ag: AnalyzedGraph, op: OpNode) -> tuple[QuantParam | None, 
     if unsigned:
         zp = (zp.astype(np.int32) - 128).astype(np.int32)
 
-    axis = op.attrs.get("axis", 1)
+    axis = int(op.attrs.get("axis", 1))
     if scale.size == 1:
         axis = -1  # per-tensor
+    elif axis < 0:
+        # -1 is the per-tensor mark, so a negative channel axis is counted from the front.
+        name = op.inputs[0] if op.op_type == "DequantizeLinear" else op.outputs[0]
+        source = ag.weight_data.get(name)
+        info = ag.tensors.get(name)
+        rank = source.ndim if source is not None else len(info.shape) if info is not None else 0
+        if rank:
+            axis %= rank
 
     return QuantParam(scale=scale, zero_point=zp, axis=axis), unsigned
 

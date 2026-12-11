@@ -1180,3 +1180,56 @@ class TestChainExecution:
                 assert needed <= ag.mem_budget, (
                     f"Chain tile buffer {needed} exceeds budget {ag.mem_budget}"
                 )
+
+
+def _mbconv(tmp_path):
+    """Expand 160 -> 960 channels, a 5x5 depthwise, project back, on 14x14."""
+    rng = np.random.default_rng(0)
+
+    def weight(name, shape):
+        return helper.make_tensor(name, TensorProto.FLOAT, shape,
+                                  rng.standard_normal(int(np.prod(shape))).astype(np.float32).tolist())
+
+    nodes = [helper.make_node("Conv", ["input", "we"], ["t0"], kernel_shape=[1, 1]),
+             helper.make_node("Relu", ["t0"], ["t1"]),
+             helper.make_node("Conv", ["t1", "wd"], ["t2"], kernel_shape=[5, 5], pads=[2] * 4, group=960),
+             helper.make_node("Relu", ["t2"], ["t3"]),
+             helper.make_node("Conv", ["t3", "wp"], ["output"], kernel_shape=[1, 1])]
+    io = [helper.make_tensor_value_info(n, TensorProto.FLOAT, [1, 160, 14, 14]) for n in ("input", "output")]
+    return save_onnx(tmp_path, "mbconv", nodes, io[:1], io[1:],
+                     [weight("we", [960, 160, 1, 1]), weight("wd", [960, 1, 5, 5]),
+                      weight("wp", [160, 960, 1, 1])], opset=17, ir_version=8)
+
+
+def test_a_run_too_wide_to_chain_is_recorded(tmp_path):
+    """At 256K no two of the three stages fit as a chain: the two 960-channel
+    tensors between them go through slow memory, and a chain of two needs
+    323.75 KiB."""
+    path = _mbconv(tmp_path)
+    ag = plan_model(str(path), (256 * 1024,))
+    assert all(s.chain_id == 0xFFFF for s in ag.stages)
+    assert [(r.stages, r.slow_bytes, r.smallest_chain_bytes) for r in ag.unchained] == [
+        ([0, 1, 2], 2 * 960 * 14 * 14 * 4, 331520)]
+    assert plan_model(str(path), (368 * 1024,)).unchained == []
+
+
+def test_analyze_reports_each_graphs_unchained_runs(tmp_path):
+    import json
+
+    import click
+    from click.testing import CliRunner
+
+    from tigris.cli import cli
+    from tigris.cli.analyze import unchained_row
+
+    path = str(_mbconv(tmp_path))
+    report = json.loads(CliRunner().invoke(cli, ["analyze", path, "-m", "256K", "--json"]).output)
+    assert report["unchained"] == [{"subgraph": 0, "stages": [0, 1, 2], "slow_bytes": 1505280,
+                                    "smallest_chain_bytes": 331520}]
+    runs = plan_model(path, (256 * 1024,)).unchained
+    assert [click.unstyle(cell) for cell in unchained_row(runs, 0, False)] == [
+        "unchained", "1.44 MiB",
+        "between 3 stages in 1 run, through slow memory: a chain of two needs 323.75 KiB"]
+    # A compressed plan's chain also holds decompressed weights, which the figure leaves out.
+    assert [click.unstyle(cell) for cell in unchained_row(runs, 2, True)] == [
+        "unchained in subgraph 2", "1.44 MiB", "between 3 stages in 1 run, through slow memory"]

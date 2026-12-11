@@ -126,7 +126,7 @@ def test_conv_two_consumers_not_fused(tmp_path):
 def test_step_indices_contiguous(tmp_path):
     """After fusion, step indices should be 0, 1, 2, ... without gaps."""
     X = helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 3, 8, 8])
-    Y = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 4, 6, 6])
+    Y = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 4, 4, 4])
 
     w0 = helper.make_tensor("w0", TensorProto.FLOAT, [4, 3, 3, 3],
                             np.zeros((4, 3, 3, 3), dtype=np.float32).flatten().tolist())

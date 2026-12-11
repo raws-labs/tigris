@@ -11,14 +11,16 @@ from tigris import TILE_AXIS_HW
 from tigris.analysis.memory import TENSOR_ALIGN, align_up
 from tigris.cli import _int8_io_option, _memory_sizes, _parse_input_shape, _planned, cli, text
 from tigris.cli.export import cpu_option, macs_option, overwrite_option, refuse_options
+from tigris.graph.subgraphs import all_graphs
 from tigris.frontends.pt2 import EXECUTORCH_CPU
 from tigris.pipeline import parse_size
 from tigris.utils import describe_interface, fmt_bytes, plural, source_shape
 
 
 def _report(ag, findings, budget: int, source: str, tflm_arena: int | None, smallest: dict | None,
-            traffic, tflm_export=None, executorch=None) -> dict:
-    """The analysis as versioned JSON; byte counts are integers."""
+            traffic, tflm_export=None, executorch=None, plan_error: str | None = None) -> dict:
+    """The analysis as versioned JSON; byte counts are integers. `plan_error`
+    is why the writer or the loader refuses a plan the gate passes."""
     from tigris.cli.export import export_report
     f = findings
     return {
@@ -58,6 +60,10 @@ def _report(ag, findings, budget: int, source: str, tflm_arena: int | None, smal
         "fast": {
             "budget_bytes": budget,
             "verdict": f.verdict or None,
+            # The fast budget the plan figures are for: the one given, or without one, the
+            # budget the smallest budget search planned last.
+            "plan_budget_bytes": budget or ag.mem_budget or None,
+            "plan_error": plan_error,
             "scheduled_peak_bytes": f.scheduled_peak_bytes,
             "stages": f.total_stages,
             "stages_needing_tiling": f.stages_needing_tiling,
@@ -88,6 +94,10 @@ def _report(ag, findings, budget: int, source: str, tflm_arena: int | None, smal
         # Runtime build limits the plan needs above their defaults.
         "runtime_build": list(f.build_limits),
         "smallest_fit": smallest,
+        # Runs of stages no chain fits; the tensors between them pass through slow memory.
+        "unchained": [{"subgraph": position, "stages": run.stages, "slow_bytes": run.slow_bytes,
+                       "smallest_chain_bytes": run.smallest_chain_bytes}
+                      for position, graph in enumerate(all_graphs(ag)) for run in graph.unchained],
         "stages": [{
             "stage": s.stage_id,
             "operators": len(s.op_indices),
@@ -104,7 +114,7 @@ def _report(ag, findings, budget: int, source: str, tflm_arena: int | None, smal
 
 
 def smallest_fit(model: str, fitting_budget: int, slow: int, flash: int, peak: int, input_shape,
-                 int8_io: bool) -> dict | None:
+                 int8_io: bool) -> tuple[dict | None, object]:
     """The smallest fast budget at which compile writes a plan with the slow
     budget `slow` (0: unbounded) and the flash budget `flash` (0: none), as
     the report's smallest_fit. Candidates are the multiples of TENSOR_ALIGN
@@ -114,46 +124,55 @@ def smallest_fit(model: str, fitting_budget: int, slow: int, flash: int, peak: i
     and assumes nothing between them. Without a budget, the reason is what
     stops the plan at the largest candidate tried: "memory", "flash" or
     "loader". None when the writer refuses the plan there: the model does
-    not compile at any budget the search tries."""
+    not compile at any budget the search tries. Second, the graph planned at
+    the budget found, or at the candidate the reason is about; None when
+    planning refused it or the budget found is `fitting_budget` itself."""
     from tigris import pipeline
     from tigris.analysis.validation import plan_gate
 
     # Planning changes the graph it is given, so each candidate plans a copy.
     loaded = pipeline.load(model, input_shape, int8_io=int8_io)
 
-    def refusal(multiple: int) -> str | None:
-        """What stops compile writing a plan at this candidate; None: it writes."""
+    def refusal(multiple: int):
+        """What stops compile writing a plan at this candidate (None: it
+        writes), and the graph planned there (None: planning refused it)."""
         candidate = multiple * TENSOR_ALIGN
         mem = (str(candidate), str(slow)) if slow else (str(candidate),)
         try:
             graph = pipeline.plan(copy.deepcopy(loaded), mem)
         except ValueError:
-            return "memory"
+            return "memory", None
         graph.budget = replace(graph.budget, flash=flash)
-        step = _refusal(graph, plan_gate(graph))
-        return "memory" if step == "gate" else step
+        refused = _refusal(graph, plan_gate(graph))
+        step = None if refused is None else refused.step
+        return ("memory" if step == "gate" else step), graph
 
     found = {"budget_bytes": None, "below_bytes": None, "slow_budget_bytes": slow or None,
              "reason": None}
-    top = fitting_budget // TENSOR_ALIGN
-    if not top or (top * TENSOR_ALIGN != fitting_budget and refusal(top) is not None):
+    top, graph = fitting_budget // TENSOR_ALIGN, None
+    if top and top * TENSOR_ALIGN != fitting_budget:
+        step, graph = refusal(top)
+        if step is not None:
+            top = 0
+    if not top:
         top = max(1, align_up(peak) // TENSOR_ALIGN)
-        found["reason"] = refusal(top)
+        found["reason"], graph = refusal(top)
         if found["reason"] == "writer":
-            return None
+            return None, graph
         if found["reason"] is not None:
-            return found
+            return found, graph
     # Fits at high * TENSOR_ALIGN, fails at low * TENSOR_ALIGN (0: none below).
     low, high = 0, top
     while high - low > 1:
         middle = (low + high) // 2
-        if refusal(middle) is None:
-            high = middle
+        step, planned = refusal(middle)
+        if step is None:
+            high, graph = middle, planned
         else:
             low = middle
     found["budget_bytes"] = high * TENSOR_ALIGN
     found["below_bytes"] = low * TENSOR_ALIGN or None
-    return found
+    return found, graph
 
 
 def smallest_row(smallest: dict, flash: int) -> list[str] | None:
@@ -173,6 +192,18 @@ def smallest_row(smallest: dict, flash: int) -> list[str] | None:
     return ["smallest budget", fmt_bytes(smallest["budget_bytes"]), text.dim("; ".join(pool + failed))]
 
 
+def unchained_row(runs, subgraph: int, compressed: bool) -> list[str]:
+    """The memory row for one graph's runs no chain fits; `subgraph` is 0
+    for the main graph. A compressed plan leaves out what a chain needs, which
+    would leave out the decompressed weights the chain holds."""
+    stages = sum(len(run.stages) for run in runs)
+    detail = f"between {plural(stages, 'stage')} in {plural(len(runs), 'run')}, through slow memory"
+    if not compressed:
+        detail += f": a chain of two needs {fmt_bytes(min(run.smallest_chain_bytes for run in runs))}"
+    label = f"unchained in subgraph {subgraph}" if subgraph else "unchained"
+    return [label, fmt_bytes(sum(run.slow_bytes for run in runs)), text.dim(detail)]
+
+
 def ram_total_row(fast: int, slow: int, unscheduled: int) -> list[str]:
     """The fast plus slow row: the RAM one SRAM holding both arenas needs,
     flagged when it is not below the unscheduled peak."""
@@ -184,16 +215,16 @@ def ram_total_row(fast: int, slow: int, unscheduled: int) -> list[str]:
                      "on one SRAM this plan saves no RAM")]
 
 
-def _refusal(ag, gate, measured: bytes = b"") -> str | None:
-    """The step that stops compile writing a plan for the planned graph `ag`
-    with the gate `gate`, as NoPlan names it; None when compile writes one.
-    `measured` is the plan findings serialized, when there is one."""
+def _refusal(ag, gate, measured: bytes = b""):
+    """The NoPlan that stops compile writing a plan for the planned graph
+    `ag` with the gate `gate`; None when compile writes one. `measured` is
+    the plan findings serialized, when there is one."""
     from tigris.cli.compile import NoPlan, plan_to_write
 
     try:
         plan_to_write(ag, gate, measured)
     except NoPlan as exc:
-        return exc.step
+        return exc
     return None
 
 
@@ -230,8 +261,9 @@ def _stage_count(n: int) -> str:
     return plural(n, "stage")
 
 
-def verdict_lines(findings, budget: int, ag) -> list[str]:
-    """The verdict, then one line per cause, worst first."""
+def verdict_lines(findings, budget: int, ag, refusal=None) -> list[str]:
+    """The verdict, then one line per cause, worst first. `refusal` is the
+    NoPlan that stops compile writing a plan; None when it writes one."""
     f = findings
     if f.unsupported_operators:
         count = len(f.unsupported_operators)
@@ -240,7 +272,12 @@ def verdict_lines(findings, budget: int, ag) -> list[str]:
         return lines + text.columns([[issue] for issue in f.unsupported_operators[:text.CAUSES_SHOWN]])
     if f.output_errors or f.dtype_errors:
         return [text.bad("cannot compile") + f": {(f.output_errors + f.dtype_errors)[0]}"]
+    if refusal is not None and refusal.step in ("writer", "loader"):
+        return [text.bad("cannot compile") + f": {refusal.cause}"]
     if budget <= 0:
+        if ag.mem_budget > 0:
+            return [text.dim(f"no budget given; figures for the plan at {fmt_bytes(ag.mem_budget)} "
+                             "fast memory")]
         return [text.dim("no budget given; memory figures only")]
     tiled = sum(runs_tiled(s) for s in ag.stages)
     if f.blocking_stages:
@@ -257,21 +294,27 @@ def verdict_lines(findings, budget: int, ag) -> list[str]:
     fit = f" {fmt_bytes(budget)} fast memory, {_stage_count(f.total_stages)}"
     if tiled:
         fit += f", {tiled} tiled"
+    short = []
     if not f.slow_fits:
-        return [text.warn(f"fits{fit}; slow memory {fmt_bytes(f.slow_peak_bytes)} needed, "
-                          f"{fmt_bytes(ag.budget.slow)} given")]
+        short.append(f"slow memory {fmt_bytes(f.slow_peak_bytes)} needed, "
+                     f"{fmt_bytes(ag.budget.slow)} given")
+    if refusal is not None and refusal.step == "flash":
+        short.append(refusal.cause)
+    if short:
+        return [text.warn("; ".join([f"fits{fit}", *short]))]
     return [text.good("fits") + fit]
 
 
 def summary(model: str, ag, findings, budget: int, tflm_arena: int | None,
             smallest: dict | None = None, traffic=None, lz4_tried: bool = False,
-            tflm_export=None, executorch=None) -> None:
+            tflm_export=None, executorch=None, refusal=None) -> None:
     """The header, verdict, memory and flash, shared by analyze and compile.
     `smallest` is what smallest_fit found; None leaves its row out. `traffic`
     is what trace.traffic measured; None leaves the row out. The LZ4 row needs
     `lz4_tried`: the estimate stands only where -c lz4 compiles. `tflm_export`
     is what tflite_export.export found; None leaves its row out. `executorch`
-    is what pt2.executorch_arena found; None leaves its row out."""
+    is what pt2.executorch_arena found; None leaves its row out. `refusal`
+    is the NoPlan that stops compile writing a plan; None when it writes one."""
     f = findings
     dtype = "int8" if f.is_quantized else "float32" if f.is_float32 else "mixed"
     graphs = len(getattr(ag, "subgraphs", []) or [])
@@ -281,7 +324,7 @@ def summary(model: str, ag, findings, budget: int, tflm_arena: int | None,
     text.echo(text.bold(Path(model).name) + "   " + title)
     for line in text.columns(interface_rows(ag)):
         text.echo(line)
-    for line in verdict_lines(f, budget, ag):
+    for line in verdict_lines(f, budget, ag, refusal):
         text.echo(line)
     if f.float_operators:
         count = sum(f.float_operators.values())
@@ -323,6 +366,9 @@ def summary(model: str, ag, findings, budget: int, tflm_arena: int | None,
                                 f"{fmt_bytes(traffic['read'])} read")])
     elif traffic is not None:
         memory.append(["slow traffic", "", text.dim(f"not measured: {traffic}")])
+    for position, graph in enumerate(all_graphs(ag)):
+        if graph.unchained:
+            memory.append(unchained_row(graph.unchained, position, ag.budget.fast_reserve > 0))
     row = smallest_row(smallest, ag.budget.flash) if smallest is not None else None
     if row is not None:
         memory.append(row)
@@ -446,7 +492,6 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
     from tigris.frontends.pte_schema import is_pte
     from tigris.frontends.tflite import is_tflite
     from tigris.frontends.tflite_export import export, tflm_tensor_arena
-    from tigris.graph.subgraphs import all_graphs
 
     ctx = click.get_current_context()
     path = Path(model)
@@ -483,26 +528,40 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
     # The bound covers every subgraph, which can need more than the main graph.
     peak = max(graph.peak_memory_bytes for graph in all_graphs(ag))
     # As compile decides at this budget; without one, at the smallest budget.
-    writes = supported and budget > 0 and _refusal(ag, findings.gate, findings.plan) is None
-    smallest = (smallest_fit(model, budget if writes else 0, slow_budget, flash_budget, peak,
-                             input_shape, int8_io)
-                if supported else None)
+    refusal = _refusal(ag, findings.gate, findings.plan) if supported and budget > 0 else None
+    writes = supported and budget > 0 and refusal is None
+    smallest, judged = (smallest_fit(model, budget if writes else 0, slow_budget, flash_budget,
+                                     peak, input_shape, int8_io)
+                        if supported else (None, None))
     if budget <= 0:
         writes = smallest is not None and smallest["budget_bytes"] is not None
+        if judged is not None:
+            # No budget: the figures describe the plan compile writes at the
+            # smallest budget, or the one the search stopped at. The verdict
+            # judges a given budget, so there is none.
+            ag, findings = judged, replace(compute_findings(judged), verdict="")
+            refusal = _refusal(ag, findings.gate, findings.plan)
+    # The writer and the loader refuse what the gate let through.
+    unwritable = refusal is not None and refusal.step in ("writer", "loader")
+    if unwritable and findings.verdict:
+        findings.verdict = "needs_work"
+    plan_mem = mem or ((str(ag.mem_budget),) if ag.mem_budget else ())
     if findings.lz4_plan_size_bytes and not (
-            supported and not findings.blocking_stages and _lz4_compiles(model, mem, input_shape)):
+            supported and not findings.blocking_stages
+            and _lz4_compiles(model, plan_mem, input_shape)):
         findings.lz4_plan_size_bytes = 0
     from tigris.cli.trace import traffic as measure_traffic
-    traffic = measure_traffic(ag) if supported else None
+    traffic = measure_traffic(ag) if supported and not unwritable else None
     tflm_export = None if tflm_arena is None else export(data)
     if as_json:
         source = "tflite" if is_tflite(data) else "pt2" if executorch is not None else "onnx"
         click.echo(json.dumps(_report(ag, findings, budget, source, tflm_arena, smallest, traffic,
-                                      tflm_export, executorch),
+                                      tflm_export, executorch,
+                                      refusal.cause if unwritable else None),
                               indent=2, ensure_ascii=True, allow_nan=False))
     else:
         summary(model, ag, findings, budget, tflm_arena, smallest, traffic, lz4_tried=True,
-                tflm_export=tflm_export, executorch=executorch)
+                tflm_export=tflm_export, executorch=executorch, refusal=refusal)
         if verbose and ag.stages:
             _stages(ag)
     if not writes:

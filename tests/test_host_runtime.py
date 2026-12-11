@@ -275,6 +275,7 @@ def test_compile_refuses_a_plan_the_runtime_loader_refuses(tmp_path, monkeypatch
     from onnx import TensorProto, helper, numpy_helper
 
     from tigris import pipeline
+    from tigris.analysis import validation
     from tigris.emitters.binary import writer
 
     model = helper.make_model(helper.make_graph(
@@ -297,6 +298,7 @@ def test_compile_refuses_a_plan_the_runtime_loader_refuses(tmp_path, monkeypatch
 
     monkeypatch.setattr(pipeline, "plan", planned)
     monkeypatch.setattr(writer, "_contract_violations", lambda *args: [])
+    monkeypatch.setattr(validation, "operand_count_reasons", lambda *args: [])
     plan = tmp_path / "contract.tgrs"
     result = CliRunner().invoke(cli, ["compile", str(source), "-m", "64K", "-o", str(plan)])
     assert result.exit_code == 1, result.output
@@ -842,7 +844,7 @@ def test_grouped_convolutions_match_onnx_runtime(tmp_path, group, out_channels, 
 
 @pytest.mark.parametrize("op_type, size, kernel, stride, pads", [
     ("MaxPool", 7, 3, 2, 0), ("MaxPool", 8, 2, 3, 0), ("AveragePool", 7, 3, 2, 0),
-    ("AveragePool", 10, 3, 2, 1), ("MaxPool", 6, 3, 2, 1)])
+    ("AveragePool", 10, 3, 2, 1), ("MaxPool", 6, 3, 2, 1), ("MaxPool", 5, 2, 3, 1)])
 def test_ceil_mode_pools_match_onnx_runtime(tmp_path, op_type, size, kernel, stride, pads):
     import onnx
     import onnxruntime as ort
@@ -855,7 +857,6 @@ def test_ceil_mode_pools_match_onnx_runtime(tmp_path, op_type, size, kernel, str
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)]),
         opset_imports=[helper.make_opsetid("", 17)])
     model.ir_version = 8
-    model = onnx.shape_inference.infer_shapes(model)
     source = tmp_path / "ceil.onnx"
     onnx.save(model, source)
     plan = tmp_path / "ceil.tgrs"

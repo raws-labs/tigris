@@ -12,11 +12,12 @@ from tigris.utils import fmt_bytes
 
 class NoPlan(click.ClickException):
     """Compile writes no plan; `step` is the check that stopped it: "gate",
-    "writer", "flash" or "loader"."""
+    "writer", "flash" or "loader", and `cause` why, empty for the gate,
+    whose causes the summary states."""
 
-    def __init__(self, step: str, message: str):
-        super().__init__(message)
-        self.step = step
+    def __init__(self, step: str, cause: str = ""):
+        super().__init__(f"no plan written: {cause}" if cause else "no plan written")
+        self.step, self.cause = step, cause
 
 
 def plan_to_write(ag, gate, measured: bytes = b"", *, compress: str | None = None,
@@ -30,21 +31,21 @@ def plan_to_write(ag, gate, measured: bytes = b"", *, compress: str | None = Non
     from tigris.runtime import RuntimeError as HostRuntimeError, check_plan
 
     if not gate.passes:
-        raise NoPlan("gate", "no plan written")
+        raise NoPlan("gate")
     # An empty measurement leaves the writer to give its error.
     plan_data = measured if compress is None and not xip else b""
     if not plan_data:
         try:
             plan_data = emit_binary_bytes(ag, compress=compress, xip=xip, names=names)
         except ValueError as exc:
-            raise NoPlan("writer", f"no plan written: {exc}") from exc
+            raise NoPlan("writer", str(exc)) from exc
     if ag.budget.flash > 0 and len(plan_data) > ag.budget.flash:
-        raise NoPlan("flash", f"no plan written: the plan is {fmt_bytes(len(plan_data))}, "
+        raise NoPlan("flash", f"the plan is {fmt_bytes(len(plan_data))}, "
                               f"the flash budget is {fmt_bytes(ag.budget.flash)}")
     try:
         check_plan(plan_data)
     except HostRuntimeError as exc:
-        raise NoPlan("loader", f"no plan written: {exc}") from exc
+        raise NoPlan("loader", str(exc)) from exc
     return plan_data
 
 
@@ -85,10 +86,17 @@ def compile(model: str, mem: tuple[str, ...], output: str | None, flash: str | N
     # was not. A plan is written only when everything holds.
     data = Path(model).read_bytes()
     findings = compute_findings(ag, names=keep_names)
+    refusal = None
+    try:
+        plan_data = plan_to_write(ag, findings.gate, findings.plan, compress=compress_arg, xip=xip,
+                                  names=keep_names)
+    except NoPlan as exc:
+        refusal = exc
     summary(model, ag, findings, budget, tflm_tensor_arena(data),
-            executorch=pt2.executorch_arena(model) if pt2.is_pt2(model) else None)
-    plan_data = plan_to_write(ag, findings.gate, findings.plan, compress=compress_arg, xip=xip,
-                              names=keep_names)
+            executorch=pt2.executorch_arena(model) if pt2.is_pt2(model) else None,
+            refusal=refusal)
+    if refusal is not None:
+        raise refusal
     out = Path(output) if output else Path(model).with_suffix(".tgrs")
     write_file(out, plan_data)
 

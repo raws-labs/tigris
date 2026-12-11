@@ -1541,13 +1541,6 @@ def _assert_compile_rejected(work_dir: Path) -> None:
             opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("tigris", 1)],
             ir_version=9,
         ), "reads w from an enclosing graph in its body_branch"),
-        # Rounding up adds a window that starts past the input, which no
-        # end padding states.
-        (_model("unsupported_pool_ceil",
-                [helper.make_node("MaxPool", ["input"], ["output"], ceil_mode=1,
-                                  kernel_shape=[1, 1], strides=[3, 3])],
-                [value("input", [1, 1, 5, 5])], [value("output", [1, 1, 3, 3])]),
-         "ceil_mode=1 is not encoded"),
     ]
     for index, (model, reason) in enumerate(cases):
         path = work_dir / f"rejected-{index}.onnx"

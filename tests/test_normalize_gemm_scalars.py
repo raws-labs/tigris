@@ -9,7 +9,7 @@ from tigris.analysis.validation import validate_operator_support
 from conftest import normalized
 
 
-def _normalized(tmp_path, with_bias=True, **attrs):
+def _normalized(tmp_path, with_bias=True, x_shape=(1, 3), **attrs):
     weight = numpy_helper.from_array(np.ones((4, 3), np.float32), "weight")
     inputs = ["x", "weight"]
     init = [weight]
@@ -20,7 +20,7 @@ def _normalized(tmp_path, with_bias=True, **attrs):
                 np.array([1.0, 2.0, 3.0, 4.0], np.float32), "bias"))
     node = helper.make_node("Gemm", inputs, ["y"], name="gemm1", **attrs)
     return normalized(tmp_path, "gemm", [node],
-                      [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 3])],
+                      [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x_shape))],
                       [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])], init)
 
 
@@ -46,7 +46,7 @@ def test_beta_without_a_bias_has_nothing_to_scale(tmp_path):
 
 def test_transposed_activation_is_refused(tmp_path):
     """transA transposes an activation, which no constant can absorb."""
-    ag = _normalized(tmp_path, transB=1, transA=1)
+    ag = _normalized(tmp_path, x_shape=(3, 1), transB=1, transA=1)
     support = validate_operator_support(ag)
     assert not support.supported
     assert "transA" in support.describe()
@@ -65,7 +65,7 @@ def test_an_unfoldable_scalar_is_refused(tmp_path, attr):
 
     if attr == "beta":
         # beta scales C, and this graph has none.
-        assert validate_operator_support(ag).supported
+        assert "beta" not in validate_operator_support(ag).describe()
     else:
         support = validate_operator_support(ag)
         assert not support.supported

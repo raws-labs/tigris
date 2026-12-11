@@ -22,14 +22,15 @@ def _lstm_model(attrs=None, operands=None, extra=(), results=("y", "y_h", "y_c")
     """A forward LSTM over x [steps, batch, features], or [batch, steps,
     features] for ``layout`` 1."""
     rng = np.random.default_rng(11)
+    dirs = 2 if (attrs or {}).get("direction") == "bidirectional" else 1
     constants = [
-        numpy_helper.from_array(rng.normal(0.0, 0.5, (1, 4 * HIDDEN, FEATURES)).astype(np.float32), "W"),
-        numpy_helper.from_array(rng.normal(0.0, 0.5, (1, 4 * HIDDEN, HIDDEN)).astype(np.float32), "R"),
-        numpy_helper.from_array(rng.normal(0.0, 0.3, (1, 8 * HIDDEN)).astype(np.float32), "B"),
+        numpy_helper.from_array(rng.normal(0.0, 0.5, (dirs, 4 * HIDDEN, FEATURES)).astype(np.float32), "W"),
+        numpy_helper.from_array(rng.normal(0.0, 0.5, (dirs, 4 * HIDDEN, HIDDEN)).astype(np.float32), "R"),
+        numpy_helper.from_array(rng.normal(0.0, 0.3, (dirs, 8 * HIDDEN)).astype(np.float32), "B"),
         *extra]
     time_major = layout == 0
-    shapes = {"y": [STEPS, 1, BATCH, HIDDEN] if time_major else [BATCH, STEPS, 1, HIDDEN],
-              "y_h": [1, BATCH, HIDDEN] if time_major else [BATCH, 1, HIDDEN]}
+    shapes = {"y": [STEPS, dirs, BATCH, HIDDEN] if time_major else [BATCH, STEPS, dirs, HIDDEN],
+              "y_h": [dirs, BATCH, HIDDEN] if time_major else [BATCH, dirs, HIDDEN]}
     shapes["y_c"] = shapes["y_h"]
     node = helper.make_node("LSTM", operands or ["x", "W", "R", "B"], list(results),
                             hidden_size=HIDDEN, layout=layout, **(attrs or {}))

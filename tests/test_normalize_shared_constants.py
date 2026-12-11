@@ -10,6 +10,7 @@ import pytest
 from click.testing import CliRunner
 from onnx import TensorProto, helper, numpy_helper
 
+from tigris.analysis.findings import compute_findings
 from tigris.cli import cli
 from tigris.graph.ir import AnalyzedGraph, OpNode, TensorInfo
 from tigris.loaders import load_model
@@ -299,7 +300,7 @@ def _save(tmp_path, model):
 
 def test_a_dequantized_weight_the_model_returns_stays_its_output(tmp_path):
     """The Transpose of a returned weight is not folded into it, so the output
-    keeps its tensor and is refused as every constant output is."""
+    keeps its tensor, and the Transpose that reads only it is refused."""
     constants = [numpy_helper.from_array(np.arange(6, dtype=np.int8).reshape(2, 3), "wq"),
                  _f32("ws", 0.1), numpy_helper.from_array(np.array(0, np.int8), "wz"),
                  _f32("xs", 0.05), numpy_helper.from_array(np.array(0, np.int8), "xz")]
@@ -316,7 +317,8 @@ def test_a_dequantized_weight_the_model_returns_stays_its_output(tmp_path):
     result = CliRunner().invoke(cli, ["compile", str(path), "-m", "64K", "-o", str(tmp_path / "p.tgrs")])
     assert result.exit_code == 1
     assert "output   wf   2x3 float32" in result.output
-    assert "cannot compile: output 'wf' is not computed by any operator" in result.output
+    assert "Transpose_3 (Transpose: reads no runtime tensor)" in result.output
+    assert "output 'wf' is not computed by any operator" in compute_findings(ag).output_errors
 
 
 def test_an_operator_without_operands_is_refused_by_name(tmp_path):

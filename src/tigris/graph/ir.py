@@ -195,6 +195,18 @@ class TilePlan:
 
 
 @dataclass
+class UnchainedRun:
+    """Stages that would run as a chain, but where no two neighbors fit the
+    fast budget as one: the tensors between them pass through slow memory."""
+
+    stages: list[int]
+    # The bytes of the tensors the stages before the last write for the next.
+    slow_bytes: int
+    # The fast memory the smallest chain of two neighbors needs, at one row a tile.
+    smallest_chain_bytes: int
+
+
+@dataclass
 class Stage:
     """A partition of the graph that fits within the SRAM budget."""
 
@@ -299,6 +311,7 @@ class AnalyzedGraph:
 
     # Populated by partitioner
     stages: list[Stage] = field(default_factory=list)
+    unchained: list[UnchainedRun] = field(default_factory=list)
 
     # Populated by partitioner / CLI. Single source of truth for all tiers.
     budget: MemoryBudget = field(default_factory=MemoryBudget)
@@ -318,6 +331,16 @@ class AnalyzedGraph:
     def fast_memory_reserve_bytes(self) -> int:
         """Bytes held outside the activation arena. Compat accessor over ``budget``."""
         return self.budget.fast_reserve
+
+
+def weight_output_axis(op: "OpNode", weight_ndim: int) -> int:
+    """The weight axis of a convolution or matrix product that runs along its
+    output channels."""
+    if op.op_type == "ConvTranspose":
+        return 1
+    if op.op_type in {"Conv", "DepthwiseConv", "Conv1D"}:
+        return 0
+    return 0 if op.attrs.get("transB", 0) else weight_ndim - 1
 
 
 def state_tensor_names(ag: "AnalyzedGraph") -> set[str]:

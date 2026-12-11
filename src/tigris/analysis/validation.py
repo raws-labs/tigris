@@ -18,8 +18,9 @@ from tigris.analysis.partition_spatial import (
 )
 from tigris.analysis.broadcast import COMPARISONS, DENSE, LOGICAL_BINARY, PERIODIC, is_constant, stored_operands
 from tigris.capabilities import effective_operators
-from tigris.operator_contract import OPERATOR_CONTRACT
-from tigris.graph.ir import state_tensor_names
+from tigris.operator_contract import (
+    MOVEMENT_OPERATORS, OPERATOR_CONTRACT, operand_count_reasons, takes_table_operand)
+from tigris.graph.ir import state_tensor_names, weight_output_axis
 from tigris.graph.subgraphs import CONTROL_FLOW
 from tigris.dtypes import check_dtype_signatures
 from tigris.utils import fmt_bytes
@@ -171,6 +172,11 @@ class OperatorSupportValidation(_Issues):
     issues: tuple[UnsupportedOperatorIssue, ...]
 
 
+# The rank of the input and output each windowed operator's kernels index.
+_SPATIAL_RANK = {"Conv": 4, "DepthwiseConv": 4, "ConvTranspose": 4, "MaxPool": 4,
+                 "AveragePool": 4, "L2Pool": 4, "Conv1D": 3}
+
+
 def validate_operator_support(ag: AnalyzedGraph) -> OperatorSupportValidation:
     """Return operators or attributes not representable by the plan/runtime."""
     issues: list[UnsupportedOperatorIssue] = []
@@ -199,7 +205,11 @@ def validate_operator_support(ag: AnalyzedGraph) -> OperatorSupportValidation:
                 issues.append(UnsupportedOperatorIssue(op_name=op.name, op_type=op.op_type))
                 continue
 
-        reasons: list[str] = []
+        reasons = operand_count_reasons(
+            op.op_type,
+            sum(n in ag.tensors and not ag.tensors[n].is_constant for n in op.inputs),
+            sum(n in ag.tensors and not ag.tensors[n].is_constant for n in op.outputs),
+            takes_table_operand(op))
         # An int8 activation's plan record states one scale and zero point; it
         # may also carry its producer's per-channel requantization, which
         # readers ignore, so a per-axis encoding could not be told apart.
@@ -224,6 +234,13 @@ def validate_operator_support(ag: AnalyzedGraph) -> OperatorSupportValidation:
                 and weight is not None and weight.quant is not None
                 and np.any(np.asarray(weight.quant.zero_point) != 0)):
             reasons.append(f"an int8 {op.op_type} needs weight zero point 0")
+        # The requantization after the accumulator takes one scale per output
+        # channel; scales along another axis would apply to the wrong values.
+        if (quantized_op and op.op_type in {"Conv", "DepthwiseConv", "Conv1D", "ConvTranspose", "Gemm"}
+                and weight is not None and weight.quant is not None
+                and np.asarray(weight.quant.scale).size > 1 and weight.shape
+                and weight.quant.axis % len(weight.shape) != weight_output_axis(op, len(weight.shape))):
+            reasons.append(f"an int8 {op.op_type} needs its weight quantized per output channel")
         backend = "s8_ref" if quantized_op else "reference"
         if op.op_type not in effective_operators(backend):
             dtype = "int8" if quantized_op else "float32"
@@ -322,8 +339,7 @@ def validate_operator_support(ag: AnalyzedGraph) -> OperatorSupportValidation:
             if op.op_type == "CumSum" and any(int(op.attrs.get(key, 0)) not in {0, 1}
                                              for key in ("exclusive", "reverse")):
                 reasons.append("CumSum exclusive and reverse must be 0 or 1")
-        if op.op_type in {"Gather", "GatherND", "StridedSlice", "MirrorPad", "ReverseV2",
-                          "EmbeddingLookup", "DynamicUpdateSlice"}:
+        if op.op_type in MOVEMENT_OPERATORS:
             if "movement" not in op.attrs:
                 reasons.append("requires normalized indices or bounds")
         if op.op_type in {"ArgMax", "ArgMin"}:
@@ -346,6 +362,12 @@ def validate_operator_support(ag: AnalyzedGraph) -> OperatorSupportValidation:
             "L2Pool",
         } and auto_pad not in ("", "NOTSET"):
             reasons.append(f"auto_pad={auto_pad!r} requires explicit pads")
+
+        spatial_rank = _SPATIAL_RANK.get(op.op_type)
+        if spatial_rank is not None and any(
+                n not in ag.tensors or len(ag.tensors[n].shape) != spatial_rank
+                for n in (*op.inputs[:1], *op.outputs[:1])):
+            reasons.append(f"{op.op_type} needs rank-{spatial_rank} input and output")
 
         if op.op_type in {"Conv", "Conv1D"}:
             # Depthwise grouping was relabeled already; any other grouping

@@ -14,7 +14,9 @@ from tigris.analysis.findings import compute_findings
 from tigris.analysis.validation import validate_memory_plan
 from tigris.cli import cli
 from tigris.emitters.binary.writer import emit_binary_bytes
+from tigris.analysis.memory import align_up
 from tigris.pipeline import plan_model
+from tigris.utils import fmt_bytes
 
 from conftest import save_onnx
 
@@ -779,3 +781,92 @@ def test_fast_plus_slow_is_the_ram_of_one_sram(conv_relu_chain_path):
         output = CliRunner().invoke(cli, ["analyze", path, "-m", budget]).output
         assert re.search(rf"fast \+ slow +{re.escape(fmt_bytes(total))} +{re.escape(note)}$", output, re.M)
     assert "fast + slow" not in CliRunner().invoke(cli, ["analyze", path, "-m", "64K"]).output
+
+
+def _json(*args):
+    import json
+
+    return json.loads(CliRunner().invoke(cli, ["analyze", *args, "--json"]).output)
+
+
+def _verdict(output: str) -> str:
+    return next(line for line in output.splitlines()
+                if line.startswith(("fits", "cannot compile", "does not fit", "no budget given")))
+
+
+def test_analyze_without_a_budget_describes_the_plan_at_the_smallest_budget(conv_relu_chain_path):
+    path = str(conv_relu_chain_path)
+    report = _json(path)
+    at_smallest = _json(path, "-m", str(report["smallest_fit"]["budget_bytes"]))
+    for key in ("flash", "slow", "stages", "runtime_build"):
+        assert report[key] == at_smallest[key], key
+    result = CliRunner().invoke(cli, ["analyze", path], env={"NO_COLOR": "1"})
+    assert _verdict(result.output) == (
+        "no budget given; figures for the plan at "
+        f"{fmt_bytes(report['smallest_fit']['budget_bytes'])} fast memory")
+
+
+def test_analyze_without_a_budget_judges_flash_on_the_plan_compile_writes(conv_relu_chain_path):
+    """A flash budget below every plan does not read fits next to no smallest budget."""
+    path = str(conv_relu_chain_path)
+    largest = _json(path, "-m", str(_json(path)["model"]["unscheduled_peak_bytes"]))["flash"]["plan_bytes"]
+    report = _json(path, "-f", str(largest - 1))
+    assert report["smallest_fit"]["reason"] == "flash"
+    assert report["fast"]["plan_budget_bytes"] == align_up(report["model"]["unscheduled_peak_bytes"])
+    assert report["flash"]["plan_bytes"] == largest
+    assert report["flash"]["plan_fits"] is False
+
+
+def test_analyze_without_a_budget_shows_no_plan_the_writer_refuses_at_every_budget(
+        conv_relu_chain_path, monkeypatch):
+    """A writer that serializes the unplanned graph but no planned one leaves no plan to size."""
+    from tigris.emitters.binary import writer
+
+    emit = writer.emit_binary_bytes
+
+    def refuse_planned(ag, *args, **kwargs):
+        if ag.mem_budget > 0:
+            raise ValueError("refused")
+        return emit(ag, *args, **kwargs)
+
+    monkeypatch.setattr(writer, "emit_binary_bytes", refuse_planned)
+    report = _json(str(conv_relu_chain_path))
+    assert report["smallest_fit"] is None
+    assert report["flash"]["plan_bytes"] is None
+
+
+@pytest.mark.parametrize("step", ["writer", "loader"])
+def test_a_plan_the_writer_or_the_loader_refuses_cannot_compile(conv_relu_chain_path, monkeypatch, step):
+    """The verdict follows what compile does with the plan, not the gate alone."""
+    import tigris.runtime
+    from tigris.emitters.binary import writer
+
+    def refuse(*args, **kwargs):
+        raise (ValueError if step == "writer" else tigris.runtime.RuntimeError)("refused")
+
+    monkeypatch.setattr(*((writer, "emit_binary_bytes") if step == "writer"
+                          else (tigris.runtime, "check_plan")), refuse)
+    path = str(conv_relu_chain_path)
+    result = CliRunner().invoke(cli, ["analyze", path, "-m", "64K"], env={"NO_COLOR": "1"})
+    assert result.exit_code == 1
+    assert _verdict(result.output) == "cannot compile: refused"
+    assert "slow traffic" not in result.output
+    report = _json(path, "-m", "64K")
+    assert report["fast"]["verdict"] == "needs_work"
+    assert report["fast"]["plan_error"] == "refused"
+    compiled = CliRunner().invoke(cli, ["compile", path, "-m", "64K", "-o", "/dev/null"],
+                                  env={"NO_COLOR": "1"})
+    assert compiled.exit_code == 1
+    assert _verdict(compiled.output) == "cannot compile: refused"
+    assert compiled.output.endswith("Error: no plan written: refused\n")
+
+
+def test_a_plan_over_the_flash_budget_does_not_read_a_plain_fit(conv_relu_chain_path):
+    path = str(conv_relu_chain_path)
+    size = _json(path, "-m", "64K")["flash"]["plan_bytes"]
+    result = CliRunner().invoke(cli, ["analyze", path, "-m", "64K", "-f", str(size - 1)],
+                                env={"NO_COLOR": "1"})
+    assert result.exit_code == 1
+    assert _verdict(result.output).endswith(
+        f"; the plan is {fmt_bytes(size)}, the flash budget is {fmt_bytes(size - 1)}")
+    assert _json(path, "-m", "64K")["fast"]["plan_error"] is None
