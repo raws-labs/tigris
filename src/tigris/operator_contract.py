@@ -193,3 +193,39 @@ def native_operators(backend: str) -> frozenset[str]:
 def operators_with(mode: str) -> frozenset[str]:
     """The operators whose record carries one execution mode."""
     return frozenset(name for name, row in OPERATOR_CONTRACT.items() if mode in row.modes)
+
+
+# Operators that read through constant metadata; one with a table operand
+# reads the table from its record, so it may read no runtime tensor.
+MOVEMENT_OPERATORS = frozenset({"Gather", "GatherND", "StridedSlice", "MirrorPad", "ReverseV2",
+                                "EmbeddingLookup", "DynamicUpdateSlice"})
+
+
+def takes_table_operand(op) -> bool:
+    """Whether the operator's record carries its table operand's shape."""
+    return op.op_type in MOVEMENT_OPERATORS and "table_shape" in op.attrs
+
+
+def operand_count_reasons(op_type: str, inputs: int, outputs: int, table_operand: bool) -> list[str]:
+    """Why the loader refuses an operator with these runtime operand counts,
+    by its contract row; empty when it takes them."""
+    row = OPERATOR_CONTRACT[op_type]
+    reasons = []
+    # The loader refuses an operator without operands before it counts them.
+    if not inputs and not table_operand:
+        reasons.append("reads no runtime tensor")
+    elif reason := _count_reason("input", inputs, row.inputs):
+        reasons.append(reason)
+    if not outputs:
+        reasons.append("writes no runtime tensor")
+    elif reason := _count_reason("output", outputs, row.outputs):
+        reasons.append(reason)
+    return reasons
+
+
+def _count_reason(label: str, count: int, bounds: tuple[int, int]) -> str | None:
+    """Why ``count`` operands fall outside ``bounds``, or None when they fit."""
+    if bounds[0] <= count <= bounds[1]:
+        return None
+    span = str(bounds[0]) if bounds[0] == bounds[1] else f"{bounds[0]} to {bounds[1]}"
+    return f"{count} runtime {label}{'' if count == 1 else 's'}, the runtime takes {span}"

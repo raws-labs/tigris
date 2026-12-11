@@ -229,16 +229,22 @@ def test_an_output_no_operator_computes_leaves_dtype_errors_reported(mixed_dtype
         text.bad("cannot compile") + ": " + findings.output_errors[0]]
 
 
-def test_ceil_mode_whose_last_window_lies_in_the_padding_is_rejected(tmp_path):
-    """Kernel 1, stride 3 over five rows: rounding up adds a window that starts
-    past the input, which no end padding can state."""
+@pytest.mark.parametrize("declared", [None, [1, 1, 3, 3]])
+def test_ceil_mode_takes_no_window_that_starts_past_the_input(tmp_path, declared):
+    """Kernel 1, stride 3 over five rows: rounding up gives two windows, as
+    ONNX Runtime and PyTorch compute; a model that declares three is refused."""
     node = helper.make_node("MaxPool", ["input"], ["output"], kernel_shape=[1, 1], strides=[3, 3], ceil_mode=1)
     path = save_onnx(tmp_path, "ceil_past_input", [node],
                      [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 1, 5, 5])],
-                     [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 1, 3, 3])],
+                     [helper.make_tensor_value_info("output", TensorProto.FLOAT, declared)],
                      opset=19, ir_version=9)
+    if declared:
+        with pytest.raises(ValueError, match="declared 1x1x3x3, but the model computes 1x1x2x2"):
+            plan_model(str(path), ("4K",))
+        return
     graph = plan_model(str(path), ("4K",))
-    assert "ceil_mode=1 is not encoded" in validate_operator_support(graph).describe()
+    assert graph.tensors["output"].shape == (1, 1, 2, 2)
+    assert validate_operator_support(graph).supported
 
 
 @pytest.mark.parametrize(
@@ -255,9 +261,8 @@ def test_unrepresentable_pool_attributes_are_rejected(
     model_input = helper.make_tensor_value_info(
         "input", TensorProto.FLOAT, [1, 1, 4, 4]
     )
-    model_output = helper.make_tensor_value_info(
-        "output", TensorProto.FLOAT, [1, 1, 3, 3]
-    )
+    # Dilation changes the output extent, so the output is left to inference.
+    model_output = helper.make_tensor_value_info("output", TensorProto.FLOAT, None)
     node = helper.make_node(
         "AveragePool",
         ["input"],
@@ -1569,6 +1574,10 @@ def test_movement_refuses_invalid_constants(tmp_path, kind, changes, message):
     for name, value in changes.items():
         initializer = next(item for item in case.compile_model.graph.initializer if item.name == name)
         initializer.CopyFrom(numpy_helper.from_array(np.array(value, np.int64), name))
+    # Changed pads change the output extent the case declares.
+    if "pads" in changes:
+        for output in case.compile_model.graph.output:
+            output.type.tensor_type.ClearField("shape")
     path = tmp_path / "invalid_indices.onnx"
     onnx.save(case.compile_model, path)
     with pytest.raises(ValueError, match=message):
@@ -1708,3 +1717,63 @@ def test_float_section_can_produce_a_typed_comparison():
     data, issues = check_dtype_signatures(tensors, operators, ["x"], ["condition"])
     assert not issues
     assert data == {3: ["x"]}
+
+
+def _vi(name, shape):
+    return helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+
+
+def _issues(path, budget="256K"):
+    return [str(issue) for issue in validate_operator_support(plan_model(str(path), (budget,))).issues]
+
+
+def test_an_operator_reading_only_constants_is_refused_by_validation(tmp_path):
+    """The writer's operand count, applied before the verdict: a Relu of an
+    initializer reads no runtime tensor."""
+    c = numpy_helper.from_array(np.ones((1, 4, 8, 8), np.float32), "c")
+    path = save_onnx(tmp_path, "constant_relu",
+                     [helper.make_node("Relu", ["c"], ["r"], name="relu"),
+                      helper.make_node("Add", ["x", "r"], ["y"], name="add")],
+                     [_vi("x", [1, 4, 8, 8])], [_vi("y", [1, 4, 8, 8])], [c])
+    assert _issues(path) == ["relu (Relu: reads no runtime tensor)"]
+    result = CliRunner().invoke(cli, ["analyze", str(path), "-m", "256K"], env={"NO_COLOR": "1"})
+    assert result.exit_code == 1
+    assert "cannot compile: 1 unsupported operator" in result.output
+
+
+@pytest.mark.parametrize("trans_b, axis, refused", [(1, 0, False), (1, 1, True), (0, 1, False),
+                                                     (0, 0, True)])
+def test_an_int8_product_needs_its_weight_scales_along_the_output_channels(
+        tmp_path, trans_b, axis, refused):
+    """Scales along the input axis cannot be applied after the accumulator."""
+    rows, columns = (8, 16) if trans_b else (16, 8)
+    scales = (8, 16)[axis] if trans_b else (16, 8)[axis]
+    nodes = [helper.make_node("QuantizeLinear", ["x", "xs", "xz"], ["xq"]),
+             helper.make_node("DequantizeLinear", ["xq", "xs", "xz"], ["xd"]),
+             helper.make_node("DequantizeLinear", ["wq", "ws", "wz"], ["wd"], axis=axis),
+             helper.make_node("Gemm", ["xd", "wd"], ["g"], transB=trans_b, name="product"),
+             helper.make_node("QuantizeLinear", ["g", "ys", "yz"], ["gq"]),
+             helper.make_node("DequantizeLinear", ["gq", "ys", "yz"], ["y"])]
+    init = [numpy_helper.from_array(np.ones((rows, columns), np.int8), "wq"),
+            numpy_helper.from_array(np.full(scales, 0.02, np.float32), "ws"),
+            numpy_helper.from_array(np.zeros(scales, np.int8), "wz"),
+            numpy_helper.from_array(np.float32(0.05), "xs"), numpy_helper.from_array(np.int8(0), "xz"),
+            numpy_helper.from_array(np.float32(0.1), "ys"), numpy_helper.from_array(np.int8(0), "yz")]
+    path = save_onnx(tmp_path, "gemm_axis", nodes, [_vi("x", [1, 16])], [_vi("y", [1, 8])], init)
+    issues = _issues(path)
+    assert any("an int8 Gemm needs its weight quantized per output channel" in issue
+               for issue in issues) == refused
+
+
+@pytest.mark.parametrize("node, x, y, init, reason", [
+    (helper.make_node("Conv", ["x", "w"], ["y"], pads=[1] * 6, name="window"),
+     [1, 2, 4, 8, 8], [1, 4, 4, 8, 8], [numpy_helper.from_array(np.ones((4, 2, 3, 3, 3), np.float32), "w")],
+     "Conv needs rank-4 input and output"),
+    (helper.make_node("MaxPool", ["x"], ["y"], kernel_shape=[2], strides=[2], name="window"),
+     [1, 4, 16], [1, 4, 8], [], "MaxPool needs rank-4 input and output"),
+    (helper.make_node("AveragePool", ["x"], ["y"], kernel_shape=[2], strides=[2], name="window"),
+     [1, 4, 16], [1, 4, 8], [], "AveragePool needs rank-4 input and output"),
+], ids=["conv3d", "maxpool1d", "averagepool1d"])
+def test_a_window_outside_the_kernels_rank_is_refused(tmp_path, node, x, y, init, reason):
+    path = save_onnx(tmp_path, "window", [node], [_vi("x", x)], [_vi("y", y)], init)
+    assert _issues(path) == [f"window ({node.op_type}: {reason})"]

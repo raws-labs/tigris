@@ -100,12 +100,104 @@ def resolve_shapes(
     Returns one description per bound dimension.
     """
     bindings = bind_free_dims(model, input_shapes)
+    # Inference keeps a declared shape over the one it computes, so the
+    # declarations are set aside, compared with what the operators compute,
+    # and put back only where inference derives no shape of its own.
+    declared = {vi.name: onnx.ValueInfoProto.FromString(vi.SerializeToString())
+                for vi in [*model.graph.value_info, *model.graph.output]
+                if vi.type.tensor_type.HasField("shape")}
+    del model.graph.value_info[:]
+    for value_info in model.graph.output:
+        value_info.type.tensor_type.ClearField("shape")
     model.CopyFrom(_infer(model))
     for _ in range(_MAX_RESOLVE_ROUNDS):
-        if fold_shape_subgraph(model) == 0:
+        if fold_shape_subgraph(model) == 0 and not _correct_ceil_pools(model):
             break
         model.CopyFrom(_infer(model))
+    if _restore_declared(model, declared):
+        model.CopyFrom(_infer(model))
     return [binding.describe() for binding in bindings]
+
+
+def _correct_ceil_pools(model: onnx.ModelProto) -> bool:
+    """Give each ceil_mode pool the extent the operator defines, where shape
+    inference keeps a last window that starts in the end padding, and clear
+    the shapes inferred from it. Whether any changed."""
+    shapes = {vi.name: vi for vi in [*model.graph.input, *model.graph.value_info, *model.graph.output]}
+    corrected = False
+    for node in model.graph.node:
+        attrs = {a.name: onnx_helper.get_attribute_value(a) for a in node.attribute}
+        if (node.op_type not in ("MaxPool", "AveragePool") or attrs.get("ceil_mode", 0) != 1
+                or attrs.get("auto_pad", b"NOTSET") not in (b"NOTSET", b"")):
+            continue
+        source, result = shapes.get(node.input[0]), shapes.get(node.output[0])
+        have, got = (None, None) if source is None or result is None else (_dims(source), _dims(result))
+        if not have or not got or None in have or None in got or len(have) != len(got):
+            continue
+        rank = len(have) - 2
+        kernel = list(attrs.get("kernel_shape", []))
+        strides = list(attrs.get("strides", [1] * rank))
+        dilations = list(attrs.get("dilations", [1] * rank))
+        pads = list(attrs.get("pads", [0] * (2 * rank)))
+        if len(kernel) != rank:
+            continue
+        want = list(got)
+        for axis in range(rank):
+            span = (kernel[axis] - 1) * dilations[axis] + 1
+            padded = have[2 + axis] + pads[axis] + pads[rank + axis]
+            extent = -(-(padded - span) // strides[axis]) + 1
+            # A window that would start in the end padding is not taken.
+            if (extent - 1) * strides[axis] >= have[2 + axis] + pads[axis]:
+                extent -= 1
+            want[2 + axis] = extent
+        if want != got:
+            dims = result.type.tensor_type.shape.dim
+            for dim, extent in zip(dims, want):
+                dim.dim_value = extent
+            corrected = True
+    if corrected:
+        # The shapes inferred after a corrected pool came from its old extent.
+        kept = {node.output[0] for node in model.graph.node if node.op_type in ("MaxPool", "AveragePool")}
+        values = [vi for vi in model.graph.value_info if vi.name in kept]
+        del model.graph.value_info[:]
+        model.graph.value_info.extend(values)
+        for value_info in model.graph.output:
+            if value_info.name not in kept:
+                value_info.type.tensor_type.ClearField("shape")
+    return corrected
+
+
+def _dims(value_info: onnx.ValueInfoProto) -> list[int | None] | None:
+    """The dimensions of a value, None where one is not a number; None
+    without a shape."""
+    tensor_type = value_info.type.tensor_type
+    if not tensor_type.HasField("shape"):
+        return None
+    return [d.dim_value if d.dim_value > 0 else None for d in tensor_type.shape.dim]
+
+
+def _restore_declared(model: onnx.ModelProto, declared: dict[str, onnx.ValueInfoProto]) -> bool:
+    """Refuse a declared shape that differs from the one the operators
+    compute; put back each declared shape inference left unknown. Whether
+    any was put back."""
+    inferred = {vi.name: vi for vi in [*model.graph.value_info, *model.graph.output]}
+    restored = False
+    for name, proto in declared.items():
+        want = _dims(proto)
+        value = inferred.get(name)
+        got = None if value is None else _dims(value)
+        if got is None or None in got:
+            if value is None:
+                model.graph.value_info.append(proto)
+            else:
+                value.CopyFrom(proto)
+            restored = True
+        elif len(want) != len(got) or any(w is not None and w != g for w, g in zip(want, got)):
+            def shape(dims):
+                return "x".join("?" if d is None else str(d) for d in dims)
+            raise ValueError(f"Tensor {name!r} is declared {shape(want)}, "
+                             f"but the model computes {shape(got)}")
+    return restored
 
 
 def _file_shapes_only(

@@ -881,17 +881,25 @@ def _contract_graph(tmp_path):
     return graph
 
 
-@pytest.mark.parametrize("violate", [_restore_matmul, _fuse_into_softmax, _softmax_over_a_constant])
-def test_an_operator_outside_its_contract_row_is_refused_by_name(tmp_path, violate):
-    """The writer refuses what the loader's contract table refuses, naming the operator."""
+@pytest.mark.parametrize("violate, check", [
+    (_restore_matmul, "unsupported operators"),
+    (_fuse_into_softmax, "operators outside their runtime contract"),
+    (_softmax_over_a_constant, "unsupported operators")])
+def test_an_operator_outside_its_contract_row_is_refused_by_name(tmp_path, violate, check):
+    """The writer refuses what the loader's contract table refuses, naming the
+    operator; operator validation refuses operand counts first, with the
+    contract check's reason."""
+    from tigris.emitters.binary.writer import _contract_violations, _op_attribute_records
+
     graph = _contract_graph(tmp_path)
     emit_binary_bytes(graph)
     reason = violate(graph)
 
     with pytest.raises(ValueError) as refusal:
         emit_binary_bytes(graph)
-    assert str(refusal.value) == (
-        "Cannot emit a plan with operators outside their runtime contract: " + reason)
+    assert str(refusal.value) == f"Cannot emit a plan with {check}: " + reason
+    tensor_idx = {name: i for i, name in enumerate(n for n, t in graph.tensors.items() if not t.is_constant)}
+    assert _contract_violations(graph, tensor_idx, {}, _op_attribute_records(graph, tensor_idx, {}, {})) == [reason]
 
 
 def test_a_tensor_outside_its_operator_dtype_slots_is_named(tmp_path):

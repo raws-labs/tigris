@@ -172,7 +172,7 @@ def conv_with_flatten_path(tmp_path):
     NCHW input, Flatten collapses spatial dims.
     """
     X = helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 3, 16, 16])
-    Y = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 588])
+    Y = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 784])
 
     w_data = np.zeros((4, 3, 3, 3), dtype=np.float32).flatten().tolist()
     w = helper.make_tensor("w", TensorProto.FLOAT, [4, 3, 3, 3], w_data)

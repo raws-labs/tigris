@@ -34,8 +34,11 @@ from tigris.operator_contract import (
     DATA_OR_BOOL,
     DATA_OR_INT32,
     FLOAT_OR_DATA,
+    MOVEMENT_OPERATORS,
     OPERATOR_CONTRACT,
     STATE,
+    operand_count_reasons,
+    takes_table_operand,
 )
 
 from .defs import (
@@ -268,6 +271,11 @@ def _pack_spatial_attrs(
         raise ValueError(
             f"Cannot emit spatial operator {op.name!r} ({op.op_type}) "
             "without a concrete kernel_shape"
+        )
+    if is_spatial and len(ks) > 2:
+        raise ValueError(
+            f"Cannot emit spatial operator {op.name!r} ({op.op_type}) "
+            f"with a {len(ks)}-dimensional window"
         )
 
     kernel_h = int(ks[0]) if len(ks) >= 1 else 0
@@ -998,13 +1006,12 @@ def _op_attribute_records(
                 records.append((
                     op_index, OP_ATTR_POOL_ROUNDING, bytes([POOL_ROUNDING_AVERAGE])))
             continue
-        if op.op_type in {"Gather", "GatherND", "StridedSlice", "MirrorPad", "ReverseV2",
-                          "EmbeddingLookup", "DynamicUpdateSlice"}:
+        if op.op_type in MOVEMENT_OPERATORS:
             values = op.attrs.get("movement")
             if values is None:
                 raise ValueError(f"{op.op_type} requires normalized constant metadata")
             records.append((op_index, OP_ATTR_MOVEMENT, struct.pack(f"<{len(values)}i", *values)))
-            if "table_shape" in op.attrs:
+            if takes_table_operand(op):
                 shape = op.attrs["table_shape"]
                 records.append((op_index, OP_ATTR_TABLE_SHAPE, struct.pack(f"<{len(shape)}i", *shape)))
             continue
@@ -1174,14 +1181,6 @@ def _slot_takes(dtype: int, role: int, data_dtype: int) -> bool:
     return dtype in accepted.get(role, (data_dtype if role == DATA else role,))
 
 
-def _count_reason(label: str, count: int, bounds: tuple[int, int]) -> str | None:
-    """Why ``count`` operands fall outside ``bounds``, or None when they fit."""
-    if bounds[0] <= count <= bounds[1]:
-        return None
-    span = str(bounds[0]) if bounds[0] == bounds[1] else f"{bounds[0]} to {bounds[1]}"
-    return f"{count} runtime {label}{'' if count == 1 else 's'}, the runtime takes {span}"
-
-
 def _contract_violations(
     ag: AnalyzedGraph, tensor_idx: dict[str, int], weight_idx: dict[str, int],
     records: list[tuple[int, int, bytes]],
@@ -1203,16 +1202,8 @@ def _contract_violations(
         present = attributes.get(op_index, {})
         inputs = [ag.tensors[n].dtype for n in op.inputs if n in tensor_idx]
         outputs = [ag.tensors[n].dtype for n in op.outputs if n in tensor_idx]
-        reasons = []
-        # The loader refuses an operator without operands before it counts them.
-        if not inputs and OP_ATTR_TABLE_SHAPE not in present:
-            reasons.append("reads no runtime tensor")
-        elif reason := _count_reason("input", len(inputs), row.inputs):
-            reasons.append(reason)
-        if not outputs:
-            reasons.append("writes no runtime tensor")
-        elif reason := _count_reason("output", len(outputs), row.outputs):
-            reasons.append(reason)
+        reasons = operand_count_reasons(op.op_type, len(inputs), len(outputs),
+                                        OP_ATTR_TABLE_SHAPE in present)
         dtype = (inputs or outputs or [data_dtype])[0]
         if _fused_activation(op) != ACT_NONE and not (
                 "fused" in row.modes or ("fused_float" in row.modes and dtype == 1)):

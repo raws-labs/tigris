@@ -40,6 +40,7 @@ from tigris.graph.ir import (
     OpNode,
     Stage,
     TilePlan,
+    UnchainedRun,
     serialized_axis_map,
     serialized_shape,
     serialized_transpose_perm,
@@ -2530,22 +2531,54 @@ def _split_into_fitting_chains(
     return pieces
 
 
+def _unchained_runs(
+    ag: AnalyzedGraph,
+    run: list[int],
+    pieces: list[tuple[list[int], int]],
+    weight_shapes: dict[str, tuple[int, ...]],
+) -> list[UnchainedRun]:
+    """The spans of a detected run that no piece takes because no two
+    neighbors in them fit the fast budget as a chain."""
+    taken = {index for piece, _ in pieces for index in piece}
+    spans: list[list[int]] = []
+    for a, b in zip(run, run[1:]):
+        if a in taken or b in taken or solve_chain_tile_height(ag, [a, b]) > 0:
+            continue
+        if spans and spans[-1][-1] == a:
+            spans[-1].append(b)
+        else:
+            spans.append([a, b])
+
+    def pair_bytes(a: int, b: int) -> int:
+        pair = [ag.stages[a], ag.stages[b]]
+        params = [_get_stage_spatial_params(ag, stage, weight_shapes) for stage in pair]
+        return _chain_fast_bytes(ag, pair, _back_propagate_tile_heights(params, 1), weight_shapes)
+
+    return [UnchainedRun(
+        stages=span,
+        slow_bytes=sum(ag.tensors[name].size_bytes
+                       for index in span[:-1] for name in ag.stages[index].output_tensors),
+        smallest_chain_bytes=min(pair_bytes(a, b) for a, b in zip(span, span[1:])))
+        for span in spans]
+
+
 def detect_and_solve_chains(ag: AnalyzedGraph) -> AnalyzedGraph:
     """Detect chains and solve tile heights. Sets chain fields on stages.
 
     Should be called after partition_spatial() has determined individual tiling.
     A detected run that does not fit is split into pieces that do; stages no
-    piece takes keep their standalone tiling.
+    piece takes keep their standalone tiling, and the spans where no two
+    neighbors fit go to ag.unchained.
     """
     readers = _stage_consumers(ag)
     producer = _stage_producer(ag)
-    chains = [
-        piece
-        for run in detect_chains(ag)
-        for piece in _split_into_fitting_chains(ag, run, readers, producer)
-    ]
-
     weight_shapes = _ag_weight_shapes(ag)
+    chains, ag.unchained = [], []
+    for run in detect_chains(ag):
+        pieces = _split_into_fitting_chains(ag, run, readers, producer)
+        chains += pieces
+        ag.unchained += _unchained_runs(ag, run, pieces, weight_shapes)
+
     for chain, tile_h in chains:
         head_id = chain[0]
         chain_len = len(chain)

@@ -383,3 +383,59 @@ def test_the_first_invalid_compiler_operator_in_graph_order_is_refused(first):
 
     assert str(refused.value) == {"Quantize": "Quantize requires one input and one output",
                                   "Svdf": "Svdf requires five inputs and two outputs"}[first]
+
+
+@pytest.mark.parametrize("declared", ["output", "value_info"])
+def test_a_declared_shape_the_operators_do_not_compute_is_refused(tmp_path, declared):
+    """Inference keeps a declared shape over the one it computes; the loader
+    compares them, so no figure is built on a shape no operator writes."""
+    w = numpy_helper.from_array(np.ones((4, 4, 3, 3), np.float32), "w")
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 8, 8])
+    wrong = [1, 4, 9, 9]
+    nodes = [helper.make_node("Conv", ["x", "w"], ["c"], pads=[1, 1, 1, 1]),
+             helper.make_node("Sigmoid", ["c"], ["y"])]
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, wrong if declared == "output" else None)
+    model = helper.make_model(helper.make_graph(nodes, "declared", [x], [y], [w]),
+                              opset_imports=[helper.make_opsetid("", 13)])
+    if declared == "value_info":
+        model.graph.value_info.append(helper.make_tensor_value_info("c", TensorProto.FLOAT, wrong))
+    path = tmp_path / "declared.onnx"
+    onnx.save(model, path)
+    name = "y" if declared == "output" else "c"
+    with pytest.raises(ValueError, match=f"Tensor '{name}' is declared 1x4x9x9, but the model "
+                                         "computes 1x4x8x8"):
+        load_model(str(path))
+
+
+@pytest.mark.parametrize("declared", [[1, 3, 2, 2], None])
+def test_a_ceil_mode_pool_takes_no_window_that_starts_in_the_end_padding(tmp_path, declared):
+    """ONNX shape inference counts a last window that starts in the end
+    padding; the operator, ONNX Runtime and PyTorch do not."""
+    node = helper.make_node("MaxPool", ["x"], ["y"], kernel_shape=[2, 2], strides=[3, 3],
+                            pads=[1, 1, 1, 1], ceil_mode=1)
+    path = save_onnx(tmp_path, "pool_ceil", [node],
+                     [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 3, 5, 5])],
+                     [helper.make_tensor_value_info("y", TensorProto.FLOAT, declared)])
+    assert load_model(str(path)).tensors["y"].shape == (1, 3, 2, 2)
+
+
+def test_a_negative_channel_axis_stays_a_channel_axis(tmp_path):
+    """-1 marks a per-tensor parameter, so axis=-1 on a per-channel weight
+    becomes the axis it counts to."""
+    nodes = [helper.make_node("QuantizeLinear", ["x", "xs", "xz"], ["xq"]),
+             helper.make_node("DequantizeLinear", ["xq", "xs", "xz"], ["xd"]),
+             helper.make_node("DequantizeLinear", ["wq", "ws", "wz"], ["wd"], axis=-1),
+             helper.make_node("MatMul", ["xd", "wd"], ["g"]),
+             helper.make_node("QuantizeLinear", ["g", "ys", "yz"], ["gq"]),
+             helper.make_node("DequantizeLinear", ["gq", "ys", "yz"], ["y"])]
+    init = [numpy_helper.from_array(np.ones((8, 4), np.int8), "wq"),
+            numpy_helper.from_array(np.full(4, 0.02, np.float32), "ws"),
+            numpy_helper.from_array(np.zeros(4, np.int8), "wz"),
+            numpy_helper.from_array(np.float32(0.05), "xs"), numpy_helper.from_array(np.int8(0), "xz"),
+            numpy_helper.from_array(np.float32(0.1), "ys"), numpy_helper.from_array(np.int8(0), "yz")]
+    path = save_onnx(tmp_path, "matmul_axis", nodes,
+                     [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 8])],
+                     [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])], init)
+    from tigris.analysis.validation import validate_operator_support
+
+    assert validate_operator_support(load_model(str(path))).supported

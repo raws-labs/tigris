@@ -151,18 +151,14 @@ class TestTilingIntegration:
                     for tp in plans] == expected
 
     def test_untileable_stage_flagged(self, conv_with_flatten_path):
-        """Conv-Relu-Flatten should flag the stage containing Flatten as untileable."""
+        """At 256 B the Flatten stage has no tile plan: every operator bands,
+        but its smallest band is larger than the budget."""
         ag = plan_model(conv_with_flatten_path, (256,))
 
-        # Find stages with tile plans
-        tiled = [s for s in ag.stages if s.tile_plan is not None]
-        assert len(tiled) >= 1
-
-        # At least one should be untileable
-        untileable = [s for s in tiled if not s.tile_plan.tileable]
-        assert len(untileable) >= 1
-        for s in untileable:
-            assert len(s.tile_plan.untileable_ops) >= 1
+        flatten = next(s for s in ag.stages if ag.ops[s.op_indices[0]].op_type == "Flatten")
+        assert not flatten.tile_plan.tileable
+        assert flatten.tile_plan.untileable_ops == []
+        assert flatten.tile_plan.min_tile_bytes > 256
 
     def test_no_tiling_when_fits(self, conv_relu_chain_path):
         """With a large budget, no stages should need tiling."""
