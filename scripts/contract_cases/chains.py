@@ -370,3 +370,34 @@ def _qdq_conv_chain_case() -> ContractCase:
         ("Conv", "Conv", "Conv"), mem_budget="8K", expect_tiled=True, expect_chain=True,
         expect_line_buffered=True, recompute_metric=True,
     )
+
+
+def _strided_pointwise_chain_case() -> ContractCase:
+    """A chain member that opens with a 1x1 stride-2 Conv ahead of two 3x3 Convs.
+
+    Unit scales and weights in {-1, 0, 1} keep requantization exact.
+    """
+    rng = np.random.default_rng(37)
+    channels, size = 4, 32
+    initializers = _qparams("act_scale", "act_zero_point", 1.0, 0)
+    nodes = _qdq("input", "act_scale", "act_zero_point", "act_0", "input_q")
+    for index, (kernel, stride) in enumerate(((3, 1), (1, 2), (3, 1), (3, 1))):
+        weight = rng.choice([-1.0, 0.0, 1.0], p=[0.1, 0.8, 0.1],
+                            size=(channels, channels, kernel, kernel)).astype(np.float32)
+        initializers.append(numpy_helper.from_array(weight, f"w{index}"))
+        activation = "output" if index == 3 else f"act_{index + 1}"
+        nodes += [
+            *_qdq(f"w{index}", "act_scale", "act_zero_point", f"w_dq{index}", f"w_q{index}"),
+            helper.make_node("Conv", [f"act_{index}", f"w_dq{index}"], [f"conv{index}"],
+                             kernel_shape=[kernel, kernel], strides=[stride, stride],
+                             pads=[kernel // 2] * 4),
+            *_qdq(f"conv{index}", "act_scale", "act_zero_point", activation, f"act_q{index}"),
+        ]
+    model = _model("strided_pointwise_chain", nodes, [_vi("input", [1, channels, size, size])],
+                   [_vi("output", [1, channels, size // 2, size // 2])], initializers)
+    data = rng.integers(-3, 4, size=(1, channels, size, size)).astype(np.float32)
+    return ContractCase(
+        "int8_strided_pointwise_chain", model, model, {"input": data},
+        ("Conv",) * 4, mem_budget="6K", expect_tiled=True, expect_chain=True,
+        expect_line_buffered=True, exact=True, reference_unoptimized=True,
+    )

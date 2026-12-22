@@ -2428,11 +2428,7 @@ def _chain_fast_bytes(
         cur_h = heights[s_idx][0]  # start with stage input height
         for op_i in stage.op_indices:
             op = ag.ops[op_i]
-            cat = op_category(op)
-            # Spatial ops reduce height
-            if cat in (TileCategory.CONV, TileCategory.POOL):
-                ekh, sh = _window(op, 0, weight_shapes)
-                cur_h = (cur_h - max(ekh - sh, 0)) // sh
+            cur_h = _op_band_rows(op, cur_h, weight_shapes)
             for out_name in op.outputs:
                 info = ag.tensors.get(out_name)
                 if info and len(info.shape) == 4:
