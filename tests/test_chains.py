@@ -977,6 +977,34 @@ def test_chain_geometry_takes_the_kernel_from_the_weight(tmp_path):
         5 * 32 * 8 * 4 + 5 * 32 * 16 * 4 + 16 * 16 * 4)
 
 
+def test_chain_bands_hold_every_row_after_a_kernel_shorter_than_its_stride(tmp_path):
+    """A band of r rows feeds (r - kernel) // stride + 1 rows of a 1x1 stride-2 Conv."""
+    rng = np.random.default_rng(0)
+    layers = [("input", "a", 3, 1), ("a", "b", 1, 2), ("b", "c", 3, 1), ("c", "output", 3, 1)]
+    nodes, inits = [], []
+    for index, (source, out, kernel, stride) in enumerate(layers):
+        inits.append(helper.make_tensor(
+            f"w{index}", TensorProto.FLOAT, [4, 4, kernel, kernel],
+            rng.standard_normal((4, 4, kernel, kernel)).astype(np.float32).ravel().tolist()))
+        nodes.append(helper.make_node("Conv", [source, f"w{index}"], [out], kernel_shape=[kernel, kernel],
+                                      strides=[stride, stride], pads=[kernel // 2] * 4))
+    path = save_onnx(tmp_path, "strided_pointwise", nodes,
+                     [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 4, 32, 32])],
+                     [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 4, 16, 16])],
+                     inits)
+    ag = load_model(path)
+    ag.stages = [Stage(stage_id=0, op_indices=[0], input_tensors=["input"], output_tensors=["a"]),
+                 Stage(stage_id=1, op_indices=[1, 2, 3], input_tensors=["a"], output_tensors=["output"])]
+
+    weight_shapes = _ag_weight_shapes(ag)
+    heights = _back_propagate_tile_heights(
+        [_get_stage_spatial_params(ag, s, weight_shapes) for s in ag.stages], 1)
+    assert heights == [(11, 9), (9, 1)]
+    # Rows per band: 11 input and 9 of "a" at width 32, then 5, 3 and 1 at width 16.
+    assert _chain_fast_bytes(ag, ag.stages, heights, weight_shapes) == (
+        (11 + 9) * 32 * 4 * 4 + (5 + 3 + 1) * 16 * 4 * 4)
+
+
 class TestSplitChains:
     """A run too big to stream whole still streams as consecutive chains."""
 
