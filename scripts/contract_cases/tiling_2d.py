@@ -137,7 +137,7 @@ def _cotiled_concat_2d_case() -> ContractCase:
 
     up and skip are both NCHW [1, 32, 66, 66]. A channel-axis Concat builds
     cat [1, 64, 66, 66], which a 3x3 stride-1 pad-1 Conv maps to output
-    [1, 32, 66, 66]. At this budget the greedy temporal partition keeps the
+    [1, 32, 66, 66]. At this budget the plan keeps the
     Concat and the Conv as separate over-budget stages. The 2D eligibility
     rules let the multi-input Concat stage tile on both axes; both the Concat
     and the Conv stage solve a TILE_AXIS_HW tile with tiles_h > 1 and
@@ -206,7 +206,7 @@ def _cotiled_add_2d_case() -> ContractCase:
 
     x and skip are both NCHW [1, 64, 66, 66]; Add produces added
     [1, 64, 66, 66], which a 3x3 stride-1 pad-1 Conv maps to output
-    [1, 64, 66, 66]. Like the Concat sibling, the greedy temporal partition
+    [1, 64, 66, 66]. Like the Concat sibling, the plan
     keeps the Add and the Conv as separate over-budget stages; the 2D
     eligibility rules let the multi-input Add stage tile on both axes. Both
     stages solve a TILE_AXIS_HW tile with tiles_h > 1 and tiles_w > 1, and

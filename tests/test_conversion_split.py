@@ -1,4 +1,4 @@
-"""A stage that cannot tile because it fuses a layout conversion is re-cut."""
+"""Layout conversions, matrix rows and attention blocks tile in stages of their own."""
 
 from types import SimpleNamespace
 
@@ -9,7 +9,6 @@ from tigris.analysis.partition_spatial import (
     _row_view,
     _transpose_band_extents,
     _transpose_band_groups,
-    conversion_cut_points,
 )
 from tigris.graph.ir import Layout
 from tigris.pipeline import plan_model
@@ -47,13 +46,7 @@ def test_a_conversion_that_fits_is_left_fused(tmp_path):
     assert ag.stages[0].tile_plan is None
 
 
-def test_an_untileable_stage_without_a_conversion_is_left_alone(tmp_path):
-    """The fallback only answers the disagreement a conversion creates.
-
-    Resize changes the height a stripe would carry and has no tiled execution
-    path at all, which makes it the untileable operator that is neither a
-    reduction nor a conversion.
-    """
+def test_a_resample_tiles_in_its_own_stage(tmp_path):
     scales = numpy_helper.from_array(
         np.array([1.0, 1.0, 2.0, 2.0], dtype=np.float32), "scales"
     )
@@ -72,10 +65,7 @@ def test_an_untileable_stage_without_a_conversion_is_left_alone(tmp_path):
 
     resize = next(st for st in ag.stages if "Resize" in
                   [ag.ops[i].op_type for i in st.op_indices])
-    # The resample tiles on its own now; what this case is about is that a
-    # stage carrying no layout conversion is not cut looking for one.
     assert resize.tile_plan.tileable
-    assert conversion_cut_points(ag) == frozenset()
 
 
 def test_an_isolated_conversion_tiles_along_its_longer_axis(tmp_path):

@@ -229,12 +229,6 @@ TILES_AT_1K = {
     "hard_swish_wide",
 }
 
-# The fixtures whose tight plan runs a chain of stages.
-CHAINED = {
-    "cast_bool", "float_logical_not", "float_not_equal", "if_conv", "logical_not", "not_equal",
-    "while_conv",
-}
-
 # The operator whose own stage tiles, not only a stage next to it.
 INDEPENDENT_AXIS = {
     "cumsum": "CumSum", "cumsum_offset": "CumSum", "cumsum_offset_exclusive_reverse": "CumSum",
@@ -270,9 +264,9 @@ def _blockers(output: str) -> set[str]:
 def test_the_tight_budget_tables_name_fixtures():
     stems = {model.stem for model in (FIXTURES / "ops").glob("*.tflite")}
     refused = set().union(*REFUSED.values())
-    assert FITS_UNTILED | refused | CHAINED | set(INDEPENDENT_AXIS) <= stems
+    assert FITS_UNTILED | refused | set(INDEPENDENT_AXIS) <= stems
     assert TILES_AT_1K <= refused and not FITS_UNTILED & refused
-    assert not (CHAINED | set(INDEPENDENT_AXIS)) & (FITS_UNTILED | refused)
+    assert not set(INDEPENDENT_AXIS) & (FITS_UNTILED | refused)
 
 
 @pytest.mark.parametrize("model", sorted((FIXTURES / "ops").glob("*.tflite")), ids=lambda p: p.stem)
@@ -299,9 +293,7 @@ def test_single_operator_at_a_tight_budget(model, tmp_path, request):
     for tile in plan["tile_plans"]:
         assert tile["tileable"] and tile["tiled_peak_bytes"] <= limit
     multi_tile = any(tile["num_tiles"] > 1 for tile in plan["tile_plans"])
-    chained = any(stage["chain_id"] != 0xFFFF for stage in plan["stages"])
-    assert chained == (name in CHAINED)
-    assert (multi_tile or chained) == (name not in FITS_UNTILED)
+    assert multi_tile == (name not in FITS_UNTILED)
     if name in INDEPENDENT_AXIS:
         from tigris.emitters.binary.defs import OP_TYPE_MAP
 

@@ -14,9 +14,6 @@ from pathlib import Path
 Budgets = Sequence[int | str]
 
 _UINT32_MAX = 0xFFFFFFFF
-# Each larger reservation comes from a new stage layout; the bound turns a
-# planner oscillation into an error instead of an endless loop.
-_RESERVE_ATTEMPTS = 64
 
 
 def parse_size(s: str) -> int:
@@ -96,47 +93,63 @@ def _declare_int8_interface(ag) -> None:
 
 
 def plan(ag, mem: Budgets = (), *, chains: bool = True):
-    """Partition a loaded graph for the fast budget ``mem[0]`` and record the
-    slow budget ``mem[1]``. Without a fast budget nothing is partitioned.
-    ``chains=False`` leaves out the chain pass, so tiled stages stay apart."""
-    return _planned(ag, *_pools(mem), 0, chains)
+    """Cut a loaded graph into stages for the fast budget ``mem[0]`` and the
+    slow budget ``mem[1]``. Without a fast budget the graph stays as it is.
+    ``chains=False`` leaves out the chains, so tiled stages stay apart."""
+    total, slow = _pools(mem)
+    planner = _planner(ag, total, slow, chains)
+    if total > 0:
+        planner.apply(planner.solve(total), total)
+    return _with_pools(ag, slow, 0)
 
 
-def _planned(ag, total: int, slow: int, reserve: int, chains: bool):
-    """Partition ``ag`` for ``total`` fast bytes, ``reserve`` of them held
-    outside the activation arena. Each subgraph a control-flow operator runs
-    is planned as a graph of its own under the same budget, those it runs in
-    turn first."""
+def _planner(ag, total: int, slow: int, chains: bool):
     from tigris.analysis.lifetime import compute_lifetimes
     from tigris.analysis.memory import compute_memory_timeline
-    from tigris.analysis.partition_spatial import detect_and_solve_chains, partition_spatial
-    from tigris.analysis.partition_temporal import partition_temporal
+    from tigris.analysis.planner import Planner
+    from tigris.graph.subgraphs import all_graphs
 
     if not 0 <= ag.peak_memory_bytes <= _UINT32_MAX:
         raise ValueError("Peak activation memory exceeds the uint32 plan-format limit")
     if total > _UINT32_MAX:
         raise ValueError("Fast-memory budget exceeds the uint32 plan-format limit")
-    _check_reserve(reserve, total)
-    budget = total - reserve
+    for graph in all_graphs(ag)[1:]:
+        compute_memory_timeline(compute_lifetimes(graph))
+    return Planner(ag, total, slow, chains=chains)
 
-    def planned(graph):
-        if budget > 0:
-            graph = partition_temporal(graph, budget)
-            graph = partition_spatial(graph)
-            if chains:
-                graph = detect_and_solve_chains(graph)
-        graph.budget = replace(graph.budget, fast_reserve=reserve)
-        return graph
 
-    def planned_below(graph):
-        graph.subgraphs = [planned(planned_below(compute_memory_timeline(compute_lifetimes(sub))))
-                           for sub in graph.subgraphs]
-        return graph
+def _with_pools(ag, slow: int, reserve: int):
+    """Record the slow budget and the fast memory held for weights in every graph."""
+    from tigris.graph.subgraphs import all_graphs
 
-    ag = planned(planned_below(ag))
-    for graph in (*ag.subgraphs, ag):
-        graph.budget = replace(graph.budget, slow=slow)
+    for graph in all_graphs(ag):
+        graph.budget = replace(graph.budget, slow=slow, fast_reserve=reserve)
     return ag
+
+
+def _solve_compressed(planner, total: int):
+    """The best plan over every size the decompressed weights can take, and that size.
+
+    A size leaves the rest of the pool to the activations and admits the units whose
+    weights fit in it. Solving with the activations' share at the low end of a range of
+    sizes and the weights' share at its high end bounds every size between, so a range
+    whose bound is no better than the best plan found is left out.
+    """
+    sizes = sorted(planner.reserves())
+    _check_reserve(sizes[0], total)
+    sizes = [size for size in sizes if size < total]
+    best, ranges = None, [(0, len(sizes) - 1)]
+    while ranges:
+        low, high = ranges.pop()
+        solution = planner.solve(total - sizes[low], sizes[high])
+        if best is not None and solution.value >= best[0].value:
+            continue
+        if low == high:
+            best = solution, sizes[low]
+        else:
+            middle = (low + high) // 2
+            ranges += [(middle + 1, high), (low, middle)]
+    return best
 
 
 def _check_reserve(reserve: int, total: int) -> None:
@@ -178,30 +191,19 @@ def plan_model(
 
     ``mem`` holds the fast pool, then optionally the slow pool; ``int8_io``
     is as for ``load``. With ``compress="lz4"`` each stage's weights are
-    decompressed into fast memory, so the activations are planned against
-    what is left: weight blocks follow the stage layout and the layout follows
-    the memory left, so the model is re-planned until the reservation it needs
-    fits the one it was planned with. The graph's ``fast_memory_reserve_bytes`` is then that reservation.
+    decompressed into fast memory, beside the activations of the stage that
+    reads them, and the graph's ``fast_memory_reserve_bytes`` is what they take.
     """
     if compress not in (None, "lz4"):
         raise ValueError(f"unknown weight compression {compress!r}: expected None or 'lz4'")
+    ag = load(model, input_shapes, int8_io=int8_io)
     total, slow = _pools(mem)
-    if compress is None:
-        return _planned(load(model, input_shapes, int8_io=int8_io), total, slow, 0, chains)
-    reserve = 0
-    for _ in range(_RESERVE_ATTEMPTS):
-        ag = _planned(load(model, input_shapes, int8_io=int8_io), total, slow, reserve, chains)
-        required = _weight_reserve(ag)
-        if required <= reserve:
-            # Keeping the larger reservation on a changing layout is
-            # conservative: the plan never needs more fast memory than given.
-            ag.budget = replace(ag.budget, fast_reserve=required)
-            return ag
-        reserve = required
-    raise ValueError(
-        f"Compressed-weight reservation did not converge after {_RESERVE_ATTEMPTS} "
-        "planning attempts"
-    )
+    if compress is None or total <= 0:
+        return plan(ag, mem, chains=chains)
+    planner = _planner(ag, total, slow, chains)
+    solution, reserve = _solve_compressed(planner, total)
+    planner.apply(solution, total - reserve)
+    return _with_pools(ag, slow, _weight_reserve(ag))
 
 
 def reserve_weights(ag) -> None:

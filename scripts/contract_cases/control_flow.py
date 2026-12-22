@@ -124,7 +124,7 @@ def _if_tiled_case(take_then: bool) -> ContractCase:
                                             "Conv", "Conv", "Conv"),
                         # The then branch's two convolutions run as one tiled,
                         # line-buffered chain; the plan holds both branches.
-                        mem_budget="1536", expect_tiled=True, expect_chain=True,
+                        mem_budget="1536", units=("", "", "0+1"), expect_tiled=True, expect_chain=True,
                         expect_line_buffered=True)
 
 

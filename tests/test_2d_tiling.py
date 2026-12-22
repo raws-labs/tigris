@@ -10,7 +10,7 @@ from tigris.analysis.partition_spatial import (
     _op_supports_axis,
     _stage_2d_eligible,
     _stage_tile_axis,
-    partition_spatial,
+    solve_tile_plan,
 )
 from tigris.graph.ir import AnalyzedGraph, MemoryBudget, OpNode, Stage, TensorInfo
 from tigris.analysis.validation import validate_memory_plan
@@ -30,10 +30,7 @@ def _strided_depthwise_stages(tmp_path, budget):
     import numpy as np
     from onnx import helper
 
-    from tigris.analysis.lifetime import compute_lifetimes
-    from tigris.analysis.memory import compute_memory_timeline
-    from tigris.analysis.partition_temporal import partition_temporal
-    from tigris.loaders import load_model
+    from tigris.pipeline import plan_model
 
     weight = helper.make_tensor(
         "w", TensorProto.FLOAT, [96, 1, 3, 3],
@@ -44,8 +41,7 @@ def _strided_depthwise_stages(tmp_path, budget):
                      [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 96, 34, 34])],
                      [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 96, 17, 17])],
                      [weight])
-    ag = compute_memory_timeline(compute_lifetimes(load_model(path)))
-    return partition_spatial(partition_temporal(ag, budget))
+    return plan_model(path, (budget,))
 
 
 def _runtime_2d_bytes(th, tw):
@@ -138,14 +134,14 @@ def build_high_res_conv_graph(h, w, c, mem_budget):
 
 
 def plan_for_single_stage(ag: AnalyzedGraph):
-    assert len(ag.stages) == 1
-    return ag.stages[0].tile_plan
+    (stage,) = ag.stages
+    stage.tile_plan = solve_tile_plan(ag, stage, ag.mem_budget)
+    return stage.tile_plan
 
 
 def test_axis_is_hw_when_height_infeasible():
     # [1,256,256] row = 64K; a single row does not fit a 24K budget.
     ag = build_high_res_conv_graph(h=256, w=256, c=256, mem_budget=24 * 1024)
-    ag = partition_spatial(ag)
     stage_plan = plan_for_single_stage(ag)
     assert stage_plan.axis == TILE_AXIS_HW
     assert stage_plan.tileable is True
@@ -155,7 +151,6 @@ def test_axis_stays_height_when_2d_loads_no_fewer_bytes():
     # [1,64,32] row = 2K. At 64K the largest 2D tile is a full-width band of
     # 15 rows, which loads as many input bytes as the stripe.
     ag = build_high_res_conv_graph(h=256, w=64, c=32, mem_budget=64 * 1024)
-    ag = partition_spatial(ag)
     stage_plan = plan_for_single_stage(ag)
     assert stage_plan.axis == TILE_AXIS_HEIGHT_OR_LENGTH
 
@@ -208,12 +203,11 @@ def build_high_res_conv_sigmoid_graph(h, w, c, mem_budget):
 
 
 def test_binary_op_stage_does_not_go_hw():
-    # End to end through partition_spatial(): same budget that forces a bare
+    # The same budget that forces a bare
     # Conv stage to TILE_AXIS_HW (see test_axis_is_hw_when_height_infeasible)
     # must NOT do so once a binary Add against an uncotiled skip tensor is
     # in the stage. It falls back to the 1D height axis instead.
     ag = build_high_res_conv_add_graph(h=256, w=256, c=256, mem_budget=24 * 1024)
-    ag = partition_spatial(ag)
     stage_plan = plan_for_single_stage(ag)
     assert stage_plan.axis != TILE_AXIS_HW
 
@@ -222,7 +216,6 @@ def test_conv_plus_unary_stage_still_goes_hw():
     # Control: the same budget still drives a spatial-plus-unary stage to
     # TILE_AXIS_HW, proving the binary-op guard is scoped to binary ops only.
     ag = build_high_res_conv_sigmoid_graph(h=256, w=256, c=256, mem_budget=24 * 1024)
-    ag = partition_spatial(ag)
     stage_plan = plan_for_single_stage(ag)
     assert stage_plan.axis == TILE_AXIS_HW
 
@@ -327,7 +320,6 @@ def test_stage_2d_eligible(build, c, eligible):
 def test_pre_spatial_concat_skip_goes_hw():
     # End to end: the admitted pre-spatial concat-skip stage tiles on TILE_AXIS_HW.
     ag = build_high_res_concat_conv_graph(h=256, w=256, c=256, mem_budget=24 * 1024)
-    ag = partition_spatial(ag)
     assert plan_for_single_stage(ag).axis == TILE_AXIS_HW
 
 
@@ -335,7 +327,7 @@ def test_pre_spatial_concat_skip_goes_hw():
 #
 # ConvTranspose stays UNTILEABLE in _OP_CATEGORY (so it is auto-excluded from
 # chains, the 1D height solve, and receptive-field composition). Its 2D tiling
-# is handled by a dedicated isolated branch in partition_spatial that grids the
+# is handled by a branch of its own in solve_tile_plan that grids the
 # OUTPUT extent (the expanded, post-upsample shape) with zero halo. These tests
 # exercise that branch end to end.
 
@@ -411,17 +403,20 @@ def test_convtranspose_infeasible_budget_fails_closed():
     # out_ch == 8 the honest per-pixel threshold is 8 bytes, matching the
     # brief's own "smaller than a 1x1 output tile working set" comment.)
     ag.budget = MemoryBudget(fast=4)
-    ag = partition_spatial(ag)
-    assert not _ct_stage(ag).tile_plan.tileable
+    assert not plan_for_single_stage(ag).tileable
 
 
 def test_convtranspose_under_budget_untiled():
+    from tigris.analysis.lifetime import compute_lifetimes
+    from tigris.analysis.memory import compute_memory_timeline
+    from tigris.pipeline import plan
+
     ag = build_convtranspose_graph(
         in_hw=(32, 32), stride=2, kernel=2, in_ch=8, out_ch=8
     )
     stage = _ct_stage(ag)
-    ag.budget = MemoryBudget(fast=stage.peak_bytes * 2)  # fits whole, no tiling
-    ag = partition_spatial(ag)
+    ag.model_inputs, ag.model_outputs = ["input"], ["output"]
+    ag = plan(compute_memory_timeline(compute_lifetimes(ag)), (stage.peak_bytes * 2,))
     assert _ct_stage(ag).tile_plan is None
 
 
@@ -459,8 +454,7 @@ def test_convtranspose_emitted_tile_fits_runtime_working_set():
     stage = _ct_stage(ag)
     budget = stage.peak_bytes // 4  # 8192
     ag.budget = MemoryBudget(fast=budget)
-    ag = partition_spatial(ag)
-    tp = _ct_stage(ag).tile_plan
+    tp = plan_for_single_stage(ag)
     assert tp.tileable and tp.axis == TILE_AXIS_HW
     assert tp.original_height == 64  # OUTPUT extent, not the 32-row input
     assert tp.halo == 0 and tp.receptive_field == 1

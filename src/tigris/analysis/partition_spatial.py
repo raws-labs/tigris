@@ -1,13 +1,11 @@
-"""Spatial partitioning - receptive field computation and tile solving.
+"""Tile solving: how a stage or a chain of stages runs in bands that fit a fast budget.
 
-For stages whose peak memory exceeds the SRAM budget, determines whether ops
-are spatially tileable, computes the receptive field (halo overlap), and solves
-for tile dimensions that fit within budget.
-
-Also detects *streamable chains*: consecutive tiled stages whose intermediate
-tensors can stay in fast memory as tiles, avoiding full-size slow allocation.
+Determines whether a stage's operators tile, computes the receptive field (halo
+overlap), and solves for the tile dimensions. A chain is a run of consecutive
+stages whose intermediate tensors stay in fast memory as tiles.
 """
 
+from dataclasses import replace
 import math
 from enum import Enum
 
@@ -17,7 +15,6 @@ from tigris.graph.subgraphs import CONTROL_FLOW
 from tigris.analysis.lifetime import RESHAPE_OPS, _same_stored_bytes
 from tigris.analysis.broadcast import BINARY_OPS, is_constant, stored_operands
 from tigris import TILE_AXIS_HEIGHT_OR_LENGTH, TILE_AXIS_HW, TILE_AXIS_NONE
-from tigris.analysis.partition_temporal import partition_temporal
 from tigris.emitters.binary.defs import (
     TILE_BAND_KIND_BY_INPUT,
     TILE_BAND_KIND_HW,
@@ -40,7 +37,6 @@ from tigris.graph.ir import (
     OpNode,
     Stage,
     TilePlan,
-    UnchainedRun,
     serialized_axis_map,
     serialized_shape,
     serialized_transpose_perm,
@@ -375,7 +371,7 @@ def _stage_2d_eligible(
         if op.op_type in _BINARY_OPS or op.op_type == "Concat":
             if not _cotileable_skip_operands(ag, stage, op):
                 return False
-    # Not asked for a resample: _assign_tile_plans bands a stage holding one by height first.
+    # Not asked for a resample: solve_tile_plan bands a stage holding one by height first.
     return all(_op_supports_axis(op, TILE_AXIS_HW)
                and not _has_unequal_binary_operands(ag, op)
                for op in stage_ops) and _ops_read_the_running_band(
@@ -1448,76 +1444,6 @@ def _solve_forward_2d(
     )
 
 
-def _is_layout_conversion(ag: AnalyzedGraph, op: OpNode) -> bool:
-    """A Transpose that only restates a tensor's axis order.
-
-    The normalizer inserts one where a producer and a consumer disagree about
-    layout, with an identity permutation: the tensors differ in layout, not in
-    the order their axes are named.
-    """
-    if op.op_type != "Transpose" or len(op.inputs) != 1 or len(op.outputs) != 1:
-        return False
-    perm = op.attrs.get("perm")
-    if perm is None or list(perm) != list(range(len(perm))):
-        return False
-    source = ag.tensors.get(op.inputs[0])
-    result = ag.tensors.get(op.outputs[0])
-    return (
-        source is not None
-        and result is not None
-        and source.layout is not result.layout
-    )
-
-
-def conversion_cut_points(ag: AnalyzedGraph) -> frozenset[int]:
-    """Op indices that must start a stage for an oversized stage to tile.
-
-    A layout conversion swaps the two axes on either side of it, so a stage
-    holding one wants different tile axes for its input and its interior and
-    cannot tile on either. Isolating the conversion lets each side tile on its
-    own axis. Only stages that are both oversized and untileable are split:
-    a conversion that fits keeps its intermediates in the fast arena, which
-    splitting would force out to slow.
-    """
-    if not ag.stages or ag.mem_budget <= 0:
-        return frozenset()
-
-    cuts: set[int] = set()
-    for stage in ag.stages:
-        if stage.peak_bytes <= ag.mem_budget:
-            continue
-        if stage.tile_plan is not None and stage.tile_plan.tileable:
-            continue
-        for position, op_index in enumerate(stage.op_indices):
-            if not _is_layout_conversion(ag, ag.ops[op_index]):
-                continue
-            # Isolate it: cut before it, and after it when it is not last.
-            cuts.add(op_index)
-            if position + 1 < len(stage.op_indices):
-                cuts.add(stage.op_indices[position + 1])
-    return frozenset(cuts)
-
-
-def partition_spatial(ag: AnalyzedGraph) -> AnalyzedGraph:
-    """Analyze each stage and attach a TilePlan where needed.
-
-    Only stages whose peak_bytes exceed mem_budget are analyzed.
-    Stages that fit within budget get no tile_plan (None).
-
-    A stage that stays untileable because it fuses a layout conversion is
-    given a second chance: the graph is re-partitioned with the conversion
-    on its own stage, then re-analyzed. Stages that tiled the first time are
-    unaffected, so a graph without such a stage takes the single pass.
-    """
-    _assign_tile_plans(ag)
-
-    cuts = conversion_cut_points(ag)
-    if cuts:
-        partition_temporal(ag, ag.mem_budget, forced_cuts=cuts)
-        _assign_tile_plans(ag)
-    return ag
-
-
 def _solve_resize_height(ag: AnalyzedGraph, stage: Stage, ops: list[OpNode], budget: int) -> TilePlan:
     """Size output bands from the same source-coordinate bounds as the runtime."""
     resizes = [op for op in ops if op_category(op) is TileCategory.UPSAMPLE]
@@ -1584,233 +1510,205 @@ def _solve_resize_height(ag: AnalyzedGraph, stage: Stage, ops: list[OpNode], bud
                     band_axis=1, band_in_output_rows=True)
 
 
-def _assign_tile_plans(ag: AnalyzedGraph) -> AnalyzedGraph:
-    """One pass of tile analysis over the current stage list."""
-    if not ag.stages or ag.mem_budget <= 0:
-        return ag
+def solve_tile_plan(ag: AnalyzedGraph, stage: Stage, budget: int) -> TilePlan | None:
+    """How a stage tiles to hold at most `budget` fast bytes; None for control flow, which holds none."""
+    stage_ops = [ag.ops[i] for i in stage.op_indices]
+    if any(op.op_type in CONTROL_FLOW for op in stage_ops):
+        return None  # runs in slow memory; its subgraphs are tiled apart
 
-    budget = ag.mem_budget
+    reshape = _reshape_band(ag, stage)
+    if reshape is not None:
+        return _banded(_reshape_tile_for_bytes(
+            reshape, budget, ag.tensors[stage.input_tensors[0]].elem_size),
+            TILE_BAND_KIND_RESHAPE)
 
-    for stage in ag.stages:
-        if stage.peak_bytes <= budget:
-            continue  # fits, no tiling needed
+    if any(op_category(op) is TileCategory.UPSAMPLE for op in stage_ops):
+        return _banded(_solve_resize_height(ag, stage, stage_ops, budget),
+                       TILE_BAND_KIND_STRIPE)
 
-        stage_ops = [ag.ops[i] for i in stage.op_indices]
-        if any(op.op_type in CONTROL_FLOW for op in stage_ops):
-            continue  # runs in slow memory; its subgraphs are tiled apart
+    # ConvTranspose stays UNTILEABLE in _OP_CATEGORY on purpose (so it is
+    # auto-excluded from chains, the 1D height solve, and receptive-field
+    # composition). Its 2D tiling is handled here by a dedicated isolated
+    # branch that grids the expanded OUTPUT extent. Every other stage falls
+    # through to the existing byte-identical path below.
+    if _stage_is_convtranspose_2d(stage_ops):
+        if not _ops_read_the_running_band(ag, stage, carries_operands=False, columns=True):
+            return TilePlan(
+                tileable=False, warnings=[_OFF_BAND_WARNING.format(stage.stage_id)])
+        return _banded(_solve_convtranspose_2d(ag, stage, stage_ops, budget),
+                       TILE_BAND_KIND_HW)
 
-        reshape = _reshape_band(ag, stage)
-        if reshape is not None:
-            stage.tile_plan = _banded(_reshape_tile_for_bytes(
-                reshape, budget, ag.tensors[stage.input_tensors[0]].elem_size),
-                TILE_BAND_KIND_RESHAPE)
-            continue
+    # Rank 2 has no axis the stripe contract names, but a matrix
+    # pipeline's rows are independent, so it bands along them.
+    if _stage_is_row_tiled(ag, stage, stage_ops):
+        return _banded(_solve_row_tile(
+            ag, stage, stage_ops, budget, band_axis=_row_band_axis(ag, stage, stage_ops)),
+            TILE_BAND_KIND_ROWS)
 
-        if any(op_category(op) is TileCategory.UPSAMPLE for op in stage_ops):
-            stage.tile_plan = _banded(_solve_resize_height(ag, stage, stage_ops, budget),
-                                      TILE_BAND_KIND_STRIPE)
-            continue
+    # The runtime runs this band as a height stripe, so it counts the output's rows.
+    if len(stage_ops) == 1 and _independent_band(ag, stage_ops[0], row_tiled=False):
+        return _banded(_solve_row_tile(
+            ag, stage, stage_ops, budget, _height_view, band_axis=1, output_rows=True),
+            TILE_BAND_KIND_STRIPE)
 
-        # ConvTranspose stays UNTILEABLE in _OP_CATEGORY on purpose (so it is
-        # auto-excluded from chains, the 1D height solve, and receptive-field
-        # composition). Its 2D tiling is handled here by a dedicated isolated
-        # branch that grids the expanded OUTPUT extent. Every other stage falls
-        # through to the existing byte-identical path below.
-        if _stage_is_convtranspose_2d(stage_ops):
-            if not _ops_read_the_running_band(ag, stage, carries_operands=False, columns=True):
-                stage.tile_plan = TilePlan(
-                    tileable=False, warnings=[_OFF_BAND_WARNING.format(stage.stage_id)])
-                continue
-            stage.tile_plan = _banded(_solve_convtranspose_2d(ag, stage, stage_ops, budget),
-                                      TILE_BAND_KIND_HW)
-            continue
+    if len(stage_ops) == 1 and _independent_mode(ag, stage_ops[0]):
+        op = stage_ops[0]
+        mode = _independent_mode(ag, op)
+        view = (lambda info: _batch_view(info, op.attrs.get("time_major", False))) \
+            if op.op_type in {"Svdf", "Lstm", "Gru"} else \
+            (lambda info: _leading_view(info, mode == 2, mode - 3 if mode >= 3 else None))
+        return _banded(_solve_row_tile(
+            ag, stage, stage_ops, budget, view, independent=True,
+            band_axis=_leading_band_axis(ag, op, mode)), TILE_BAND_KIND_LEADING, _band_mode(op, mode))
 
-        # Rank 2 has no axis the stripe contract names, but a matrix
-        # pipeline's rows are independent, so it bands along them.
-        if _stage_is_row_tiled(ag, stage, stage_ops):
-            stage.tile_plan = _banded(_solve_row_tile(
-                ag, stage, stage_ops, budget, band_axis=_row_band_axis(ag, stage, stage_ops)),
-                TILE_BAND_KIND_ROWS)
-            continue
+    # A global reduction has no output axis to tile, so the runtime walks
+    # its input instead. Like ConvTranspose it stays UNTILEABLE in
+    # _OP_CATEGORY and reaches its execution path only through this branch.
+    if _stage_is_global_reduction(ag, stage, stage_ops):
+        return _banded(_solve_global_reduction(ag, stage, stage_ops, budget),
+                       TILE_BAND_KIND_BY_INPUT)
 
-        # The runtime runs this band as a height stripe, so it counts the output's rows.
-        if len(stage_ops) == 1 and _independent_band(ag, stage_ops[0], row_tiled=False):
-            stage.tile_plan = _banded(_solve_row_tile(
-                ag, stage, stage_ops, budget, _height_view, band_axis=1, output_rows=True),
-                TILE_BAND_KIND_STRIPE)
-            continue
+    # A conversion permutes the two axes the stripe contract propagates,
+    # so it reaches its own execution path the same way.
+    if _stage_is_tiled_transpose(ag, stage, stage_ops):
+        return _banded(_solve_layout_conversion(ag, stage, stage_ops, budget),
+                       TILE_BAND_KIND_TRANSPOSE)
 
-        if len(stage_ops) == 1 and _independent_mode(ag, stage_ops[0]):
-            op = stage_ops[0]
-            mode = _independent_mode(ag, op)
-            view = (lambda info: _batch_view(info, op.attrs.get("time_major", False))) \
-                if op.op_type in {"Svdf", "Lstm", "Gru"} else \
-                (lambda info: _leading_view(info, mode == 2, mode - 3 if mode >= 3 else None))
-            stage.tile_plan = _banded(_solve_row_tile(
-                ag, stage, stage_ops, budget, view, independent=True,
-                band_axis=_leading_band_axis(ag, op, mode)), TILE_BAND_KIND_LEADING, _band_mode(op, mode))
-            continue
+    tile_axis = _stage_tile_axis(ag, stage, stage_ops)
 
-        # A global reduction has no output axis to tile, so the runtime walks
-        # its input instead. Like ConvTranspose it stays UNTILEABLE in
-        # _OP_CATEGORY and reaches its execution path only through this branch.
-        if _stage_is_global_reduction(ag, stage, stage_ops):
-            stage.tile_plan = _banded(_solve_global_reduction(ag, stage, stage_ops, budget),
-                                      TILE_BAND_KIND_BY_INPUT)
-            continue
+    # Check if all ops are tileable
+    untileable: list[tuple[str, str]] = []
+    for op in stage_ops:
+        cat = op_category(op)
+        if (cat == TileCategory.UNTILEABLE
+                or not _op_supports_axis(op, tile_axis)
+                or (_has_unequal_binary_operands(ag, op)
+                    and not (tile_axis == TILE_AXIS_HEIGHT_OR_LENGTH
+                             and len(ag.tensors[op.inputs[0]].shape) == 4))):
+            untileable.append((op.name, op.op_type))
 
-        # A conversion permutes the two axes the stripe contract propagates,
-        # so it reaches its own execution path the same way.
-        if _stage_is_tiled_transpose(ag, stage, stage_ops):
-            stage.tile_plan = _banded(_solve_layout_conversion(ag, stage, stage_ops, budget),
-                                      TILE_BAND_KIND_TRANSPOSE)
-            continue
-
-        tile_axis = _stage_tile_axis(ag, stage, stage_ops)
-
-        # Check if all ops are tileable
-        untileable: list[tuple[str, str]] = []
-        for op in stage_ops:
-            cat = op_category(op)
-            if (cat == TileCategory.UNTILEABLE
-                    or not _op_supports_axis(op, tile_axis)
-                    or (_has_unequal_binary_operands(ag, op)
-                        and not (tile_axis == TILE_AXIS_HEIGHT_OR_LENGTH
-                                 and len(ag.tensors[op.inputs[0]].shape) == 4))):
-                untileable.append((op.name, op.op_type))
-
-        if tile_axis != TILE_AXIS_NONE and not _external_outputs_keep_their_rows(
-            stage, stage_ops
-        ):
-            stage.tile_plan = TilePlan(
-                tileable=False,
-                warnings=[
-                    f"Stage {stage.stage_id} emits a tensor whose rows a tile "
-                    f"would leave unwritten"
-                ],
-            )
-            continue
-
-        if tile_axis == TILE_AXIS_NONE or untileable:
-            stage.tile_plan = TilePlan(
-                tileable=False,
-                untileable_ops=untileable,
-                warnings=[
-                    f"Stage {stage.stage_id} has no audited common tile axis"
-                    if tile_axis == TILE_AXIS_NONE
-                    else f"Stage {stage.stage_id} contains untileable ops"
-                ],
-            )
-            continue
-
-        if not _ops_read_the_running_band(ag, stage, carries_operands=False):
-            stage.tile_plan = TilePlan(
-                tileable=False, warnings=[_OFF_BAND_WARNING.format(stage.stage_id)]
-            )
-            continue
-
-        weight_shapes = _ag_weight_shapes(ag)
-        rf_h, _ = compute_receptive_field(stage_ops, weight_shapes)
-        halo = rf_h - 1
-
-        # Serialized axis 1 of NHWC/NLC is the height or length, source NCHW/NCL dim 2.
-        input_h = _find_source_dim_extent(ag, stage, dim=2, ranks={3, 4})
-        output_h = _band_output_extent(ag, stage, stage_ops)
-        if input_h <= 0 or output_h <= 0:
-            stage.tile_plan = TilePlan(
-                tileable=False,
-                warnings=[f"Stage {stage.stage_id}: cannot determine spatial height"],
-            )
-            continue
-
-        # The largest output band whose working set, as the runtime allocates it, fits.
-        def band_peak(band: int) -> int:
-            rows = band
-            for op in reversed(stage_ops):
-                rows = _op_input_rows(op, rows, weight_shapes)
-            return _stage_band_bytes(ag, stage, rows, weight_shapes)
-
-        band, largest = 1, output_h
-        while band < largest:
-            middle = (band + largest + 1) // 2
-            if band_peak(middle) <= budget:
-                band = middle
-            else:
-                largest = middle - 1
-        num_tiles = math.ceil(output_h / band)
-
-        def rows_read(rows: int) -> int:
-            return sum(high - low for low, high in _tile_spans(
-                stage_ops, output_h, rows, input_h, weight_shapes))
-
-        # The smallest band with that tile count that reads no more input rows. Reads stop
-        # at the input's edges, so a short last band can read fewer rows in all.
-        reads = rows_read(band)
-        band = next(rows for rows in range(math.ceil(output_h / num_tiles), band + 1)
-                    if rows_read(rows) <= reads)
-        tiled_peak = band_peak(band)
-
-        # Take the 2D tile when no stripe fits, or when it loads fewer input bytes than the stripe.
-        min_2d_tile_infeasible = False
-        min_2d_bytes = 0
-        if (
-            _stage_2d_eligible(ag, stage, stage_ops)
-            and _find_source_dim_extent(ag, stage, dim=3, ranks={4}) > 0
-        ):
-            plan_2d = _solve_forward_2d(ag, stage, stage_ops, budget, rf_h, weight_shapes)
-            if plan_2d.tileable and (
-                tiled_peak > budget
-                or _forward_2d_bytes_read(ag, stage, stage_ops, plan_2d, weight_shapes)
-                < _stripe_bytes_read(ag, stage, _tile_spans(
-                    stage_ops, output_h, band, input_h, weight_shapes))
-            ):
-                stage.tile_plan = _banded(plan_2d, TILE_BAND_KIND_HW)
-                continue
-
-            # Even a 1x1 output tile does not fit the budget. Mark this
-            # stage distinctly so the surfaced diagnostic names the 2D
-            # tile instead of falling back to the generic 1D minimum-tile
-            # message below. The 1x1 tile is what the stage needs.
-            if tiled_peak > budget:
-                min_2d_tile_infeasible = True
-                min_2d_bytes = plan_2d.min_tile_bytes
-
-        # Overhead: extra halo reads per tile boundary
-        # Each internal tile boundary reads halo rows extra from the input
-        halo_tensor_bytes = _estimate_halo_bytes(ag, stage, halo, input_h)
-        overhead = halo_tensor_bytes * max(num_tiles - 1, 0)
-
-        warnings: list[str] = []
-        if min_2d_tile_infeasible:
-            warnings.append(
-                f"Stage {stage.stage_id} minimum 2D tile still exceeds "
-                f"budget ({budget:,} bytes)"
-            )
-        elif tiled_peak > budget:
-            warnings.append(
-                f"Stage {stage.stage_id} tiled peak ({tiled_peak:,} bytes) "
-                f"still exceeds budget ({budget:,} bytes)"
-            )
-
-        stage.tile_plan = TilePlan(
-            tileable=True,
-            axis=tile_axis,
-            band_axis=1,
-            band_in_output_rows=True,
-            tile_height=band,
-            num_tiles=num_tiles,
-            halo=halo,
-            receptive_field=rf_h,
-            original_height=output_h,
-            tiled_peak_bytes=tiled_peak,
-            overhead_bytes=overhead,
-            warnings=warnings,
-            min_2d_tile_infeasible=min_2d_tile_infeasible,
-            min_tile_bytes=min_2d_bytes,
-            band_kind=TILE_BAND_KIND_STRIPE,
+    if tile_axis != TILE_AXIS_NONE and not _external_outputs_keep_their_rows(
+        stage, stage_ops
+    ):
+        return TilePlan(
+            tileable=False,
+            warnings=[
+                f"Stage {stage.stage_id} emits a tensor whose rows a tile "
+                f"would leave unwritten"
+            ],
         )
 
-    return ag
+    if tile_axis == TILE_AXIS_NONE or untileable:
+        return TilePlan(
+            tileable=False,
+            untileable_ops=untileable,
+            warnings=[
+                f"Stage {stage.stage_id} has no audited common tile axis"
+                if tile_axis == TILE_AXIS_NONE
+                else f"Stage {stage.stage_id} contains untileable ops"
+            ],
+        )
+
+    if not _ops_read_the_running_band(ag, stage, carries_operands=False):
+        return TilePlan(
+            tileable=False, warnings=[_OFF_BAND_WARNING.format(stage.stage_id)]
+        )
+
+    weight_shapes = _ag_weight_shapes(ag)
+    rf_h, _ = compute_receptive_field(stage_ops, weight_shapes)
+    halo = rf_h - 1
+
+    # Serialized axis 1 of NHWC/NLC is the height or length, source NCHW/NCL dim 2.
+    input_h = _find_source_dim_extent(ag, stage, dim=2, ranks={3, 4})
+    output_h = _band_output_extent(ag, stage, stage_ops)
+    if input_h <= 0 or output_h <= 0:
+        return TilePlan(
+            tileable=False,
+            warnings=[f"Stage {stage.stage_id}: cannot determine spatial height"],
+        )
+
+    # The largest output band whose working set, as the runtime allocates it, fits.
+    def band_peak(band: int) -> int:
+        rows = band
+        for op in reversed(stage_ops):
+            rows = _op_input_rows(op, rows, weight_shapes)
+        return _stage_band_bytes(ag, stage, rows, weight_shapes)
+
+    band, largest = 1, output_h
+    while band < largest:
+        middle = (band + largest + 1) // 2
+        if band_peak(middle) <= budget:
+            band = middle
+        else:
+            largest = middle - 1
+    num_tiles = math.ceil(output_h / band)
+
+    def rows_read(rows: int) -> int:
+        return sum(high - low for low, high in _tile_spans(
+            stage_ops, output_h, rows, input_h, weight_shapes))
+
+    # The smallest band with that tile count that reads no more input rows. Reads stop
+    # at the input's edges, so a short last band can read fewer rows in all.
+    reads = rows_read(band)
+    band = next(rows for rows in range(math.ceil(output_h / num_tiles), band + 1)
+                if rows_read(rows) <= reads)
+    tiled_peak = band_peak(band)
+
+    stripe_read = _stripe_bytes_read(ag, stage, _tile_spans(
+        stage_ops, output_h, band, input_h, weight_shapes))
+    input_bytes = _stripe_bytes_read(ag, stage, [(0, input_h)])
+
+    # Take the 2D tile when no stripe fits, or when it loads fewer input bytes than the stripe.
+    min_2d_tile_infeasible = False
+    min_2d_bytes = 0
+    if (
+        _stage_2d_eligible(ag, stage, stage_ops)
+        and _find_source_dim_extent(ag, stage, dim=3, ranks={4}) > 0
+    ):
+        plan_2d = _solve_forward_2d(ag, stage, stage_ops, budget, rf_h, weight_shapes)
+        if plan_2d.tileable:
+            grid_read = _forward_2d_bytes_read(ag, stage, stage_ops, plan_2d, weight_shapes)
+            if tiled_peak > budget or grid_read < stripe_read:
+                return _banded(replace(plan_2d, overhead_bytes=max(grid_read - input_bytes, 0)),
+                               TILE_BAND_KIND_HW)
+
+        # Even a 1x1 output tile does not fit the budget. Mark this
+        # stage distinctly so the surfaced diagnostic names the 2D
+        # tile instead of falling back to the generic 1D minimum-tile
+        # message below. The 1x1 tile is what the stage needs.
+        if tiled_peak > budget:
+            min_2d_tile_infeasible = True
+            min_2d_bytes = plan_2d.min_tile_bytes
+
+    warnings: list[str] = []
+    if min_2d_tile_infeasible:
+        warnings.append(
+            f"Stage {stage.stage_id} minimum 2D tile still exceeds "
+            f"budget ({budget:,} bytes)"
+        )
+    elif tiled_peak > budget:
+        warnings.append(
+            f"Stage {stage.stage_id} tiled peak ({tiled_peak:,} bytes) "
+            f"still exceeds budget ({budget:,} bytes)"
+        )
+
+    return TilePlan(
+        tileable=True,
+        axis=tile_axis,
+        band_axis=1,
+        band_in_output_rows=True,
+        tile_height=band,
+        num_tiles=num_tiles,
+        halo=halo,
+        receptive_field=rf_h,
+        original_height=output_h,
+        tiled_peak_bytes=tiled_peak,
+        overhead_bytes=max(stripe_read - input_bytes, 0),
+        warnings=warnings,
+        min_2d_tile_infeasible=min_2d_tile_infeasible,
+        min_tile_bytes=min_2d_bytes,
+        band_kind=TILE_BAND_KIND_STRIPE,
+    )
 
 
 def _stage_io_ranks(ag: AnalyzedGraph, stage: Stage) -> set[int]:
@@ -1927,21 +1825,6 @@ def _band_output_extent(ag: AnalyzedGraph, stage: Stage, stage_ops: list[OpNode]
         return _find_output_dim_extent(ag, stage, dim=2, ranks={3, 4})
     shape = ag.tensors[spatial.outputs[0]].shape
     return int(shape[2]) if len(shape) in (3, 4) else 0
-
-
-def _estimate_halo_bytes(ag: AnalyzedGraph, stage, halo: int, input_h: int) -> int:
-    """Estimate bytes for one halo region of the stage's input tensor."""
-    for name in _stage_candidates(ag, stage):
-        info = ag.tensors.get(name)
-        if info and len(info.shape) in {3, 4}:
-            # bytes per row = total_bytes / H
-            if input_h > 0:
-                return int(info.size_bytes * halo / input_h)
-
-    return 0
-
-
-# Chain detection and solving
 
 
 def _external_outputs_keep_their_rows(
@@ -2070,8 +1953,7 @@ def _ops_read_the_running_band(
 
 
 def _is_stage_tileable(ag: AnalyzedGraph, stage: Stage) -> bool:
-    """Check if a stage may be part of a streamable CHAIN (used only by
-    detect_chains): all ops implement the schema-v4 height-stripe contract and
+    """Check if a stage may be part of a streamable chain: all ops implement the schema-v4 height-stripe contract and
     all stage I/O is 4D.
 
     The runtime composes Conv, DepthwiseConv, MaxPool, and AveragePool geometry
@@ -2102,158 +1984,6 @@ def _is_stage_tileable(ag: AnalyzedGraph, stage: Stage) -> bool:
     return _external_outputs_keep_their_rows(
         stage, [ag.ops[i] for i in stage.op_indices]
     )
-
-
-def _stage_consumers(ag: AnalyzedGraph) -> dict[str, list[int]]:
-    """Which stages read each tensor."""
-    readers: dict[str, list[int]] = {}
-    for index, stage in enumerate(ag.stages):
-        for name in stage.input_tensors:
-            readers.setdefault(name, []).append(index)
-    return readers
-
-
-def _stage_producer(ag: AnalyzedGraph) -> dict[str, int]:
-    """Which stage writes each tensor."""
-    return {
-        name: index
-        for index, stage in enumerate(ag.stages)
-        for name in stage.output_tensors
-    }
-
-
-def _has_height_spatial_op(ag: AnalyzedGraph, stage: Stage) -> bool:
-    return any(
-        op_category(ag.ops[i]) in (TileCategory.CONV, TileCategory.POOL)
-        for i in stage.op_indices
-    )
-
-
-def _skip_rows_still_line_up(
-    ag: AnalyzedGraph, run: list[int], source: int, target: int, name: str
-) -> bool:
-    """Whether a tensor carried past the next stage still has the right rows.
-
-    A chain streams one tile at a time, and a tensor produced two or more
-    stages back is still in fast memory when a later stage reads it. Its tile
-    holds the rows the producing stage wrote, so the stages in between have to
-    leave the row count alone, and the reading stage has to reach it before
-    any operator of its own changes rows. A convolution or a pool in that
-    span would leave the two operands describing different rows.
-    """
-    for index in run[run.index(source) + 1:]:
-        if index == target:
-            break
-        if _has_height_spatial_op(ag, ag.stages[index]):
-            return False
-    for op_index in ag.stages[target].op_indices:
-        op = ag.ops[op_index]
-        if name in op.inputs:
-            return True
-        if op_category(op) in (TileCategory.CONV, TileCategory.POOL):
-            return False
-    return True
-
-
-def _may_extend_chain(
-    ag: AnalyzedGraph,
-    run: list[int],
-    index: int,
-    producer: dict[str, int],
-) -> bool:
-    """Whether the stage at `index` streams from the run it would join."""
-    stage = ag.stages[index]
-    if not _is_stage_tileable(ag, stage):
-        return False
-    previous = ag.stages[run[-1]]
-    if len(previous.output_tensors) != 1:
-        return False
-    streamed = previous.output_tensors[0]
-    if streamed in ag.model_outputs or streamed not in stage.input_tensors:
-        return False
-    inside = set(run)
-    for name in stage.input_tensors:
-        source = producer.get(name)
-        # Only the first stage of a chain loads from slow memory. Every other
-        # operand has to be one the chain itself is already carrying.
-        if source is None or source not in inside:
-            return False
-        if source != run[-1] and not _skip_rows_still_line_up(
-            ag, run, source, index, name
-        ):
-            return False
-    return True
-
-
-def _run_is_self_contained(
-    ag: AnalyzedGraph, run: list[int], readers: dict[str, list[int]]
-) -> bool:
-    """Whether everything the run produces before its last stage stays inside.
-
-    A chain writes only its last stage's outputs to slow memory. Anything an
-    earlier stage produces is streamed and gone, so a reader outside the run,
-    or a model output, would be left with nothing.
-    """
-    inside = set(run)
-    for index in run[:-1]:
-        stage = ag.stages[index]
-        if len(stage.output_tensors) != 1:
-            return False
-        produced = stage.output_tensors[0]
-        if produced in ag.model_outputs:
-            return False
-        if any(r not in inside for r in readers.get(produced, ())):
-            return False
-    return True
-
-
-def detect_chains(ag: AnalyzedGraph) -> list[list[int]]:
-    """Detect streamable chains: maximal runs of consecutive tiled stages.
-
-    A run [s_i .. s_j] is a chain when every stage is spatially tileable, each
-    stage takes the single output of the one before it, and everything the run
-    produces short of its last stage is read only inside the run and is not a
-    model output. Those intermediates are streamed a tile at a time and never
-    reach slow memory.
-
-    A stage may also read a tensor an earlier stage of the same run produced,
-    which is what a gate or a residual around one operator looks like: the
-    tile is still in fast memory when the later stage wants it, as long as
-    nothing in between changed the rows it describes.
-
-    Returns a list of chain groups, each a sorted list of stage indices
-    (length >= 2).
-    """
-    if not ag.stages or len(ag.stages) < 2:
-        return []
-
-    readers = _stage_consumers(ag)
-    producer = _stage_producer(ag)
-    chains: list[list[int]] = []
-
-    index = 0
-    while index < len(ag.stages):
-        if not _is_stage_tileable(ag, ag.stages[index]):
-            index += 1
-            continue
-        run = [index]
-        follower = index + 1
-        while follower < len(ag.stages) and _may_extend_chain(
-            ag, run, follower, producer
-        ):
-            run.append(follower)
-            follower += 1
-        # Dropping the last stage can orphan a tensor an earlier stage carries
-        # for it, so re-check after every trim rather than once.
-        while len(run) >= 2 and not _run_is_self_contained(ag, run, readers):
-            run.pop()
-        if len(run) >= 2:
-            chains.append(run)
-            index = run[-1] + 1
-        else:
-            index += 1
-
-    return chains
 
 
 def _get_stage_spatial_params(
@@ -2394,212 +2124,72 @@ def _forward_2d_bytes_read(
     return rows * columns * sum(info.size_bytes // (in_h * in_w) for info in in_infos)
 
 
+def _chain_buffers(
+    ag: AnalyzedGraph,
+    chain_stages: list[Stage],
+    heights: list[tuple[int, int]],
+    weight_shapes: dict[str, tuple[int, ...]],
+) -> list[tuple[int, int]]:
+    """(bytes of a row, rows) of every buffer one tile of a chain holds.
+
+    With bump allocation (no mid-chain reset), all buffers accumulate:
+      - First stage's input tile (loaded from slow)
+      - All op output tiles across all stages
+
+    Within each stage, forward-computes the intermediate height through
+    spatial ops to match the runtime executor's memory calculation.
+    """
+    buffers: list[tuple[int, int]] = []
+
+    def hold(name: str, rows: int) -> None:
+        info = ag.tensors.get(name)
+        if info and len(info.shape) == 4:
+            N, C, H, W = info.shape  # NCHW in Python IR
+            buffers.append((N * W * C * info.elem_size, rows))
+
+    for name in chain_stages[0].input_tensors:
+        hold(name, heights[0][0])
+    for stage, (rows, _) in zip(chain_stages, heights):
+        for op_i in stage.op_indices:
+            op = ag.ops[op_i]
+            rows = _op_band_rows(op, rows, weight_shapes)
+            for name in op.outputs:
+                hold(name, rows)
+    return buffers
+
+
 def _chain_fast_bytes(
     ag: AnalyzedGraph,
     chain_stages: list[Stage],
     heights: list[tuple[int, int]],
     weight_shapes: dict[str, tuple[int, ...]],
 ) -> int:
-    """Compute total fast memory needed for one tile iteration of a chain.
+    """Fast memory one tile of a chain needs, each buffer aligned as the
+    runtime's bump allocator aligns it."""
+    return sum(align_up(row_bytes * rows)
+               for row_bytes, rows in _chain_buffers(ag, chain_stages, heights, weight_shapes))
 
-    With bump allocation (no mid-chain reset), all buffers accumulate:
-      - First stage's input tile (loaded from slow)
-      - All op output tiles across all stages
 
-    Each allocation is rounded up with align_up to match the runtime bump
-    allocator's alignment overhead.
+class ChainTiles:
+    """The fast memory of a chain at any tile height.
 
-    Within each stage, forward-computes the intermediate height through
-    spatial ops to match the runtime executor's memory calculation.
+    Back-propagation makes every buffer's rows a linear function of the last
+    stage's output rows, so two heights state them all.
     """
-    total = 0
 
-    # First stage input tile
-    first_stage = chain_stages[0]
-    in_h = heights[0][0]
-    for name in first_stage.input_tensors:
-        info = ag.tensors.get(name)
-        if info and len(info.shape) == 4:
-            N, C, H, W = info.shape  # NCHW in Python IR
-            total += align_up(N * in_h * W * C * info.elem_size)
+    def __init__(self, ag: AnalyzedGraph, chain_stages: list[Stage]):
+        weight_shapes = _ag_weight_shapes(ag)
+        params = [_get_stage_spatial_params(ag, stage, weight_shapes) for stage in chain_stages]
+        one, two = (np.array(_chain_buffers(
+            ag, chain_stages, _back_propagate_tile_heights(params, rows), weight_shapes)) for rows in (1, 2))
+        self._first, self._more = one[:, 0] * one[:, 1], one[:, 0] * (two - one)[:, 1]
+        # Chain members hold rank-4 NCHW tensors only (_is_stage_tileable).
+        self.output_height = int(ag.tensors[chain_stages[-1].output_tensors[0]].shape[2])
 
-    # All op output tiles - forward-compute height through spatial ops
-    for s_idx, stage in enumerate(chain_stages):
-        cur_h = heights[s_idx][0]  # start with stage input height
-        for op_i in stage.op_indices:
-            op = ag.ops[op_i]
-            cur_h = _op_band_rows(op, cur_h, weight_shapes)
-            for out_name in op.outputs:
-                info = ag.tensors.get(out_name)
-                if info and len(info.shape) == 4:
-                    N, C, H, W = info.shape
-                    total += align_up(N * cur_h * W * C * info.elem_size)
+    def fast_bytes(self, rows: int) -> int:
+        """The fast memory a tile of `rows` output rows needs."""
+        return int(align_up(self._first + (rows - 1) * self._more).sum())
 
-    return total
-
-
-def solve_chain_tile_height(
-    ag: AnalyzedGraph,
-    chain_stage_indices: list[int],
-) -> int:
-    """Solve for the maximum last-stage output tile height that fits in fast.
-
-    Binary searches for the largest out_tile_h such that all tile buffers
-    (first stage input + all op outputs across chain stages) fit in the
-    fast memory budget.
-
-    Returns 0 if the chain cannot be tiled (budget too small for even 1 row).
-    """
-    budget = ag.mem_budget
-    if budget <= 0:
-        return 0
-
-    chain_stages = [ag.stages[i] for i in chain_stage_indices]
-    weight_shapes = _ag_weight_shapes(ag)
-    chain_params = [_get_stage_spatial_params(ag, s, weight_shapes) for s in chain_stages]
-
-    # Find the output height of the last stage
-    last_stage = chain_stages[-1]
-    last_out_h = 0
-    for name in last_stage.output_tensors:
-        info = ag.tensors.get(name)
-        if info and len(info.shape) == 4:
-            last_out_h = int(info.shape[2])  # NCHW: H is dim 2
-            break
-    if last_out_h <= 0:
-        return 0
-
-    def fits(out_tile_h: int) -> bool:
-        heights = _back_propagate_tile_heights(chain_params, out_tile_h)
-        return _chain_fast_bytes(ag, chain_stages, heights, weight_shapes) <= budget
-
-    return _largest_fitting(fits, last_out_h, 0)
-
-
-def _carries_only_its_own_tensors(
-    ag: AnalyzedGraph, run: list[int], producer: dict[str, int]
-) -> bool:
-    """Whether every stage after the head reads only tensors the run produces."""
-    inside = set(run)
-    return all(
-        producer.get(name) in inside
-        for index in run[1:]
-        for name in ag.stages[index].input_tensors
-    )
-
-
-def _split_into_fitting_chains(
-    ag: AnalyzedGraph,
-    run: list[int],
-    readers: dict[str, list[int]],
-    producer: dict[str, int],
-) -> list[tuple[list[int], int]]:
-    """Cut a detected run into consecutive chains that fit the fast budget.
-
-    A run that does not fit as a whole still streams in pieces: each piece
-    writes only its last output to slow memory. Pieces are taken greedily,
-    longest first from the current head. Appending a stage never shrinks the
-    tile buffers of the stages before it, so once a prefix stops fitting no
-    longer prefix fits either and the scan can stop there. A prefix that
-    carries a tensor to a reader beyond its end is not a chain, but a longer
-    one may be, so the scan keeps the longest prefix that is both.
-
-    Returns (chain, tile height) pairs.
-    """
-    pieces: list[tuple[list[int], int]] = []
-    head = 0
-    while head < len(run) - 1:
-        best: tuple[list[int], int] | None = None
-        for end in range(head + 2, len(run) + 1):
-            piece = run[head:end]
-            tile_h = solve_chain_tile_height(ag, piece)
-            if tile_h <= 0:
-                break
-            if _carries_only_its_own_tensors(
-                ag, piece, producer
-            ) and _run_is_self_contained(ag, piece, readers):
-                best = (piece, tile_h)
-        if best is None:
-            head += 1
-        else:
-            pieces.append(best)
-            head += len(best[0])
-    return pieces
-
-
-def _unchained_runs(
-    ag: AnalyzedGraph,
-    run: list[int],
-    pieces: list[tuple[list[int], int]],
-    weight_shapes: dict[str, tuple[int, ...]],
-) -> list[UnchainedRun]:
-    """The spans of a detected run that no piece takes because no two
-    neighbors in them fit the fast budget as a chain."""
-    taken = {index for piece, _ in pieces for index in piece}
-    spans: list[list[int]] = []
-    for a, b in zip(run, run[1:]):
-        if a in taken or b in taken or solve_chain_tile_height(ag, [a, b]) > 0:
-            continue
-        if spans and spans[-1][-1] == a:
-            spans[-1].append(b)
-        else:
-            spans.append([a, b])
-
-    def pair_bytes(a: int, b: int) -> int:
-        pair = [ag.stages[a], ag.stages[b]]
-        params = [_get_stage_spatial_params(ag, stage, weight_shapes) for stage in pair]
-        return _chain_fast_bytes(ag, pair, _back_propagate_tile_heights(params, 1), weight_shapes)
-
-    return [UnchainedRun(
-        stages=span,
-        slow_bytes=sum(ag.tensors[name].size_bytes
-                       for index in span[:-1] for name in ag.stages[index].output_tensors),
-        smallest_chain_bytes=min(pair_bytes(a, b) for a, b in zip(span, span[1:])))
-        for span in spans]
-
-
-def detect_and_solve_chains(ag: AnalyzedGraph) -> AnalyzedGraph:
-    """Detect chains and solve tile heights. Sets chain fields on stages.
-
-    Should be called after partition_spatial() has determined individual tiling.
-    A detected run that does not fit is split into pieces that do; stages no
-    piece takes keep their standalone tiling, and the spans where no two
-    neighbors fit go to ag.unchained.
-    """
-    readers = _stage_consumers(ag)
-    producer = _stage_producer(ag)
-    weight_shapes = _ag_weight_shapes(ag)
-    chains, ag.unchained = [], []
-    for run in detect_chains(ag):
-        pieces = _split_into_fitting_chains(ag, run, readers, producer)
-        chains += pieces
-        ag.unchained += _unchained_runs(ag, run, pieces, weight_shapes)
-
-    for chain, tile_h in chains:
-        head_id = chain[0]
-        chain_len = len(chain)
-
-        for s_idx in chain:
-            stage = ag.stages[s_idx]
-            stage.chain_id = head_id
-            stage.chain_len = chain_len
-            # Clear individual tile plan - chain executor handles tiling
-            stage.tile_plan = None
-
-        # Store tile height on the head stage
-        ag.stages[head_id].chain_tile_h = tile_h
-
-        # A chain recomputes iff any member stage has a positive composed
-        # halo (eff_kh - stride > 0). Mark the head so the runtime keeps the
-        # shared boundary rows in a line buffer instead of recomputing them
-        # per tile. Memory-neutral, no threshold.
-        recomputes = any(
-            (eff_kh - stride) > 0
-            for eff_kh, stride in (
-                _get_stage_spatial_params(ag, ag.stages[s_idx], weight_shapes) for s_idx in chain
-            )
-        )
-        if recomputes:
-            ag.stages[head_id].line_buffered = True
-
-    return ag
+    def largest(self, budget: int) -> int:
+        """The most output rows a tile fits in `budget` bytes; 0 when one row does not fit."""
+        return _largest_fitting(lambda rows: self.fast_bytes(rows) <= budget, self.output_height, 0)

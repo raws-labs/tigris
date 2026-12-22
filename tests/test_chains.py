@@ -1,14 +1,10 @@
 """Tests for streamable chain detection and tile-through execution."""
 
-from dataclasses import replace
-
 import numpy as np
 import onnx
 import pytest
 from onnx import TensorProto, helper
 
-from tigris.analysis.lifetime import compute_lifetimes
-from tigris.analysis.memory import compute_memory_timeline
 from tigris.analysis.partition_spatial import (
     _back_propagate_tile_heights,
     _chain_fast_bytes,
@@ -17,20 +13,17 @@ from tigris.analysis.partition_spatial import (
     _get_stage_spatial_params,
     _ops_read_the_running_band,
     _stage_2d_eligible,
-    detect_and_solve_chains,
-    detect_chains,
-    partition_spatial,
-    solve_chain_tile_height,
 )
-from tigris.analysis.partition_temporal import partition_temporal
+from tigris.analysis.planner import Planner
 from tigris.emitters.binary.defs import TILE_BAND_KIND_HW, TILE_BAND_KIND_STRIPE
 from tigris.emitters.binary.reader import read_binary_plan
 from tigris.emitters.binary.writer import emit_binary_bytes
 from tigris.graph.ir import OpNode, Stage
 from tigris.loaders import load_model
-from tigris.pipeline import plan_model
+from tigris.pipeline import load, plan_model
 
 from conftest import save_onnx
+from scripts.contract_cases.common import lay_out
 
 
 # Fixtures
@@ -167,13 +160,10 @@ _POOL_OP_TYPES = {"MaxPool", "AveragePool"}
 
 
 def _stages_then_chains(path, budget):
-    """Run the pipeline up to stage creation, then return (ag, raw chain groups)."""
-    ag = load_model(path)
-    ag = compute_lifetimes(ag)
-    ag = compute_memory_timeline(ag)
-    ag = partition_temporal(ag, budget)
-    ag = partition_spatial(ag)
-    return ag, detect_chains(ag)
+    """The planned graph and the stage indices of each of its chains."""
+    ag = plan_model(path, (budget,))
+    return ag, [list(range(s.stage_id, s.stage_id + s.chain_len))
+                for s in ag.stages if s.chain_len and s.chain_id == s.stage_id]
 
 
 def _chain_boundary_tensors(ag, chains):
@@ -296,20 +286,11 @@ class TestCarriedOperand:
     def test_a_gate_is_carried_through_the_chain(self, tmp_path):
         path = _gate_model(tmp_path / "gate.onnx", between_changes_rows=False)
         ag, chains = _stages_then_chains(path, budget=16 * 1024)
-        carried = [
-            group for group in chains
-            if any(len(ag.stages[i].input_tensors) > 1 for i in group[1:])
-        ]
-        assert carried, "expected the Mul to join the chain it gates"
-        group = carried[0]
-        types = [
-            [ag.ops[o].op_type for o in ag.stages[i].op_indices]
-            for i in group
-        ]
-        assert ["Sigmoid"] in types and ["Mul"] in types
+        assert [[ag.ops[o].op_type for o in ag.stages[i].op_indices] for i in chains[0]] == [
+            ["Conv"], ["Sigmoid", "Mul"]]
 
     def test_a_row_change_in_between_refuses_the_carry(self, tmp_path):
-        """The carried tile holds the producer's rows, so anything that
+        """The Mul's stage holds the Conv's rows, so anything that
         changes rows in between leaves the two operands disagreeing."""
         path = _gate_model(tmp_path / "pooled.onnx", between_changes_rows=True)
         ag, chains = _stages_then_chains(path, budget=16 * 1024)
@@ -596,15 +577,17 @@ def _narrow_input_model(path):
                      ir_version=8, filename=path.name)
 
 
-def _stripe_stages(path, budget, first=1):
+def _stripe_stages(path, budget, first=1, chain=False):
     """Ops `first` and `first` + 1 in one stage and every other op in its own
-    (by default {0}, {1, 2} and the rest), partitioned where they fit, then
-    tiled at `budget`; the temporal partition never keeps more than one op in
-    a stage it cannot fit, so this is the only way such a stage is tiled."""
-    ag = compute_memory_timeline(compute_lifetimes(load_model(path)))
-    ag = partition_temporal(ag, 1 << 22, frozenset(range(len(ag.ops))) - {first + 1})
-    ag.budget = replace(ag.budget, fast=budget)
-    return partition_spatial(ag)
+    (by default {0}, {1, 2} and the rest), tiled at `budget`. With `chain`,
+    the first two stages stream as one chain where they can. The planner
+    never tiles a stage of more than one op, so this is the only way such a
+    stage is tiled."""
+    ag = load(path)
+    spans = [str(i) for i in range(len(ag.ops)) if i != first + 1]
+    spans[first] = f"{first}-{first + 1}"
+    units = " ".join(spans)
+    return lay_out(ag, budget, units.replace(" ", "+", 1) if chain else units)
 
 
 def _run_against_onnxruntime(path, plan):
@@ -627,9 +610,9 @@ _RUNNING_BAND_MODELS = {
 
 # Partitions whose chains read off the band unless the compiler keeps them out.
 _OFF_BAND_CHAINS = [
-    ("strided", frozenset(), 120 * 1024),
-    ("unit_stride", frozenset({1, 2, 6}), 100 * 1024),
-    ("fire", frozenset({1, 5}), 160 * 1024),
+    ("strided", "0+1+2-7", 120 * 1024),
+    ("unit_stride", "0+1+2-5 6-7", 100 * 1024),
+    ("fire", "0+1-4+5", 160 * 1024),
 ]
 
 
@@ -660,15 +643,14 @@ class TestRunningBand:
         assert _ops_read_the_running_band(ag, stage)
 
     def test_the_strided_branch_stage_is_not_chained(self, tmp_path):
-        ag, chains = _stages_then_chains(
-            _branch_model(tmp_path / "branch.onnx", strided=True), budget=120 * 1024)
-        stage = next(i for i, s in enumerate(ag.stages) if 3 in s.op_indices)
-        assert {3, 5} <= set(ag.stages[stage].op_indices)
-        assert all(stage not in group for group in chains)
+        planner = Planner(load(_branch_model(tmp_path / "branch.onnx", strided=True)), 120 * 1024)
+        assert any(planner.chains(first) for first in planner.ops)
+        assert not any(low <= 3 and high >= 5 for first in planner.ops
+                       for stages in planner.chains(first) for low, high in stages)
 
-    @pytest.mark.parametrize("model, cuts, budget", _OFF_BAND_CHAINS)
+    @pytest.mark.parametrize("model, units, budget", _OFF_BAND_CHAINS)
     def test_the_runtime_refuses_a_chain_off_its_band(self, tmp_path, require_host_library,
-                                                       monkeypatch, model, cuts, budget):
+                                                       monkeypatch, model, units, budget):
         """A compiler without the check chains these stages. The runtime loader
         refuses that plan rather than run it with wrong output, and loads the
         plan the compiler writes."""
@@ -678,9 +660,7 @@ class TestRunningBand:
         path = _RUNNING_BAND_MODELS[model](tmp_path / "model.onnx")
 
         def plan():
-            ag = compute_memory_timeline(compute_lifetimes(load_model(path)))
-            ag = detect_and_solve_chains(partition_spatial(partition_temporal(ag, budget, cuts)))
-            return emit_binary_bytes(ag)
+            return emit_binary_bytes(lay_out(load(path), budget, units))
 
         assert isinstance(check_plan(plan()), dict)
         monkeypatch.setattr(spatial, "_ops_read_the_running_band", lambda *args, **kwargs: True)
@@ -741,11 +721,11 @@ class TestRunningBand:
         from tigris.runtime import RuntimeError as HostError, check_plan
 
         path = _stripe_model(tmp_path / "stripe.onnx", middle)
-        ag = detect_and_solve_chains(_stripe_stages(path, 48 * 1024))
+        ag = _stripe_stages(path, 48 * 1024, chain=True)
         stage = next(s for s in ag.stages if s.op_indices == [1, 2])
         assert stage.chain_len == 0 and not stage.tile_plan.tileable
         monkeypatch.setattr(spatial, "_ops_read_the_running_band", lambda *args, **kwargs: True)
-        ag = detect_and_solve_chains(_stripe_stages(path, 48 * 1024))
+        ag = _stripe_stages(path, 48 * 1024, chain=True)
         stage = next(s for s in ag.stages if s.op_indices == [1, 2])
         assert stage.chain_len >= 2
         with pytest.raises(HostError) as refused:
@@ -759,7 +739,7 @@ class TestRunningBand:
         and the chain holds whole rows, so the Relu of its input stays in the
         chain and reads the right elements."""
         path = _stripe_model(tmp_path / "stripe.onnx", "conv1x3p1")
-        ag = detect_and_solve_chains(_stripe_stages(path, 48 * 1024))
+        ag = _stripe_stages(path, 48 * 1024, chain=True)
         assert next(s for s in ag.stages if s.op_indices == [1, 2]).chain_len >= 2
         plan = tmp_path / "stripe.tgrs"
         plan.write_bytes(emit_binary_bytes(ag))
@@ -897,14 +877,14 @@ class TestRunningBand:
                                       "writes a tensor outside its band; recompile the model with "
                                       "this TiGrIS release")
 
-    @pytest.mark.parametrize("model, cuts, budget, chained", [
-        ("strided", frozenset(), 120 * 1024, [1]),
-        ("unit_stride", frozenset({1, 2, 6}), 100 * 1024, [1]),
-        ("fire", frozenset({1, 5}), 160 * 1024, None),
-        ("fire", frozenset({1, 5}), 96 * 1024, [1, 2, 3]),
+    @pytest.mark.parametrize("model, units, budget, chained", [
+        ("strided", "0+1 2-7", 120 * 1024, [1]),
+        ("unit_stride", "0+1 2-5 6-7", 100 * 1024, [1]),
+        ("fire", _OFF_BAND_CHAINS[2][1], 160 * 1024, None),
+        ("fire", "0+1-3 4+5", 96 * 1024, [1, 2, 3]),
     ])
     def test_the_plan_runs_as_the_model(self, tmp_path, require_host_library,
-                                        model, cuts, budget, chained):
+                                        model, units, budget, chained):
         """Chained, the strided branch stage would stop the run with a tiling
         error, the unit-stride one would read its branch rows one row off,
         and the fire module would join two bands that start on different
@@ -914,8 +894,7 @@ class TestRunningBand:
         from tigris.runtime import Session
 
         path = _RUNNING_BAND_MODELS[model](tmp_path / "model.onnx")
-        ag = compute_memory_timeline(compute_lifetimes(load_model(path)))
-        ag = detect_and_solve_chains(partition_spatial(partition_temporal(ag, budget, cuts)))
+        ag = lay_out(load(path), budget, units)
         if chained is not None:
             assert any(s.op_indices == chained and s.chain_len >= 2 for s in ag.stages)
         plan = tmp_path / "model.tgrs"
@@ -1010,32 +989,28 @@ class TestSplitChains:
 
     budget = 48000
 
-    def _stages(self, tmp_path):
-        ag = load_model(_strided_stem_model(tmp_path))
-        ag = compute_memory_timeline(compute_lifetimes(ag))
-        return partition_spatial(partition_temporal(ag, self.budget))
-
     def test_the_whole_run_does_not_fit(self, tmp_path):
-        ag = self._stages(tmp_path)
-        runs = detect_chains(ag)
-        assert len(runs) == 1 and len(runs[0]) == len(ag.stages)
-        assert solve_chain_tile_height(ag, runs[0]) == 0
+        planner = Planner(load(_strided_stem_model(tmp_path)), self.budget)
+        whole = planner._chains(0, planner.ops[-1])[-1]
+        assert len(whole) == len(planner.ops)
+        assert planner.tiles(whole).largest(self.budget) == 0
 
     def test_the_run_streams_as_fitting_pieces(self, tmp_path):
-        ag = detect_and_solve_chains(self._stages(tmp_path))
+        path = _strided_stem_model(tmp_path)
+        ag, planner = plan_model(path, (self.budget,)), Planner(load(path), self.budget)
         heads = [s for s in ag.stages if s.chain_len >= 2 and s.chain_id == s.stage_id]
         assert len(heads) >= 2
         covered = []
         for head in heads:
             piece = list(range(head.stage_id, head.stage_id + head.chain_len))
             assert all(ag.stages[i].chain_id == head.stage_id for i in piece)
-            assert head.chain_tile_h > 0
-            assert head.chain_tile_h == solve_chain_tile_height(ag, piece)
+            spans = tuple((ag.stages[i].op_indices[0], ag.stages[i].op_indices[-1]) for i in piece)
+            assert head.chain_tile_h == planner.tiles(spans).largest(self.budget) > 0
             covered += piece
         assert covered == sorted(set(covered))
 
     def test_the_stem_intermediates_stay_in_fast_memory(self, tmp_path):
-        ag = detect_and_solve_chains(self._stages(tmp_path))
+        ag = plan_model(_strided_stem_model(tmp_path), (self.budget,))
         first = ag.stages[0]
         assert first.chain_len >= 2
         streamed = [ag.stages[i].output_tensors[0] for i in range(first.chain_len - 1)]
@@ -1059,10 +1034,9 @@ def test_padded_chain_fits_two_rows_without_unused_output_rows(tmp_path):
                      [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
                      [helper.make_tensor_value_info("output", TensorProto.FLOAT, shape)],
                      initializers, filename="chain.onnx")
-    ag = plan_model(path, (32768,))
-    head = ag.stages[0]
-    assert head.chain_len == 4
-    assert head.chain_tile_h == 2
+    planner = Planner(load(path), 32768)
+    chain = next(stages for stages in planner.chains(0) if stages[-1][1] == 3)
+    assert len(chain) == 4 and planner.tiles(chain).largest(32768) == 2
 
 
 # Chain detection tests

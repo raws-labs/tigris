@@ -57,7 +57,7 @@ def build_long_lived_skip_graph() -> AnalyzedGraph:
       old coarse peak = max(...) = 2064
 
     Concurrent peak (closed-closed birth_step <= t <= death_step, matching
-    _live_bytes_by_step / stage.peak_bytes in partition_temporal.py;
+    _StageCost / stage.peak_bytes in planner.py;
     lifetimes: input birth=-1 death=1, skip birth=0 death=3, mid1 birth=1
     death=2, mid2 birth=2 death=3, output birth=3 death=4):
       t=0 (stage0): input(64) alive; skip born this step, already live

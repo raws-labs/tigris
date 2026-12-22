@@ -57,6 +57,7 @@ def _split_chain_case(*, quantized: bool) -> ContractCase:
     )
     return ContractCase(label, model, copy.deepcopy(model), {"input": data},
                         ("Conv",) * len(layers), mem_budget="3K" if quantized else "12K",
+                        units=("0+1 2+3 4+5",) if quantized else (),
                         expect_tiled=True, expect_chain=True, expect_line_buffered=True)
 
 
@@ -103,6 +104,7 @@ def _chain_pointwise_before_spatial_case() -> ContractCase:
         {"input": data},
         ("Relu6", "Conv", "Concat", "Concat"),
         mem_budget="16K",
+        units=("0-2+3",),
         expect_tiled=True,
         expect_chain=True,
         expect_line_buffered=True,
@@ -161,6 +163,7 @@ def _chain_skip_out_of_a_stage_case() -> ContractCase:
         {"input": data},
         ("Conv", "Sigmoid", "Mul", "Conv", "Conv", "Concat"),
         mem_budget="8K",
+        units=("0-1 2+3-4 5",),
         expect_tiled=True,
         expect_chain=True,
         expect_line_buffered=True,
@@ -292,6 +295,7 @@ def _tiled_pool_chain_case() -> ContractCase:
         },
         ("AveragePool", "MaxPool"),
         mem_budget="4K",
+        units=("0+1",),
         expect_tiled=True,
         expect_chain=True,
         expect_line_buffered=True,
@@ -367,7 +371,7 @@ def _qdq_conv_chain_case() -> ContractCase:
     return ContractCase(
         "int8_linebuffer_conv_chain", model, model,
         {"input": np.linspace(-1.0, 1.0, 3 * 67 * 64, dtype=np.float32).reshape(1, 3, 67, 64)},
-        ("Conv", "Conv", "Conv"), mem_budget="8K", expect_tiled=True, expect_chain=True,
+        ("Conv", "Conv", "Conv"), mem_budget="8K", units=("0+1+2",), expect_tiled=True, expect_chain=True,
         expect_line_buffered=True, recompute_metric=True,
     )
 

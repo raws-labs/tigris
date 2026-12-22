@@ -443,7 +443,8 @@ def _mobilenet_v3_block_case(*, quantized: bool) -> ContractCase:
         return ContractCase("float_mobilenet_v3_block", model, copy.deepcopy(model), {"input": data},
                             ("Conv", "HardSwish", "DepthwiseConv", "HardSwish", "GlobalAveragePool",
                              "Conv", "Conv", "HardSigmoid", "Mul", "Conv", "Add"),
-                            mem_budget="4K", slow_budget="64K", expect_tiled=True, expect_chain=True)
+                            mem_budget="4K", slow_budget="64K", units=("0+1 2 3 4 5-7 8 9 10",),
+                            expect_tiled=True, expect_chain=True)
 
     import onnxruntime as ort
 
@@ -480,7 +481,8 @@ def _mobilenet_v3_block_case(*, quantized: bool) -> ContractCase:
     return ContractCase("int8_mobilenet_v3_block", model, copy.deepcopy(model), {"input": data},
                         ("Conv", "HardSwish", "DepthwiseConv", "HardSwish", "GlobalAveragePool",
                          "Conv", "Conv", "Mul", "Conv", "Add"),
-                        mem_budget="2K", slow_budget="64K", expect_tiled=True, expect_chain=True,
+                        mem_budget="2K", slow_budget="64K", units=("0+1 2+3 4 5-6 7 8 9",),
+                        expect_tiled=True, expect_chain=True,
                         expect_line_buffered=True, reference_unoptimized=True)
 
 
@@ -509,7 +511,7 @@ def _many_stage_case() -> ContractCase:
         {"input": np.array([[-2.0, -0.5, 0.25, 3.0]], dtype=np.float32)},
         ("Relu",) * stage_count,
         mem_budget="64",
-        force_one_op_stages=True,
+        units=(" ".join(map(str, range(stage_count))),),
     )
 
 

@@ -63,20 +63,19 @@ from tigris.emitters.binary.writer import emit_binary
 from tigris.operator_contract import OP_TYPE_BY_CODE
 from tigris.pipeline import plan_model, reserve_weights
 from tigris.runtime import Session, check_trace, trace_units
-from tigris.graph.ir import Stage
 
 if __package__:
     from .contract_cases import (
         chains, common, control_flow, convolution, elementwise, matmul, models, movement, qdq,
         reduction, tiling, tiling_2d,
     )
-    from .contract_cases.common import Array, ContractCase, _model
+    from .contract_cases.common import Array, ContractCase, _model, lay_out
 else:
     from contract_cases import (
         chains, common, control_flow, convolution, elementwise, matmul, models, movement, qdq,
         reduction, tiling, tiling_2d,
     )
-    from contract_cases.common import Array, ContractCase, _model
+    from contract_cases.common import Array, ContractCase, _model, lay_out
 
 
 _DTYPE_BY_ONNX_CODE = {
@@ -139,42 +138,14 @@ def _compile_plan(
     slow_budget: str | None,
     compression: str | None,
     xip: bool,
-    force_one_op_stages: bool = False,
+    units: tuple[str, ...] = (),
     int8_io: bool = False,
 ) -> dict:
     budgets = (mem_budget,) if slow_budget is None else (mem_budget, slow_budget)
-    # Forced stages replace the planned ones, so their weights are reserved
-    # for the stages emitted rather than for the discarded layout.
-    graph = plan_model(model_path, budgets, compress=None if force_one_op_stages else compression,
-                       int8_io=int8_io)
-    if force_one_op_stages:
-        stages: list[Stage] = []
-        for index, op in enumerate(graph.ops):
-            op.stage = index
-            inputs = [
-                name
-                for name in op.inputs
-                if name in graph.tensors and not graph.tensors[name].is_constant
-            ]
-            outputs = [
-                name
-                for name in op.outputs
-                if name in graph.tensors and not graph.tensors[name].is_constant
-            ]
-            peak = sum(
-                (graph.tensors[name].size_bytes + 31) & ~31
-                for name in dict.fromkeys(inputs + outputs)
-            )
-            stages.append(
-                Stage(
-                    stage_id=index,
-                    op_indices=[index],
-                    input_tensors=inputs,
-                    output_tensors=outputs,
-                    peak_bytes=peak,
-                )
-            )
-        graph.stages = stages
+    # Stated units replace the planned ones, so the weights are reserved for those.
+    graph = plan_model(model_path, budgets, compress=None if units else compression, int8_io=int8_io)
+    if units:
+        lay_out(graph, graph.budget.fast, *units)
         if compression:
             reserve_weights(graph)
     validation = validate_memory_plan(graph)
@@ -1050,7 +1021,7 @@ def _prepare_case(case: ContractCase, work_dir: Path) -> tuple[Path, dict, list[
         slow_budget=case.slow_budget,
         compression=case.compression,
         xip=case.xip,
-        force_one_op_stages=case.force_one_op_stages,
+        units=case.units,
         int8_io=case.int8_io,
     )
     _assert_plan_mode(case, plan)
@@ -1164,7 +1135,7 @@ def _section_reference_outputs(
     variant_plan = _compile_plan(
         variant_path, variant_plan_path, mem_budget=case.mem_budget,
         slow_budget=case.slow_budget, compression=case.compression, xip=case.xip,
-        force_one_op_stages=case.force_one_op_stages, int8_io=case.int8_io,
+        int8_io=case.int8_io,
     )
     oracle = onnx.shape_inference.infer_shapes(case.reference_model)
     oracle_infos = {item.name: item for item in
@@ -1279,7 +1250,7 @@ def _run_case(
         plain_path = case_dir / "uncompressed.tgrs"
         plain = _compile_plan(compile_path, plain_path, mem_budget=case.mem_budget,
                               slow_budget=case.slow_budget, compression=None, xip=case.xip,
-                              force_one_op_stages=case.force_one_op_stages, int8_io=case.int8_io)
+                              units=case.units, int8_io=case.int8_io)
         plain_outputs = case_dir / "uncompressed.bin"
         runner.run(case.name, plain, plain_path, inputs_path, plain_outputs,
                    [str(plain["_compiler_scheduled_peak"])], "uncompressed execution")
@@ -1904,7 +1875,7 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
           for case in (models._svdf_case(), models._lstm_case())],
         # One operator per stage, so the SVDF reads its constants from the second stage's block.
         replace(models._svdf_case(projected=True), name="projected_svdf_relu_lz4", compression="lz4",
-                exact_uncompressed=True, force_one_op_stages=True),
+                exact_uncompressed=True, units=("0 1",)),
         models._detection_case(),
         control_flow._if_case(True),
         control_flow._if_case(False),
