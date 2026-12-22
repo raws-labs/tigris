@@ -173,19 +173,14 @@ def test_binary_roundtrip_preserves_fused_act(tmp_path):
     # Pipeline for binary
     from tigris.analysis.lifetime import compute_lifetimes
     from tigris.analysis.memory import compute_memory_timeline
-    from tigris.analysis.partition_temporal import partition_temporal
-    from tigris.analysis.partition_spatial import partition_spatial
+    from tigris.pipeline import plan
 
-    ag = compute_lifetimes(ag)
-    ag = compute_memory_timeline(ag)
-    ag = partition_temporal(ag, 4096)
-    ag = partition_spatial(ag)
+    ag = plan(compute_memory_timeline(compute_lifetimes(ag)), (4096,))
 
-    data = emit_binary_bytes(ag)
-    plan = read_binary_plan(data)
+    written = read_binary_plan(emit_binary_bytes(ag))
 
-    assert plan["num_ops"] == 1
-    conv_op = plan["ops"][0]
+    assert written["num_ops"] == 1
+    conv_op = written["ops"][0]
     assert conv_op["op_type"] == OP_TYPE_MAP["Conv"]
     assert conv_op["fused_act"] == ACT_RELU
     assert conv_op["act_min"] == -128

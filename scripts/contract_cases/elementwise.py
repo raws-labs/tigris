@@ -389,7 +389,8 @@ def _bool_composition_case(quantized: bool, tiled: bool) -> ContractCase:
     model.graph.node.extend(nodes)
     return ContractCase(case.name + "_composed", model, copy.deepcopy(model), values,
                         ("Equal", "Not", "Where"), mem_budget=case.mem_budget,
-                        slow_budget=case.slow_budget, expect_tiled=tiled, expect_chain=tiled, reference_unoptimized=True,
+                        slow_budget=case.slow_budget, units=("0+1 2",) if tiled else (),
+                        expect_tiled=tiled, expect_chain=tiled, reference_unoptimized=True,
                         exact=True)
 
 
@@ -471,9 +472,9 @@ def _hardswish_case(*, quantized: bool) -> ContractCase:
     )
     return ContractCase(label, model, copy.deepcopy(model), {"input": data},
                         ("Conv", "HardSwish"), mem_budget="2K", expect_tiled=True,
-                        # int8 rows are small enough that the solver streams the
-                        # pair as a line-buffered chain, which bands HardSwish
-                        # the other way.
+                        # The int8 pair streams as a line-buffered chain, which bands
+                        # HardSwish the other way.
+                        units=("0+1",) if quantized else (),
                         expect_chain=quantized, expect_line_buffered=quantized)
 
 
@@ -553,8 +554,8 @@ def _constant_operand_case(*, op_type: str, quantized: bool, extent: str,
                         ("Conv", op_type),
                         mem_budget=("1K" if quantized else "2K") if tiled else "16K",
                         expect_tiled=tiled,
-                        # The rows are small enough to stream the pair as a
-                        # line-buffered chain.
+                        # The pair streams as a line-buffered chain.
+                        units=("0+1",) if tiled else (),
                         expect_chain=tiled, expect_line_buffered=tiled)
 
 

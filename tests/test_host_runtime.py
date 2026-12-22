@@ -335,7 +335,7 @@ def test_the_loader_states_a_chain_s_needs_as_the_compiler_does(tmp_path):
     data = plan.read_bytes()
     needs = runtime.check_plan(data)
     assert needs == {limit["name"]: limit["needed"] for limit in _plan_requirements(_plan(data))["build_limits"]}
-    assert needs["TIGRIS_MAX_CHAIN_STAGES"] == 5 and needs["TIGRIS_MAX_SPATIAL_OPS_PER_STAGE"] == 1
+    assert needs["TIGRIS_MAX_CHAIN_STAGES"] == 3 and needs["TIGRIS_MAX_SPATIAL_OPS_PER_STAGE"] == 1
 
 
 def test_compile_without_a_host_runtime_writes_the_plan_unchecked(linear_3op_path, tmp_path, monkeypatch):

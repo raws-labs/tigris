@@ -96,6 +96,23 @@ def pure_reinterpretations(ag: AnalyzedGraph) -> dict[str, str]:
     return alias
 
 
+def last_reads(ag: AnalyzedGraph) -> dict[str, int]:
+    """The step that reads each activation last: the one that writes it when nothing reads
+    it, and len(ops) for a model output.
+
+    That is how long it stays in slow memory, where a reshape's two tensors have a buffer
+    each. In fast memory they share one, which compute_lifetimes accounts for.
+    """
+    def activations(names):
+        return (name for name in names if name in ag.tensors and not ag.tensors[name].is_constant)
+
+    last = dict.fromkeys(ag.model_inputs, -1)
+    for op in ag.ops:
+        last.update(dict.fromkeys(activations((*op.inputs, *op.outputs)), op.step))
+    last.update(dict.fromkeys(ag.model_outputs, len(ag.ops)))
+    return last
+
+
 def compute_lifetimes(ag: AnalyzedGraph) -> AnalyzedGraph:
     """Walk the sorted ops and record birth/death steps for activation tensors.
 
@@ -103,38 +120,11 @@ def compute_lifetimes(ag: AnalyzedGraph) -> AnalyzedGraph:
     - Model outputs: death_step = len(ops) (kept alive beyond last op)
     - Constants (weights/initializers) are skipped entirely.
     """
-    num_ops = len(ag.ops)
-
-    birth: dict[str, int] = {}
-    death: dict[str, int] = {}
-
-    # Model inputs are born before execution starts
-    for name in ag.model_inputs:
-        birth[name] = -1
-
-    # Walk ops in execution order
+    birth = dict.fromkeys(ag.model_inputs, -1)
     for op in ag.ops:
-        # Outputs of this op are born at this step
-        for out_name in op.outputs:
-            if out_name == "":
-                continue
-            info = ag.tensors.get(out_name)
-            if info is None or info.is_constant:
-                continue
-            birth[out_name] = op.step
-
-        # Inputs consumed at this step - update last-use
-        for inp_name in op.inputs:
-            if inp_name == "":
-                continue
-            info = ag.tensors.get(inp_name)
-            if info is None or info.is_constant:
-                continue
-            death[inp_name] = op.step
-
-    # Model outputs must survive until after the last op
-    for name in ag.model_outputs:
-        death[name] = num_ops
+        birth.update((name, op.step) for name in op.outputs
+                     if name in ag.tensors and not ag.tensors[name].is_constant)
+    death = last_reads(ag)
 
     # A reshape that moves no byte shares its input's allocation, so the two
     # are one lifetime: the storage has to survive until the last of them is

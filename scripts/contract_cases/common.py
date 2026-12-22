@@ -12,6 +12,8 @@ import onnx
 from numpy.typing import NDArray
 from onnx import TensorProto, helper, numpy_helper
 
+from tigris.analysis.partition_spatial import solve_tile_plan
+from tigris.analysis.planner import Planner, _Unit
 from tigris.frontends.tflite import STATE_KEY
 
 
@@ -36,7 +38,9 @@ class ContractCase:
     expect_line_buffered: bool = False
     expect_2d: bool = False
     recompute_metric: bool = False
-    force_one_op_stages: bool = False
+    # The stages and chains the plan runs, one text per graph as lay_out takes it, where the
+    # case is about a plan the planner need not choose. Empty: the planner's own.
+    units: tuple[str, ...] = ()
     # Evaluate the reference operator by operator. ONNX Runtime's graph
     # optimizer can replace a quantized graph with a fused integer kernel
     # whose result depends on the host CPU.
@@ -61,6 +65,37 @@ class ContractCase:
     # calls none.
     expect_vendor: Mapping[str, frozenset[str]] = field(default_factory=dict)
     expect_no_vendor: tuple[str, ...] = ()
+
+
+def lay_out(ag, budget: int, *units: str):
+    """Plan a loaded graph as the given units instead of the planner's own: one text for the
+    graph, then one for each graph its control flow runs, where an empty or missing one keeps
+    the planner's.
+
+    "0-2 3+4" is a stage of the operators 0 to 2, then a chain of two stages. A chain whose
+    stages cannot stream or do not fit runs as stages, and a stage above the budget is tiled."""
+    planner = Planner(ag, 1 << 30)
+    solution = planner.solve(budget)
+    for text, planned, own in zip(units, (planner, *planner.subgraphs), (solution, *solution.subgraphs)):
+        if text:
+            own.units = [unit for part in text.split() for unit in _units(planned, budget, part)]
+    planner.apply(solution, budget)
+    return ag
+
+
+def _units(planner: Planner, budget: int, text: str) -> list[_Unit]:
+    spans = tuple((int(first), int(last or first)) for first, _, last in
+                  (span.partition("-") for span in text.split("+")))
+    if len(spans) > 1 and all(planner.streams(*span) for span in spans):
+        if rows := planner.tiles(spans).largest(budget):
+            return [_Unit(spans[-1][1], spans, 0, chain_rows=rows)]
+    units = []
+    for first, last in spans:
+        peak = next(peak for peak, unit in planner.whole(first) if unit.end == last)
+        tiles = solve_tile_plan(planner.ag, planner.stage(first, last), budget) if peak > budget else None
+        units.append(_Unit(last, ((first, last),), 0, tile_plan=tiles,
+                           missed=tiles is not None and not tiles.tileable))
+    return units
 
 
 def _model(

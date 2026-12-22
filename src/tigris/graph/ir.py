@@ -167,7 +167,7 @@ class TilePlan:
     receptive_field: int = 1
     original_height: int = 0
     tiled_peak_bytes: int = 0
-    overhead_bytes: int = 0
+    overhead_bytes: int = 0         # input bytes the tiles read more than once
     # (name, op_type) of each operator that keeps the stage from tiling.
     untileable_ops: list[tuple[str, str]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -218,11 +218,11 @@ class Stage:
     warnings: list[str] = field(default_factory=list)
     tile_plan: TilePlan | None = None
 
-    # Chain fields - set by detect_chains() in partition_spatial
+    # Chain fields
     chain_id: int = 0xFFFF   # stage index of chain head, or 0xFFFF = standalone
     chain_len: int = 0       # number of stages in chain (0 = not in chain)
     chain_tile_h: int = 0    # output tile height for last stage (set on head only)
-    line_buffered: bool = False  # chain recomputes (set on head only, by detect_and_solve_chains)
+    line_buffered: bool = False  # chain recomputes (set on head only)
 
 
 @dataclass(frozen=True)

@@ -7,7 +7,7 @@ import numpy as np
 
 from tigris import SCHEMA_VERSION_TILE_AXIS, TILE_AXIS_HEIGHT_OR_LENGTH
 from tigris.analysis.memory import align_up
-from tigris.analysis.lifetime import compute_lifetimes, pure_reinterpretations
+from tigris.analysis.lifetime import compute_lifetimes, last_reads, pure_reinterpretations
 from tigris.analysis.partition_spatial import (
     _ag_weight_shapes,
     _back_propagate_tile_heights,
@@ -844,12 +844,12 @@ def _constant_operand_reasons(ag: AnalyzedGraph, op: OpNode) -> list[str]:
     return reasons
 
 
-def _runs_whole(ag: AnalyzedGraph, stage: Stage, fast_total: int) -> bool:
+def runs_whole(ag: AnalyzedGraph, stage: Stage, fast_total: int) -> bool:
     """Whether the runtime executes this stage in one pass rather than in tiles.
 
     A stage reaches the tiled path only when it carries a usable tile plan and
-    its own boundary tensors do not fit the fast pool together, which is the
-    test the executor makes before it picks a path.
+    its own boundary tensors do not fit together in the fast memory it may
+    use: the pool, or the plan's tiled peak when that is smaller.
     """
     if stage.chain_len >= 2:
         return False
@@ -857,10 +857,8 @@ def _runs_whole(ag: AnalyzedGraph, stage: Stage, fast_total: int) -> bool:
     if plan is None or not plan.tileable:
         return True
     names = dict.fromkeys([*stage.input_tensors, *stage.output_tensors])
-    total_io = sum(
-        ag.tensors[n].size_bytes for n in names if n in ag.tensors
-    )
-    return total_io <= fast_total
+    total_io = sum(align_up(ag.tensors[n].size_bytes) for n in names if n in ag.tensors)
+    return total_io <= min(plan.tiled_peak_bytes or fast_total, fast_total)
 
 
 def io_in_fast(ag: AnalyzedGraph) -> bool:
@@ -970,8 +968,8 @@ def untiled_stage_spill(
     return spilled
 
 
-def row_band_aliases(ag: AnalyzedGraph, fast_total: int) -> dict[str, str]:
-    """Stage outputs the runtime writes over their own input, output -> input.
+def written_in_place(ag: AnalyzedGraph, stage: Stage, fast_total: int) -> tuple[str, str] | None:
+    """The (output, input) of a stage the runtime writes over its own input.
 
     A row-banded stage gathers a band out of its input before any op runs and
     scatters the result back to the same rows, so one buffer can carry both
@@ -989,37 +987,30 @@ def row_band_aliases(ag: AnalyzedGraph, fast_total: int) -> dict[str, str]:
     a stage down the banded path at all. Claiming an alias the runtime does
     not make would under-size the pool.
     """
-    last_reader: dict[str, int] = {}
-    for stage in ag.stages:
-        for name in stage.input_tensors:
-            last_reader[name] = stage.stage_id
-    pinned = set(ag.model_inputs) | set(ag.model_outputs)
+    plan = stage.tile_plan
+    if (len(stage.input_tensors) != 1 or len(stage.output_tensors) != 1
+            or plan is None or not plan.tileable or plan.axis != TILE_AXIS_HEIGHT_OR_LENGTH):
+        return None
+    src, dst = stage.input_tensors[0], stage.output_tensors[0]
+    if src in ag.model_inputs or src in ag.model_outputs:
+        return None
+    in_info, out_info = ag.tensors.get(src), ag.tensors.get(dst)
+    if (in_info is None or out_info is None or in_info.size_bytes != out_info.size_bytes
+            or _row_view(in_info) != _row_view(out_info)):
+        return None
+    if not _stage_is_row_tiled(ag, stage, [ag.ops[i] for i in stage.op_indices]):
+        return None
+    # Chain members carry no tile plan, so only runs_whole's total-I/O rule decides.
+    if runs_whole(ag, stage, fast_total):
+        return None
+    if any(src in op.inputs for op in ag.ops[stage.op_indices[-1] + 1:]):
+        return None
+    return dst, src
 
-    aliases: dict[str, str] = {}
-    for stage in ag.stages:
-        if len(stage.input_tensors) != 1 or len(stage.output_tensors) != 1:
-            continue
-        src, dst = stage.input_tensors[0], stage.output_tensors[0]
-        if src in pinned or last_reader.get(src) != stage.stage_id:
-            continue
-        plan = stage.tile_plan
-        if plan is None or not plan.tileable or plan.axis != TILE_AXIS_HEIGHT_OR_LENGTH:
-            continue
-        stage_ops = [ag.ops[i] for i in stage.op_indices]
-        if not _stage_is_row_tiled(ag, stage, stage_ops):
-            continue
-        in_info, out_info = ag.tensors.get(src), ag.tensors.get(dst)
-        if in_info is None or out_info is None:
-            continue
-        if in_info.size_bytes != out_info.size_bytes:
-            continue
-        if _row_view(in_info) != _row_view(out_info):
-            continue
-        # Chain members carry no tile plan, so only _runs_whole's total-I/O rule decides.
-        if _runs_whole(ag, stage, fast_total):
-            continue
-        aliases[dst] = src
-    return aliases
+
+def row_band_aliases(ag: AnalyzedGraph, fast_total: int) -> dict[str, str]:
+    """Stage outputs the runtime writes over their own input, output -> input."""
+    return dict(filter(None, (written_in_place(ag, stage, fast_total) for stage in ag.stages)))
 
 
 def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage:
@@ -1041,11 +1032,10 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
 
     For a group G, let its op-step interval be [first, last] = [min, max] of
     the op indices of its stages. A boundary tensor is slow-resident during G
-    iff its lifetime interval overlaps that interval: birth_step <= last and
-    death_step >= first. The group's residency is the sum of those tensors'
-    sizes, plus the spill of a stage that runs whole and the peak of any
-    subgraph it runs; the peak is the max over groups, and a group overflows
-    when its sum exceeds slow_budget.
+    iff the steps from its birth to its last read overlap that interval. The
+    group's residency is the sum of those tensors' sizes, plus the spill of a
+    stage that runs whole and the peak of any subgraph it runs; the peak is the
+    max over groups, and a group overflows when its sum exceeds slow_budget.
 
     Interval overlap counts a stage's own inputs AND outputs concurrently
     (both always overlap G) as well as a long-lived skip that spans G (its
@@ -1066,6 +1056,7 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
         return SlowMemoryUsage(peak, slow_budget,
                                (0,) if slow_budget > 0 and peak > slow_budget else ())
     ag = compute_lifetimes(ag)
+    last_read = last_reads(ag)
     aligned = align_up
 
     # Stages execute one group at a time: a chain runs as a unit, everything
@@ -1110,23 +1101,16 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
         a, b = ag.lifetimes[src], ag.lifetimes[dst]
         buffers.append((
             min(a.birth_step, b.birth_step),
-            max(a.death_step, b.death_step),
-            aligned(max(a.size_bytes, b.size_bytes)),
+            max(last_read[src], last_read[dst]),
+            aligned(ag.tensors[dst].size_bytes),
         ))
         merged.add(dst)
         merged.add(src)
-    # A pure reinterpretation shares its source's buffer in the fast pool, so
-    # its lifetime carries no bytes. When it and its source both cross the
-    # stage boundary, the runtime spills each to a slow buffer of its own.
-    reinterpreted = pure_reinterpretations(ag)
+    # A reshape's two tensors share a buffer in the fast pool only: each one that
+    # crosses a stage boundary has a slow buffer until its own last read.
     for n in slow_names:
-        if n not in ag.lifetimes or n in merged:
-            continue
-        lt = ag.lifetimes[n]
-        size = lt.size_bytes
-        if n in reinterpreted and reinterpreted[n] in slow_names and n in ag.tensors:
-            size = ag.tensors[n].size_bytes
-        buffers.append((lt.birth_step, lt.death_step, aligned(size)))
+        if n in ag.lifetimes and n not in merged:
+            buffers.append((ag.lifetimes[n].birth_step, last_read[n], aligned(ag.tensors[n].size_bytes)))
     # The caller places every model input and the runtime every variable in
     # slow memory before the first stage, read or not. One no stage reads is
     # released after the first group of stages. A control-flow body's inputs
@@ -1152,7 +1136,8 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
         if not steps:
             continue
         group_peak = interval_bytes(min(steps), max(steps))
-        if len(group) == 1 and _runs_whole(ag, group[0], fast_total):
+        control = any(ag.ops[i].op_type in CONTROL_FLOW for i in steps)
+        if len(group) == 1 and not control and runs_whole(ag, group[0], fast_total):
             group_peak += untiled_stage_spill(ag, group[0], fast_total)
         # A control-flow stage holds its own tensors while the subgraph it
         # runs holds its peak beside them.

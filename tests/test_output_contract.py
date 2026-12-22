@@ -5,14 +5,10 @@ import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper
 
-from tigris.analysis.lifetime import compute_lifetimes
-from tigris.analysis.memory import compute_memory_timeline
-from tigris.analysis.partition_spatial import partition_spatial
-from tigris.analysis.partition_temporal import partition_temporal
 from tigris.emitters.binary.reader import read_binary_plan
 from tigris.emitters.binary.writer import emit_binary_bytes
-from tigris.loaders import load_model
 from tigris.loaders.onnx.loader import load_model as load_raw_model
+from tigris.pipeline import plan_model
 
 from conftest import save_onnx
 
@@ -58,11 +54,7 @@ def test_trailing_transpose_is_observable_and_preserved(trailing_transpose_path)
     assert raw_graph.tensors["output"].shape == expected.shape
     assert raw_graph.ops[-1].op_type == "Transpose"
 
-    graph = load_model(trailing_transpose_path)
-    graph = compute_lifetimes(graph)
-    graph = compute_memory_timeline(graph)
-    graph = partition_temporal(graph, 4096)
-    graph = partition_spatial(graph)
+    graph = plan_model(trailing_transpose_path, (4096,))
     plan = read_binary_plan(emit_binary_bytes(graph))
 
     output_idx = plan["model_outputs"][0]
@@ -86,11 +78,7 @@ def test_terminal_rank4_transpose_remaps_internal_layout(tmp_path):
                                        name="output_transpose", perm=[0, 3, 1, 2])], [model_input],
                      [model_output], ir_version=8)
 
-    compiled = load_model(path)
-    compiled = compute_lifetimes(compiled)
-    compiled = compute_memory_timeline(compiled)
-    compiled = partition_temporal(compiled, 4096)
-    compiled = partition_spatial(compiled)
+    compiled = plan_model(path, (4096,))
     plan = read_binary_plan(emit_binary_bytes(compiled))
 
     output_idx = plan["model_outputs"][0]

@@ -489,7 +489,7 @@ def _qdq_conv_hard_sigmoid_case(*, clamped: bool) -> ContractCase:
     )
     return ContractCase(label, model, copy.deepcopy(model), {"input": data},
                         ("Conv", "HardSigmoid") if clamped else ("Conv",),
-                        mem_budget="512", expect_tiled=True, reference_unoptimized=True,
+                        mem_budget="512", units=("0+1",) if clamped else (), expect_tiled=True, reference_unoptimized=True,
                         # The kept clamp streams with the Conv as a line-buffered chain.
                         expect_chain=clamped, expect_line_buffered=clamped)
 
@@ -652,6 +652,7 @@ def _qdq_float_section_case(kind: str, terminal: bool, *, tiled: bool = False) -
         f"qdq_{kind}_{'terminal' if terminal else 'inner'}_float_section{'_tiled' if tiled else ''}",
         model, model, {"input": values}, operators,
         mem_budget="512" if tiled else "128K", slow_budget="8M",
+        units=("0+1 2" if terminal else "0+1 2 3+4",) if tiled else (),
         expect_tiled=tiled, expect_chain=tiled, expect_line_buffered=tiled, reference_unoptimized=True,
     )
 

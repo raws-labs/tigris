@@ -578,9 +578,9 @@ def test_leading_band_requires_one_block_before_its_axis(source, target):
 
 @pytest.mark.parametrize("combined", [False, True])
 def test_leading_bands_do_not_extend_chains_or_combined_stages(combined):
-    from tigris.analysis.partition_spatial import _assign_tile_plans, _is_stage_tileable
+    from tigris.analysis.partition_spatial import _is_stage_tileable, solve_tile_plan
     from tigris.emitters.binary.defs import TILE_BAND_KIND_LEADING
-    from tigris.graph.ir import Layout, MemoryBudget, Stage
+    from tigris.graph.ir import Layout, Stage
 
     tensors = {n: TensorInfo(n, shape, dtype=1, layout=Layout.LINEAR)
                for n, shape in (("x", (37, 1, 4)), ("y", (37, 1, 1)), ("z", (37, 1, 1)))}
@@ -588,13 +588,12 @@ def test_leading_bands_do_not_extend_chains_or_combined_stages(combined):
     if combined:
         ops.append(OpNode("relu", "Relu", ["y"], ["z"]))
     stage = Stage(0, list(range(len(ops))), ["x"], ["z" if combined else "y"], peak_bytes=1024)
-    graph = AnalyzedGraph(tensors=tensors, ops=ops, stages=[stage], budget=MemoryBudget(fast=256))
-    _assign_tile_plans(graph)
+    graph = AnalyzedGraph(tensors=tensors, ops=ops, stages=[stage])
+    tile_plan = solve_tile_plan(graph, stage, 256)
     if combined:
-        assert stage.tile_plan is not None and not stage.tile_plan.tileable
+        assert not tile_plan.tileable
     else:
-        # Chains are detected after tile plans, from stages detect_chains finds tileable only.
-        assert stage.tile_plan.tileable and stage.tile_plan.band_kind == TILE_BAND_KIND_LEADING
+        assert tile_plan.tileable and tile_plan.band_kind == TILE_BAND_KIND_LEADING
         assert not _is_stage_tileable(graph, stage)
 
 
@@ -631,7 +630,7 @@ def test_a_strided_stripe_states_the_output_band_it_runs(strided_conv_path):
     tp = stage.tile_plan
     assert (tp.tile_height, tp.num_tiles, tp.original_height, tp.halo) == (2, 8, 16, 2)
     # Five input rows of 128 bytes and two output rows of 256; seven boundaries read the halo again.
-    assert (tp.tiled_peak_bytes, tp.overhead_bytes) == (1152, 7 * 256)
+    assert (tp.tiled_peak_bytes, tp.overhead_bytes) == (1152, 7 * 128)
     (record,) = read_binary_plan(emit_binary_bytes(ag))["tile_plans"]
     assert (record["input_band_extent"], record["output_band_extent"]) == (0, 2)
     assert (record["tile_extent"], record["num_tiles"], record["original_extent"],
