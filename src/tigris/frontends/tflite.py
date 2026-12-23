@@ -16,12 +16,12 @@ from onnx import TensorProto, helper
 from tigris.frontends.flatbuffer import Table, flexbuffer_map
 from tigris.frontends.qdq import GraphBuilder, quantize_int8, same_padding
 from tigris.frontends.tflite_schema import (
-    BUILTIN_OPERATORS, B_DATA, B_OFFSET, B_SIZE, MODEL_BUFFERS, MODEL_DESCRIPTION, MODEL_OPCODES,
+    BUILTIN_OPERATORS, B_DATA, MODEL_BUFFERS, MODEL_DESCRIPTION, MODEL_OPCODES,
     MODEL_SUBGRAPHS, MODEL_VERSION, OC_CODE, OC_CUSTOM, OC_DEPRECATED_CODE, OC_VERSION,
     OP_CUSTOM_OPTIONS, OP_INPUTS, OP_OPCODE, OP_OPTIONS, OP_OUTPUTS, Q_DIMENSION, Q_MAX, Q_MIN,
     Q_SCALE, Q_ZERO_POINT, SAME, SG_INPUTS, SG_NAME, SG_OPERATORS, SG_OUTPUTS, SG_TENSORS,
     TENSOR_TYPES, T_BUFFER, T_NAME, T_QUANT, T_SHAPE, T_TYPE, T_VARIABLE, VALID, WINDOWED,
-    is_tflite,
+    is_tflite, outside_bytes,
 )
 
 # Metadata stating that every model input and output of rank 3 or more is held
@@ -72,13 +72,8 @@ class _Model:
         if not 0 <= index < len(self.buffers):
             return b""
         entry = self.buffers[index]
-        offset = entry.scalar(B_OFFSET, "Q")
-        if offset > 1:
-            size = entry.scalar(B_SIZE, "Q")
-            if offset + size > len(self.data):
-                raise ValueError(f"buffer {index} runs past the file")
-            return self.data[offset:offset + size]
-        return entry.bytes(B_DATA)
+        outside = outside_bytes(self.data, entry, index)
+        return entry.bytes(B_DATA) if outside is None else outside
 
 
 class _Tensor:

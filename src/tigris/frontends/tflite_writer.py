@@ -2,9 +2,10 @@
 
 `read` takes every field of the TFLite schema it knows and refuses a file that
 sets any other, so `write` never drops part of a model. `write` serializes the
-records with the FlatBuffers builder. An operator options table that holds only
-scalars is copied field by field from the source file; the few option tables
-that hold vectors or strings are read into values and rebuilt.
+records with the FlatBuffers builder, every buffer inside the FlatBuffer. An
+operator options table that holds only scalars is copied field by field from
+the source file; the few option tables that hold vectors or strings are read
+into values and rebuilt.
 """
 
 import struct
@@ -15,7 +16,7 @@ import numpy as np
 
 from tigris.frontends.flatbuffer import Table
 from tigris.frontends.tflite_schema import (
-    B_DATA, B_OFFSET, B_SIZE, MAGIC, MAP_NAME, MAP_TENSOR, META_BUFFER, META_NAME, MODEL_BUFFERS,
+    B_DATA, MAGIC, MAP_NAME, MAP_TENSOR, META_BUFFER, META_NAME, MODEL_BUFFERS,
     MODEL_DESCRIPTION, MODEL_METADATA, MODEL_METADATA_BUFFER, MODEL_OPCODES, MODEL_SIGNATURES,
     MODEL_SUBGRAPHS, MODEL_VERSION, OC_CODE, OC_CUSTOM, OC_DEPRECATED_CODE, OC_VERSION,
     OP_CUSTOM_FORMAT, OP_CUSTOM_OPTIONS, OP_DEBUG, OP_INPUTS, OP_INTERMEDIATES, OP_MUTATING,
@@ -23,7 +24,7 @@ from tigris.frontends.tflite_schema import (
     Q_DETAILS_TYPE, Q_DIMENSION, Q_MAX, Q_MIN, Q_SCALE, Q_ZERO_POINT, SG_DEBUG, SG_INPUTS, SG_NAME,
     SG_OPERATORS, SG_OUTPUTS, SG_TENSORS, SIG_INPUTS, SIG_KEY, SIG_OUTPUTS, SIG_SUBGRAPH, SIG_TAG,
     T_BUFFER, T_HAS_RANK, T_NAME, T_QUANT, T_SHAPE, T_SHAPE_SIGNATURE, T_TYPE, T_VARIABLE,
-    is_tflite,
+    is_tflite, outside_bytes,
 )
 
 # The slots each table of the schema has that this module reads and writes.
@@ -271,15 +272,18 @@ def read(data: bytes) -> Model:
             name=_string(table, sg_fields, SG_NAME),
             debug_metadata_index=table.scalar(SG_DEBUG, "i") if SG_DEBUG in sg_fields else None))
     buffers = []
-    for table in root.tables(MODEL_BUFFERS):
+    for index, table in enumerate(root.tables(MODEL_BUFFERS)):
         buffer_fields = _check_fields(table, "buffer")
-        if table.scalar(B_OFFSET, "Q") > 1 or table.scalar(B_SIZE, "Q"):
-            raise ValueError("buffers stored outside the FlatBuffer are not supported")
-        buffers.append(table.bytes(B_DATA) if B_DATA in buffer_fields else None)
+        outside = outside_bytes(data, table, index)
+        buffers.append(table.bytes(B_DATA) if outside is None and B_DATA in buffer_fields
+                       else outside)
     metadata = [] if MODEL_METADATA in present else None
     for table in root.tables(MODEL_METADATA):
         meta_fields = _check_fields(table, "metadata")
-        metadata.append((_string(table, meta_fields, META_NAME), table.scalar(META_BUFFER, "I")))
+        name = _string(table, meta_fields, META_NAME)
+        # States that the buffers lie outside the FlatBuffer; the records hold them.
+        if name != b"buffer_location":
+            metadata.append((name, table.scalar(META_BUFFER, "I")))
     signatures = [] if MODEL_SIGNATURES in present else None
     for table in root.tables(MODEL_SIGNATURES):
         sig_fields = _check_fields(table, "signature")
@@ -293,6 +297,15 @@ def read(data: bytes) -> Model:
         buffers=buffers, description=_string(root, present, MODEL_DESCRIPTION),
         metadata_buffer=_vector(root, present, MODEL_METADATA_BUFFER, "i"),
         metadata=metadata, signatures=signatures)
+
+
+def inline(data: bytes) -> bytes:
+    """The model in `data` with every buffer inside the FlatBuffer, where TFLite
+    Micro reads it: `data` itself when it stores none outside."""
+    buffers = Table.root(data).tables(MODEL_BUFFERS)
+    if all(outside_bytes(data, table, index) is None for index, table in enumerate(buffers)):
+        return data
+    return write(read(data))
 
 
 class _Writer:

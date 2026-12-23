@@ -350,6 +350,7 @@ def export(model: str, output: str | None, target: str, cpu: str | None,
 def _export_tflite(path: Path, data: bytes, output: str | None, target: str, require_gain: bool,
                    json_path: str | None) -> int:
     from tigris.frontends.tflite_export import export as export_model
+    from tigris.frontends.tflite_writer import inline
 
     result = export_model(data, target)
     count = f"   {result.operators_before} operators" if result.operators_before else ""
@@ -360,8 +361,11 @@ def _export_tflite(path: Path, data: bytes, output: str | None, target: str, req
                             **export_report(result)})
     out = Path(output) if output else path.with_name(path.stem + "_export.tflite")
     if result.data is None:
-        write_file(out, data)
-        text.echo(f"{result.reason}; {out} is an unchanged copy")
+        copy = inline(data)
+        write_file(out, copy)
+        text.echo(f"{result.reason}; {out} is " + (
+            "an unchanged copy" if copy is data else
+            "a copy with its weights inside the FlatBuffer"))
         return LIMIT_NOT_MET if require_gain else 0
     done = []
     if result.region is not None:
