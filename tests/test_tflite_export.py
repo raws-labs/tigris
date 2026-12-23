@@ -359,10 +359,12 @@ def test_a_constant_that_varies_over_rows_keeps_its_operator_out_of_a_region(kin
 
 def test_metadata_that_may_hold_tensor_indices_is_not_exported():
     model = tw.read(_inverted_residual())
-    model.buffers += [b"1.14.0\0", b"\0" * 16]
-    model.metadata = [(b"min_runtime_version", len(model.buffers) - 2),
-                      (b"CONVERSION_METADATA", len(model.buffers) - 1)]
-    assert export(tw.write(model)).data is not None
+    kept = {b"min_runtime_version": b"1.14.0\0", b"CONVERSION_METADATA": b"\0" * 16,
+            b"keep_stablehlo_constant": b"true"}
+    model.metadata = [(name, len(model.buffers) + i) for i, name in enumerate(kept)]
+    model.buffers += kept.values()
+    written = tw.read(export(tw.write(model)).data)
+    assert {name: written.buffers[buffer] for name, buffer in written.metadata} == kept
     model.buffers.append(np.array([1, 0, 1, -1], np.int32).tobytes())
     model.metadata.append((b"OfflineMemoryAllocation", len(model.buffers) - 1))
     result = export(tw.write(model))
