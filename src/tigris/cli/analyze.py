@@ -228,14 +228,14 @@ def _refusal(ag, gate, measured: bytes = b""):
     return None
 
 
-def _lz4_compiles(model: str, mem: tuple[str, ...], input_shape) -> bool:
+def _lz4_compiles(model: str, mem: tuple[str, ...], input_shape, int8_io: bool) -> bool:
     """Whether compile -c lz4 writes a plan at these budgets: the fast arena
     also holds each stage's decompressed weights, which can leave too little."""
     from tigris.analysis.validation import plan_gate
 
     try:
         graph = _planned(model, mem, compress="lz4", input_shapes=input_shape,
-                         report_bindings=False)
+                         report_bindings=False, int8_io=int8_io)
     except click.ClickException:
         return False
     return plan_gate(graph).passes
@@ -384,7 +384,7 @@ def summary(model: str, ag, findings, budget: int, tflm_arena: int | None,
                                    f"overhead {fmt_bytes(f.plan_overhead_bytes)}")])
             if lz4_tried and 0 < f.lz4_plan_size_bytes < f.plan_size_bytes * 95 // 100:
                 flash.append(["with -c lz4", fmt_bytes(f.lz4_plan_size_bytes), text.dim("estimate")])
-            if f.is_float32 and not f.is_quantized:
+            if f.is_float32 and not f.is_quantized and f.int8_plan_size_bytes:
                 flash.append(["as int8", fmt_bytes(f.int8_plan_size_bytes), text.dim("estimate")])
             if ag.budget.flash > 0:
                 over = f.plan_size_bytes - ag.budget.flash
@@ -548,7 +548,7 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
     plan_mem = mem or ((str(ag.mem_budget),) if ag.mem_budget else ())
     if findings.lz4_plan_size_bytes and not (
             supported and not findings.blocking_stages
-            and _lz4_compiles(model, plan_mem, input_shape)):
+            and _lz4_compiles(model, plan_mem, input_shape, int8_io)):
         findings.lz4_plan_size_bytes = 0
     from tigris.cli.trace import traffic as measure_traffic
     traffic = measure_traffic(ag) if supported and not unwritable else None

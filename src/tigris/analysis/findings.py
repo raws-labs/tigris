@@ -73,8 +73,8 @@ class Findings:
     slow_overflow_stages: list[int] = field(default_factory=list)
     slow_fits: bool = True
 
-    # The gate compile applies, and the plan as compile writes it without
-    # compression or XIP; empty when there is no plan to measure.
+    # The gate compile applies, and the plan as compile writes it; empty when
+    # there is no plan to measure.
     gate: PlanGate | None = None
     plan: bytes = field(default=b"", repr=False)
 
@@ -128,20 +128,22 @@ def _compressed_weight_block_count(ag: AnalyzedGraph) -> int | None:
         return None
 
 
-def _measure_plan(ag: AnalyzedGraph, names: bool) -> bytes:
+def _measure_plan(ag: AnalyzedGraph, **options) -> bytes:
     """The serialized plan, from the writer itself; empty when the plan does
     not serialize (an unsupported operator or dtype)."""
     from tigris.emitters.binary.writer import emit_binary_bytes
 
     try:
-        return emit_binary_bytes(ag, names=names)
+        return emit_binary_bytes(ag, **options)
     except ValueError:
         return b""
 
 
-def compute_findings(ag: AnalyzedGraph, names: bool = False) -> Findings:
+def compute_findings(ag: AnalyzedGraph, *, compress: str | None = None, xip: bool = False,
+                     names: bool = False) -> Findings:
     """Analyze the graph and produce structured findings. The plan is sized as
-    compile writes it, with `names` as --keep-names."""
+    compile writes it, with `names` as --keep-names; the int8 and LZ4 sizes
+    are estimated from an uncompressed one."""
     f = Findings()
     peak = ag.peak_memory_bytes
     budget = ag.mem_budget
@@ -230,14 +232,18 @@ def compute_findings(ag: AnalyzedGraph, names: bool = False) -> Findings:
     sizes, int8_sizes, lz4_weight_bytes = _weight_sizes(whole)
     f.total_weight_bytes = sum(sizes)
     current_blob = _aligned_weight_blob_size(sizes, PLAN_SECTION_ALIGNMENT)
-    plan = f.plan = _measure_plan(ag, names)
+    plan = f.plan = _measure_plan(ag, compress=compress, xip=xip, names=names)
     f.plan_size_bytes = len(plan)
     if plan:
         from tigris.inspection import _plan, _plan_requirements
 
-        f.build_limits = [limit for limit in _plan_requirements(_plan(plan))["build_limits"]
+        written = _plan(plan)
+        f.build_limits = [limit for limit in _plan_requirements(written)["build_limits"]
                           if limit["needed"] > limit["default"]]
+        if compress:
+            f.total_weight_bytes = sum(block["compressed_size"] for block in written["weight_blocks"])
         f.plan_overhead_bytes = f.plan_size_bytes - f.total_weight_bytes
+    if plan and not compress:
         f.int8_plan_size_bytes = f.plan_size_bytes - current_blob + _aligned_weight_blob_size(
             int8_sizes, PLAN_SECTION_ALIGNMENT)
         blocks = _compressed_weight_block_count(whole) if lz4_weight_bytes > 0 else None
