@@ -1271,7 +1271,7 @@ def describe(data: bytes) -> dict:
 
     constants = [t for t in tensors if _is_constant(t)]
     facts = {
-        "name": name or model.description,
+        "name": name,
         "tflite_version": model.version,
         "description": model.description,
         "subgraphs": len(graphs),

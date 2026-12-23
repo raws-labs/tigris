@@ -68,6 +68,8 @@ _HOST_TYPES = {19: "INT2", 20: "UINT4", 21: "FLOAT8_E4M3FN", 22: "FLOAT8_E5M2"}
 _HOST_CALLS = {"IF": 2, "WHILE": 2, "CALL_ONCE": 1}
 # Metadata that holds no tensor index, so it stays valid when tensors are renumbered.
 _METADATA = (b"min_runtime_version", b"CONVERSION_METADATA", b"keep_stablehlo_constant")
+# Follows the original text in the description of a rewritten model.
+DESCRIPTION = b"Rewritten by TiGrIS to run in less RAM (https://tigris-ml.dev)"
 
 def input_rows(out_start: int, out_end: int, stride: int, kernel: int, pad_top: int,
                in_rows: int) -> tuple[int, int, int, int]:
@@ -871,6 +873,9 @@ def export(data: bytes, target: str = DEFAULT_TARGET) -> Export:
         return result
     head, growth, candidate, region, bands, folded, macs = best
     candidate = _prune(candidate)
+    if DESCRIPTION not in (candidate.description or b""):
+        candidate = replace(candidate, description=b" ".join(
+            text for text in (candidate.description, DESCRIPTION) if text))
     written = tw.write(candidate)
     check = tw.read(written)
     if arena(check) != head or persistent(check, abi) - tail != growth:
