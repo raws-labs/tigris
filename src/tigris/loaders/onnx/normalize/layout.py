@@ -4,6 +4,8 @@ from dataclasses import replace
 
 import numpy as np
 
+from tigris.analysis.lifetime import _same_quantization
+from tigris.analysis.partition_spatial import _transpose_band_groups
 from tigris.graph.ir import (
     AnalyzedGraph,
     Layout,
@@ -11,6 +13,7 @@ from tigris.graph.ir import (
     TensorInfo,
     serialized_axis_map,
     serialized_shape,
+    serialized_transpose_perm,
 )
 from tigris.loaders.onnx.normalize.common import _fresh_name, _Uses
 from tigris.loaders.onnx.normalize.movement import _MOVEMENT_OPS
@@ -523,6 +526,66 @@ def _relabel_shape_ops_to_reshape(ag: AnalyzedGraph) -> AnalyzedGraph:
         op.inputs = op.inputs[:1]
         op.attrs.pop("axes", None)
     return ag
+
+
+def _compose_transposes(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Run a Transpose of a Transpose's result as one, or as none.
+
+    A model that states channels-last steps of its own next to the conversions
+    ``_assign_tensor_layouts`` inserts holds pairs that often undo each other.
+    What moves no stored element is dropped where both sides are the same
+    tensor, and becomes a Reshape, which shares its input's buffer, where only
+    the shape differs.
+    """
+    uses = _Uses(ag)
+    made: dict[str, OpNode] = {}
+    same: dict[str, str] = {}
+    kept: list[OpNode] = []
+    for op in ag.ops:
+        op.inputs = [same.get(name, name) for name in op.inputs]
+        kept.append(op)
+        if op.op_type != "Transpose":
+            continue
+        source, target = ag.tensors[op.inputs[0]], ag.tensors[op.outputs[0]]
+        perm = [int(axis) for axis in op.attrs["perm"]]
+        first = made.get(source.name)
+        if first is not None:
+            origin = ag.tensors[first.inputs[0]]
+            both = [int(first.attrs["perm"][axis]) for axis in perm]
+            # With another reader the first Transpose stays, and composing saves
+            # nothing. An order that swaps no two groups of axes has no band.
+            if _same_quantization(origin, source) and (
+                    _is_same_tensor(origin, target, both) or uses.reads[source.name] == 1 and (
+                        _moves_nothing(origin, target, both) or _transpose_band_groups(
+                            serialized_transpose_perm(both, origin.layout, target.layout)))):
+                op.inputs[0], source, perm = origin.name, origin, both
+                op.attrs["perm"] = both
+        if _is_same_tensor(source, target, perm) and target.name not in ag.model_outputs:
+            same[target.name] = source.name
+            kept.pop()
+        elif (source.layout is target.layout is Layout.LINEAR and _same_quantization(source, target)
+                and _moves_nothing(source, target, perm)):
+            op.op_type = "Reshape"
+            del op.attrs["perm"]
+        else:
+            made[target.name] = op
+    ag.ops = kept
+    for name in same:
+        del ag.tensors[name]
+    return ag
+
+
+def _moves_nothing(source: TensorInfo, target: TensorInfo, perm: list[int]) -> bool:
+    """Whether a Transpose leaves every stored element where it was."""
+    stored = serialized_shape(source.shape, source.layout)
+    carried = [axis for axis in serialized_transpose_perm(perm, source.layout, target.layout)
+               if stored[axis] != 1]
+    return carried == sorted(carried)
+
+
+def _is_same_tensor(source: TensorInfo, target: TensorInfo, perm: list[int]) -> bool:
+    return (tuple(source.shape) == tuple(target.shape) and source.layout is target.layout
+            and _same_quantization(source, target) and _moves_nothing(source, target, perm))
 
 
 def _gather_one_index_to_split(ag: AnalyzedGraph) -> AnalyzedGraph:
