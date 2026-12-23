@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 
 import numpy as np
+import onnx
 
 from tigris.capabilities import effective_operators
 from tigris.frontends.qdq import quantize_int8
@@ -264,6 +265,7 @@ def _fold_qdq(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     has_qdq = any(op.op_type in _QDQ_TYPES for op in ag.ops)
     if not has_qdq:
         return ag
+    _refuse_unread_encodings(ag)
 
     uses = _Uses(ag)
     fold = _QdqFold(uses, *_float_sections(ag, uses, subgraph), subgraph)
@@ -283,6 +285,29 @@ def _fold_qdq(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
         ag.tensors.pop(name, None)
 
     return ag
+
+
+def _refuse_unread_encodings(ag: AnalyzedGraph) -> None:
+    """Refuse a QuantizeLinear or DequantizeLinear whose codes or scales the
+    fold would misread: it takes one scale, or one per channel, and clamps to int8.
+
+    A constant may also hold int32 codes, as a bias does, or 4-bit codes, which
+    int8 stores with their values unchanged.
+    """
+    codes = {onnx.TensorProto.INT8, onnx.TensorProto.UINT8}
+    constant_codes = codes | {onnx.TensorProto.INT4, onnx.TensorProto.UINT4, onnx.TensorProto.INT32}
+    for op in ag.ops:
+        if op.op_type not in _QDQ_TYPES:
+            continue
+        name = op.outputs[0] if op.op_type == "QuantizeLinear" else op.inputs[0]
+        block = int(op.attrs.get("block_size", 0))
+        if block:
+            raise ValueError(f"operator {op.name} has block_size {block}; "
+                             "TiGrIS ingests one scale per tensor or per channel")
+        if name in ag.tensors and ag.tensors[name].dtype not in (
+                constant_codes if name in ag.weight_data else codes):
+            dtype = onnx.TensorProto.DataType.Name(ag.tensors[name].dtype).lower()
+            raise ValueError(f"operator {op.name} has {dtype} codes; TiGrIS ingests int8 and uint8")
 
 
 def _float_sections(

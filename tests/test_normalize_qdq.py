@@ -1218,3 +1218,57 @@ def test_a_qoperator_graph_is_refused_before_the_fold(tmp_path):
 
     with pytest.raises(ValueError, match=r"^ONNX QOperator format \(QLinearMatMul\); "):
         load_model(path)
+
+
+def _qdq_graph(tmp_path, dtype, stated="zero point", block_size=0, constant=False):
+    """x -> QuantizeLinear -> DequantizeLinear -> y at opset 21, or with
+    ``constant`` a DequantizeLinear of a stored constant added to x."""
+    scale = np.full((2, 4), 0.01, np.float32) if block_size else np.float32(0.01)
+    attrs = {"axis": 0, "block_size": block_size} if block_size else {}
+    initializers = [numpy_helper.from_array(np.asarray(scale), "s")]
+    operands = ["s"]
+    if stated == "zero point":
+        initializers.append(helper.make_tensor("z", dtype, np.shape(scale), [0] * np.size(scale)))
+        operands.append("z")
+    if constant:
+        initializers.append(helper.make_tensor("c", dtype, [4, 4], [0, 1, 2, 3] * 4))
+        nodes = [helper.make_node("DequantizeLinear", ["c", *operands], ["d"], name="dequantize", **attrs),
+                 helper.make_node("Add", ["x", "d"], ["y"], name="add")]
+    else:
+        output = {} if stated == "zero point" else {"output_dtype": dtype}
+        nodes = [helper.make_node("QuantizeLinear", ["x", *operands], ["q"], name="quantize", **attrs, **output),
+                 helper.make_node("DequantizeLinear", ["q", *operands], ["d"], name="dequantize", **attrs),
+                 helper.make_node("Relu", ["d"], ["y"], name="relu")]
+    return save_onnx(tmp_path, "qdq", nodes, [_float("x", [4, 4])], [_float("y", [4, 4])],
+                     initializers, opset=21)
+
+
+@pytest.mark.parametrize("stated", ["zero point", "output_dtype"])
+@pytest.mark.parametrize("dtype", ["INT16", "UINT16", "INT4", "UINT4"])
+def test_activation_codes_other_than_8_bit_are_refused(tmp_path, dtype, stated):
+    """The fold clamps to int8, so any other code range would change the values."""
+    path = _qdq_graph(tmp_path, getattr(TensorProto, dtype), stated)
+    with pytest.raises(ValueError, match=f"^operator quantize has {dtype.lower()} codes; "):
+        load_model(path)
+
+
+@pytest.mark.parametrize("dtype", ["INT8", "UINT8"])
+def test_8_bit_activation_codes_are_read(tmp_path, dtype):
+    assert load_model(_qdq_graph(tmp_path, getattr(TensorProto, dtype))).is_quantized
+
+
+@pytest.mark.parametrize("dtype, refused", [("INT16", True), ("UINT16", True), ("INT4", False), ("INT8", False)])
+def test_constant_codes_wider_than_int8_are_refused(tmp_path, dtype, refused):
+    path = _qdq_graph(tmp_path, getattr(TensorProto, dtype), constant=True)
+    if refused:
+        with pytest.raises(ValueError, match=f"^operator dequantize has {dtype.lower()} codes; "):
+            load_model(path)
+    else:
+        load_model(path)
+
+
+@pytest.mark.parametrize("constant, operator", [(False, "quantize"), (True, "dequantize")])
+def test_blocked_scales_are_refused(tmp_path, constant, operator):
+    path = _qdq_graph(tmp_path, TensorProto.INT8, block_size=2, constant=constant)
+    with pytest.raises(ValueError, match=f"^operator {operator} has block_size 2; "):
+        load_model(path)
