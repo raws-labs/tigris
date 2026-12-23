@@ -25,15 +25,14 @@ def plan_to_write(ag, gate, measured: bytes = b"", *, compress: str | None = Non
     """The plan compile writes for a planned graph: the gate passes, the
     writer serializes the plan, it fits the flash budget, and the host
     runtime loads it. `measured` is the plan as findings serialized it with
-    `names`, used when there is no compression or XIP. Anything else raises
-    the NoPlan compile exits with."""
+    the same options. Anything else raises the NoPlan compile exits with."""
     from tigris.emitters.binary.writer import emit_binary_bytes
     from tigris.runtime import RuntimeError as HostRuntimeError, check_plan
 
     if not gate.passes:
         raise NoPlan("gate")
     # An empty measurement leaves the writer to give its error.
-    plan_data = measured if compress is None and not xip else b""
+    plan_data = measured
     if not plan_data:
         try:
             plan_data = emit_binary_bytes(ag, compress=compress, xip=xip, names=names)
@@ -85,7 +84,7 @@ def compile(model: str, mem: tuple[str, ...], output: str | None, flash: str | N
     # The same summary analyze prints: what was decided, and why not when it
     # was not. A plan is written only when everything holds.
     data = Path(model).read_bytes()
-    findings = compute_findings(ag, names=keep_names)
+    findings = compute_findings(ag, compress=compress_arg, xip=xip, names=keep_names)
     refusal = None
     try:
         plan_data = plan_to_write(ag, findings.gate, findings.plan, compress=compress_arg, xip=xip,

@@ -1,5 +1,6 @@
 """Fail-closed validation for deployment memory budgets."""
 
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from tigris import SCHEMA_VERSION
 from tigris.analysis.findings import compute_findings
 from tigris.analysis.validation import validate_memory_plan
 from tigris.cli import cli
+from tigris.emitters.binary.reader import read_binary_plan
 from tigris.emitters.binary.writer import emit_binary_bytes
 from tigris.analysis.memory import align_up
 from tigris.pipeline import plan_model
@@ -870,3 +872,30 @@ def test_a_plan_over_the_flash_budget_does_not_read_a_plain_fit(conv_relu_chain_
     assert _verdict(result.output).endswith(
         f"; the plan is {fmt_bytes(size)}, the flash budget is {fmt_bytes(size - 1)}")
     assert _json(path, "-m", "64K")["fast"]["plan_error"] is None
+
+
+@pytest.mark.parametrize("options", [[], ["-c", "lz4"], ["--xip"], ["-c", "lz4", "--keep-names"]],
+                         ids=["plain", "lz4", "xip", "lz4_names"])
+def test_the_flash_rows_are_of_the_plan_compile_writes(tmp_path, conv_relu_chain_path, options):
+    out = tmp_path / "m.tgrs"
+
+    def compiled(*flash):
+        result = CliRunner().invoke(cli, ["compile", str(conv_relu_chain_path), "-m", "64K", *options,
+                                          *flash, "-o", str(out)], env={"NO_COLOR": "1"})
+        rows = {name: rest for name, *rest in (re.split(r" {2,}", line.strip())
+                                               for line in result.output.splitlines())}
+        return result, rows
+
+    result, rows = compiled()
+    assert result.exit_code == 0, result.output
+    data = out.read_bytes()
+    plan = read_binary_plan(data)
+    weights = (sum(block["compressed_size"] for block in plan["weight_blocks"]) if "lz4" in options
+               else sum({weight["offset"]: weight["size_bytes"] for weight in plan["weights"]}.values()))
+    assert rows["plan"] == [fmt_bytes(len(data)),
+                            f"weights {fmt_bytes(weights)}, overhead {fmt_bytes(len(data) - weights)}"]
+
+    result, rows = compiled("-f", str(len(data)))
+    assert result.exit_code == 0 and rows["flash budget"][-1] == "fits", result.output
+    result, rows = compiled("-f", str(len(data) - 1))
+    assert result.exit_code == 1 and rows["flash budget"][-1] == "exceeds it by 1 B", result.output
