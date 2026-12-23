@@ -26,6 +26,18 @@ META_NAME, META_BUFFER = 0, 1
 SIG_INPUTS, SIG_OUTPUTS, SIG_KEY, SIG_TAG, SIG_SUBGRAPH = 0, 1, 2, 3, 4
 MAP_NAME, MAP_TENSOR = 0, 1
 
+
+def outside_bytes(data: bytes, buffer, index: int) -> bytes | None:
+    """The bytes buffer table `index` of the model in `data` stores after the
+    FlatBuffer, or None when it stores none there: offsets 0 and 1 name none."""
+    offset, size = buffer.scalar(B_OFFSET, "Q"), buffer.scalar(B_SIZE, "Q")
+    if offset <= 1:
+        return None
+    if offset + size > len(data):
+        raise ValueError(f"buffer {index} runs past the file")
+    return data[offset:offset + size]
+
+
 BUILTIN_OPERATORS = (
     "ADD", "AVERAGE_POOL_2D", "CONCATENATION", "CONV_2D", "DEPTHWISE_CONV_2D",
     "DEPTH_TO_SPACE", "DEQUANTIZE", "EMBEDDING_LOOKUP", "FLOOR", "FULLY_CONNECTED",

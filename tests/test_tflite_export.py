@@ -496,7 +496,7 @@ def _external_buffers(data: bytes) -> bytes:
     return bytes(out)
 
 
-def test_analyze_and_compile_report_no_tflite_micro_rows_for_external_buffers(tmp_path):
+def test_analyze_and_compile_report_the_same_for_external_buffers(tmp_path):
     source = FIXTURES / "ops" / "conv_bias.tflite"
     path = tmp_path / "conv_bias.tflite"
     path.write_bytes(_external_buffers(source.read_bytes()))
@@ -505,20 +505,16 @@ def test_analyze_and_compile_report_no_tflite_micro_rows_for_external_buffers(tm
         result = CliRunner().invoke(cli, ["analyze", str(model), "-m", "256K"])
         assert result.exit_code == 0, result.output
         rows = [line.split()[2] for line in result.output.splitlines() if "TFLite Micro" in line]
-        assert rows == (["arena", "export"] if model == source else [])
+        assert rows == ["arena", "export"]
         result = CliRunner().invoke(cli, ["analyze", str(model), "-m", "256K", "--json"])
         assert result.exit_code == 0, result.output
         reports.append(json.loads(result.output))
         out = tmp_path / f"{len(plans)}.tgrs"
         result = CliRunner().invoke(cli, ["compile", str(model), "-m", "256K", "-o", str(out)])
         assert result.exit_code == 0, result.output
-        assert ("TFLite Micro" in result.output) == (model == source)
+        assert "TFLite Micro" in result.output
         plans.append(out.read_bytes())
-    with pytest.raises(ValueError, match="buffers stored outside the FlatBuffer"):
-        tw.read(path.read_bytes())
-    assert tflm_tensor_arena(path.read_bytes()) is None
-    assert reports[0].pop("tflite_micro")["tensor_arena_bytes"] == 512
-    assert reports[1].pop("tflite_micro") is None
+    assert reports[0]["tflite_micro"]["tensor_arena_bytes"] == 512
     assert reports[0] == reports[1] and plans[0] == plans[1]
 
 
@@ -1264,6 +1260,36 @@ def test_run_gives_the_same_bytes_for_a_model_and_its_export(tflite_micro, tmp_p
             result = _run_tflite(program, tmp_path / f"x{k}.bin", out)
             assert result.exit_code == 0, result.output
             assert out.read_bytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("name", ["vww_96_int8", "kws_ref_model"])
+def test_a_model_with_external_buffers_runs_and_exports_as_one_without(tflite_micro, tmp_path,
+                                                                       name):
+    """TFLite Micro reads no buffer outside the FlatBuffer: run, the rewritten
+    file and the copy written when nothing shrinks all hold them inside."""
+    model = tw.read((FIXTURES / f"{name}.tflite").read_bytes())
+    model.buffers.append(b"outside flatbuffers")
+    model.metadata = [*(model.metadata or ()), (b"buffer_location", len(model.buffers) - 1)]
+    source = tmp_path / "external.tflite"
+    source.write_bytes(_external_buffers(tw.write(model)))
+    written = tmp_path / "written.tflite"
+    result = CliRunner().invoke(cli, ["export", str(source), "-o", str(written)])
+    assert result.exit_code == 0, result.output
+    copied = f"{written} is a copy with its weights inside the FlatBuffer" in result.output
+    assert copied == (name == "kws_ref_model")
+    assert tw.inline(data := written.read_bytes()) is data
+    assert b"buffer_location" not in dict(tw.read(data).metadata)
+    recorded = np.load(FIXTURES / f"{name}_tflm.npz")
+    row, expected = (recorded[k][0] for k in (
+        ("inputs", "outputs") if name == "kws_ref_model" else ("input_0", "output_0")))
+    row.tofile(tmp_path / "x.bin")
+    for program in (source, written):
+        out = tmp_path / f"{program.stem}.bin"
+        result = _run_tflite(program, tmp_path / "x.bin", out)
+        assert result.exit_code == 0, result.output
+        assert out.read_bytes() == expected.tobytes()
+        moved = "  weights moved inside the FlatBuffer; TFLite Micro reads no others"
+        assert (moved in result.output.splitlines()) == (program == source)
 
 
 def test_run_report_and_json(tflite_micro, tmp_path):

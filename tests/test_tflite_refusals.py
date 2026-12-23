@@ -605,15 +605,17 @@ def test_a_buffer_stored_after_the_flatbuffer_converts_as_one_inside_it():
     assert tflite.unsupported(external) == []
     internal = tflite.to_onnx(tw.write(model), "conv")
     assert tflite.to_onnx(external, "conv").graph.initializer == internal.graph.initializer
-    with pytest.raises(ValueError, match="buffers stored outside the FlatBuffer are not supported"):
-        tw.read(external)
+    assert tw.read(external).buffers == model.buffers
+    assert tw.inline(external) == tw.write(tw.read(external))
+    assert tw.inline(data := tw.write(model)) is data
 
 
 def test_a_buffer_running_past_the_file_is_an_error():
     model = tw.read((OPS / "float_conv_bias.tflite").read_bytes())
     data = _with_external_buffer(model, model.subgraphs[0].tensors[1].buffer, overstated=1)
-    with pytest.raises(ValueError, match="buffer 2 runs past the file"):
-        tflite.unsupported(data)
+    for read in (tflite.unsupported, tw.read, tw.inline):
+        with pytest.raises(ValueError, match="buffer 2 runs past the file"):
+            read(data)
 
 
 @pytest.mark.parametrize("size", [2, 5])

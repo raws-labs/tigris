@@ -195,9 +195,12 @@ def _run_tflite(path: Path, data: bytes, input_files, output: Path) -> tuple[dic
         raise click.ClickException("running a TFLite model needs tflite-micro, which has wheels "
                                    "for Linux x86_64: pip install tflite-micro") from None
     from tigris.frontends.tflite_export import host_arena
+    from tigris.frontends.tflite_writer import inline
 
     graph = tflite.describe(data)["graph"]
+    stored = data
     try:
+        data = inline(stored)
         arena = host_arena(data)
     except ValueError as error:
         raise ValueError(f"tigris run cannot size TFLite Micro's arena for {path.name}: "
@@ -235,7 +238,9 @@ def _run_tflite(path: Path, data: bytes, input_files, output: Path) -> tuple[dic
     _write(output, outputs, {name: _le_bytes(value) for name, value in outputs.items()})
     report = {"runtime": "tflite-micro", "runtime_version": version("tflite-micro"),
               "backend": "reference", "output": str(output), "tensors": _tensors(outputs)}
-    return report, f"TFLite Micro {report['runtime_version']}, reference kernels", []
+    return report, f"TFLite Micro {report['runtime_version']}, reference kernels", (
+        [] if data is stored else
+        [["weights moved inside the FlatBuffer; TFLite Micro reads no others"]])
 
 
 def _from_home(path: Path) -> str:
