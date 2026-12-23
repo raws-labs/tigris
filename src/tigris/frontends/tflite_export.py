@@ -67,7 +67,7 @@ _HOST_TYPES = {19: "INT2", 20: "UINT4", 21: "FLOAT8_E4M3FN", 22: "FLOAT8_E5M2"}
 # Subgraph index fields of the operators TFLite Micro plans other subgraphs through.
 _HOST_CALLS = {"IF": 2, "WHILE": 2, "CALL_ONCE": 1}
 # Metadata that holds no tensor index, so it stays valid when tensors are renumbered.
-_METADATA = (b"min_runtime_version", b"CONVERSION_METADATA")
+_METADATA = (b"min_runtime_version", b"CONVERSION_METADATA", b"keep_stablehlo_constant")
 
 def input_rows(out_start: int, out_end: int, stride: int, kernel: int, pad_top: int,
                in_rows: int) -> tuple[int, int, int, int]:
