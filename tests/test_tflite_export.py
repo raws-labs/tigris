@@ -25,6 +25,7 @@ from tigris.frontends import tflite_writer as tw
 from tigris.frontends.flatbuffer import Table
 from tigris.frontends.tflite import Window, window
 from tigris.frontends.tflite_export import (
+    DESCRIPTION,
     Export,
     _conv_geometry,
     _host_exact,
@@ -370,6 +371,30 @@ def test_metadata_that_may_hold_tensor_indices_is_not_exported():
     result = export(tw.write(model))
     assert result.data is None
     assert result.reason == "metadata OfflineMemoryAllocation is not supported"
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    (b"MLIR Converted.", b"MLIR Converted. " + DESCRIPTION),
+    (None, DESCRIPTION),
+    (b"", DESCRIPTION),
+    (b"MLIR Converted. " + DESCRIPTION, b"MLIR Converted. " + DESCRIPTION),
+])
+def test_a_rewritten_model_names_tigris_once_after_its_description(before, after):
+    model = tw.read(_inverted_residual())
+    model.description = before
+    assert tw.read(export(tw.write(model)).data).description == after
+
+
+def test_inspect_does_not_take_the_description_for_the_model_name(tmp_path):
+    model = tw.read(_inverted_residual())
+    model.subgraphs[0].name, model.description = None, b"MLIR Converted."
+    path = tmp_path / "unnamed.tflite"
+    path.write_bytes(tw.write(model))
+    result = CliRunner().invoke(cli, ["inspect", str(path)])
+    assert result.exit_code == 0, result.output
+    assert result.output.startswith("unnamed.tflite   TFLite, schema 3,")
+    report = json.loads(CliRunner().invoke(cli, ["inspect", str(path), "--json"]).output)
+    assert (report["name"], report["description"]) == ("", "MLIR Converted.")
 
 
 def _signature(model: tw.Model, output: int, subgraph: int = 0) -> tw.Signature:
@@ -1277,6 +1302,7 @@ def test_a_model_with_external_buffers_runs_and_exports_as_one_without(tflite_mi
     assert result.exit_code == 0, result.output
     copied = f"{written} is a copy with its weights inside the FlatBuffer" in result.output
     assert copied == (name == "kws_ref_model")
+    assert (DESCRIPTION in tw.read(written.read_bytes()).description) != copied
     assert tw.inline(data := written.read_bytes()) is data
     assert b"buffer_location" not in dict(tw.read(data).metadata)
     recorded = np.load(FIXTURES / f"{name}_tflm.npz")
