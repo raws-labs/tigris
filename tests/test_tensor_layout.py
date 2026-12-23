@@ -8,6 +8,7 @@ from tigris.emitters.binary.reader import read_binary_plan
 from tigris.emitters.binary.writer import emit_binary_bytes
 from tigris.graph.ir import Layout, TensorInfo, serialized_axis_map
 from tigris.pipeline import plan_model
+from tigris.runtime import Session
 
 from conftest import save_onnx, vi
 
@@ -127,3 +128,44 @@ def test_a_reshape_that_regroups_rows_into_a_product_is_held_in_model_order(tmp_
 
     reshape = next(op for op in ag.ops if op.op_type == "Reshape")
     assert ag.tensors[reshape.inputs[0]].layout is Layout.LINEAR
+
+
+_TO_LAST, _TO_FIRST = [0, 2, 3, 1], [0, 3, 1, 2]
+
+
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("first, second, other_reader, transposes", [
+    pytest.param(_TO_LAST, _TO_FIRST, False, 0, id="undone"),
+    pytest.param(_TO_LAST, _TO_FIRST, True, 3, id="undone_with_another_reader"),
+    pytest.param(_TO_LAST, _TO_LAST, False, 1, id="composed"),
+    pytest.param([0, 1, 3, 2], _TO_FIRST, False, 2, id="no_band"),
+])
+def test_a_transpose_of_a_transpose_runs_as_one_or_none(tmp_path, first, second, other_reader, transposes):
+    """The pool reads channels-last storage. "no_band" composes to an order that swaps
+    no two groups of axes, which no stage can run in bands; there both steps stay."""
+    ort = pytest.importorskip("onnxruntime")
+    shape = [1, 3, 4, 5]
+    middle = [shape[axis] for axis in first]
+    last = [middle[axis] for axis in second]
+    nodes = [
+        helper.make_node("Relu", ["x"], ["a"], name="relu"),
+        helper.make_node("Transpose", ["a"], ["b"], perm=first, name="first"),
+        helper.make_node("Transpose", ["b"], ["c"], perm=second, name="second"),
+        helper.make_node("MaxPool", ["c"], ["y"], kernel_shape=[1, 1], name="pool"),
+    ]
+    outputs = [vi("y", last)]
+    if other_reader:
+        nodes.append(helper.make_node("Tanh", ["b"], ["z"], name="tanh"))
+        outputs.append(vi("z", middle))
+    path = save_onnx(tmp_path, "pair", nodes, [vi("x", shape)], outputs)
+    ag = plan_model(str(path), ("64K",))
+    assert sum(op.op_type == "Transpose" for op in ag.ops) == transposes
+
+    plan = tmp_path / "pair.tgrs"
+    plan.write_bytes(emit_binary_bytes(ag))
+    x = np.random.default_rng(0).normal(size=shape).astype(np.float32)
+    expected = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"]).run(None, {"x": x})
+    with Session(plan) as session:
+        got = session.run({"x": x.transpose(_TO_LAST)})
+    for info, value in zip(outputs, expected):
+        np.testing.assert_allclose(got[info.name], value.transpose(_TO_LAST), atol=1e-6)
