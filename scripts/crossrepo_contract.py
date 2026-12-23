@@ -605,6 +605,9 @@ _AVERAGE_POOL = {"cmsis-nn": {"arm_avgpool_s8", "arm_avgpool_s8_get_buffer_size"
                  **dict.fromkeys(("esp-nn", "esp-nn-ansi"), {"esp_nn_avg_pool_s8_ansi"})}
 _MUL = {"cmsis-nn": {"arm_elementwise_mul_s8"},
         **dict.fromkeys(("esp-nn", "esp-nn-ansi"), {"esp_nn_mul_elementwise_s8_ansi"})}
+# A Mul by one value per channel is one ESP-NN call, or one CMSIS-NN call per position.
+_MUL_CHANNEL = {"cmsis-nn": {"arm_elementwise_mul_s8"},
+                **dict.fromkeys(("esp-nn", "esp-nn-ansi"), {"esp_nn_mul_broadcast_channel_s8_ansi"})}
 # ESP-NN has no Max or Min adapter, and the policy sends every binary
 # operator but Mul to s8 there.
 _MAX = {"cmsis-nn": {"arm_maximum_s8"}}
@@ -636,6 +639,8 @@ _ROUTINGS: dict[str, _Routing] = {
     "lstm_unrolled": _calls(_FULLY_CONNECTED_PER_CHANNEL, _MUL),
     "int8_averagepool": _calls(_AVERAGE_POOL),
     "int8_channel_split": _calls(_MUL),
+    "int8_mul_broadcast_1x4x1x1_second": _calls(_CONV, _MUL_CHANNEL),
+    "int8_mul_broadcast_1x4x1x1_second_bands": _calls(_CONV, _MUL_CHANNEL),
     "int8_elementwise_max_untiled": _calls(_MAX),
     "int8_elementwise_min_untiled": _calls(_MIN),
     # Height tiles: the operator decides as untiled, told that a tile is active.
@@ -1696,6 +1701,7 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
         elementwise._broadcast_case(op_type="Add", quantized=True, other_shape=[1, 4, 12, 1], first=False),
         elementwise._broadcast_case(op_type="Sub", quantized=True, other_shape=[1, 1, 12, 12], first=True),
         elementwise._broadcast_case(op_type="Mul", quantized=False, other_shape=[1, 1, 12, 1], first=True),
+        elementwise._broadcast_case(op_type="Mul", quantized=True, other_shape=[1, 4, 1, 1], first=False),
         elementwise._broadcast_case(op_type="Add", quantized=True, other_shape=[1, 1, 12, 1], first=False,
                                     constant=True),
         movement._standalone_pad_case(quantized=False),
@@ -1916,6 +1922,7 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
         movement._standalone_pad_case(quantized=True),
         elementwise._broadcast_case(op_type="Add", quantized=True, other_shape=[1, 4, 12, 1], first=False),
         elementwise._broadcast_case(op_type="Sub", quantized=True, other_shape=[1, 4, 1, 12], first=True),
+        elementwise._broadcast_case(op_type="Mul", quantized=True, other_shape=[1, 4, 1, 1], first=False),
         elementwise._broadcast_case(op_type="Add", quantized=True, other_shape=[1, 4, 12, 12], first=False, constant=True),
     ]
     cases.extend(replace(case, name=case.name + "_bands", mem_budget="256",

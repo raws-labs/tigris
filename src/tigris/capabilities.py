@@ -39,8 +39,9 @@ CONDITIONAL_FALLBACKS: dict[str, dict[str, str]] = {
             "falls back for dilation other than 1; channel multipliers require batch 1"
         ),
         "Mul": (
-            "falls back for constants, broadcasting, non-per-tensor quantization, "
-            "requantization shifts outside [-31, 15], or width, row or rolled tiles"
+            "falls back for constants, broadcasting other than one value per channel, "
+            "non-per-tensor quantization, requantization shifts outside [-31, 15], "
+            "or an output tile that does not start on an 8-byte boundary"
         ),
         "AveragePool": (
             "falls back when tiled or when input/output quantization differs"
@@ -53,19 +54,17 @@ CONDITIONAL_FALLBACKS: dict[str, dict[str, str]] = {
             "fall back with CMSIS_NN_USE_SINGLE_ROUNDING"
         ),
         "Mul": (
-            "falls back for constants, broadcasting, non-per-tensor quantization, "
-            "requantization shifts outside [-31, 15], width, row or rolled tiles, "
+            "falls back for constants, broadcasting other than one value per channel, "
+            "non-per-tensor quantization, requantization shifts outside [-31, 15], "
             "or CMSIS_NN_USE_SINGLE_ROUNDING"
         ),
         "Max": (
             "falls back unless dynamic operands have identical shapes and both inputs "
-            "and output have equal per-tensor scales and zero points; "
-            "width, row and rolled tiles fall back"
+            "and output have equal per-tensor scales and zero points"
         ),
         "Min": (
             "falls back unless dynamic operands have identical shapes and both inputs "
-            "and output have equal per-tensor scales and zero points; "
-            "width, row and rolled tiles fall back"
+            "and output have equal per-tensor scales and zero points"
         ),
         "AveragePool": (
             "falls back when tiled or when input/output quantization differs"
