@@ -47,7 +47,7 @@ CONDITIONAL_FALLBACKS: dict[str, dict[str, str]] = {
         ),
     },
     "cmsis-nn": {
-        "Conv": "falls back for dilation other than 1",
+        "Conv": "falls back for tiled dilation other than 1",
         "DepthwiseConv": (
             "falls back for tiled dilation other than 1; channel multipliers "
             "fall back with CMSIS_NN_USE_SINGLE_ROUNDING"

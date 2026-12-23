@@ -68,7 +68,7 @@
   "operators": [
     {
       "conditional_fallbacks": {
-        "cmsis-nn": "falls back for dilation other than 1",
+        "cmsis-nn": "falls back for tiled dilation other than 1",
         "esp-nn": "falls back for dilation other than 1; asymmetric padding falls back when its preparation-time workspace is insufficient"
       },
       "opcode": 1,

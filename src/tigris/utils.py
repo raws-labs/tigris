@@ -17,7 +17,7 @@ def fmt_bytes(b: int, *, unit_ref: int | None = None) -> str:
     return f"{b} B"
 
 
-_DTYPE_NAMES = {1: "float32", 2: "uint8", 3: "int8", 6: "int32", 7: "int64"}
+_DTYPE_NAMES = {1: "float32", 2: "uint8", 3: "int8", 6: "int32", 7: "int64", 9: "bool"}
 
 
 def source_shape(ag, shape) -> tuple[int, ...]:
