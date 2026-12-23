@@ -269,7 +269,10 @@ def verdict_lines(findings, budget: int, ag, refusal=None) -> list[str]:
         count = len(f.unsupported_operators)
         lines = [text.bad("cannot compile") +
                  f": {plural(count, 'unsupported operator')}"]
-        return lines + text.columns([[issue] for issue in f.unsupported_operators[:text.CAUSES_SHOWN]])
+        lines += text.columns([[issue] for issue in f.unsupported_operators[:text.CAUSES_SHOWN]])
+        if count > text.CAUSES_SHOWN:
+            lines.append(text.dim(f"  and {count - text.CAUSES_SHOWN} more; --json lists all"))
+        return lines
     if f.output_errors or f.dtype_errors:
         return [text.bad("cannot compile") + f": {(f.output_errors + f.dtype_errors)[0]}"]
     if refusal is not None and refusal.step in ("writer", "loader"):

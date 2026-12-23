@@ -1741,6 +1741,26 @@ def test_an_operator_reading_only_constants_is_refused_by_validation(tmp_path):
     assert "cannot compile: 1 unsupported operator" in result.output
 
 
+def test_the_report_counts_the_refused_operators_it_does_not_list(tmp_path):
+    c = numpy_helper.from_array(np.ones((1, 4, 8, 8), np.float32), "c")
+    nodes = [node for i in range(text.CAUSES_SHOWN + 2) for node in (
+        helper.make_node("Relu", ["c"], [f"r{i}"], name=f"relu{i}"),
+        helper.make_node("Add", ["x", f"r{i}"], [f"y{i}"], name=f"add{i}"))]
+    path = save_onnx(tmp_path, "constant_relus", nodes, [_vi("x", [1, 4, 8, 8])],
+                     [_vi(f"y{i}", [1, 4, 8, 8]) for i in range(text.CAUSES_SHOWN + 2)], [c])
+    result = CliRunner().invoke(cli, ["analyze", str(path), "-m", "256K"], env={"NO_COLOR": "1"})
+    assert result.output.count("reads no runtime tensor") == text.CAUSES_SHOWN
+    assert "  and 2 more; --json lists all" in result.output.splitlines()
+
+
+def test_the_report_names_a_bool_input(tmp_path):
+    path = save_onnx(tmp_path, "select", [helper.make_node("Where", ["c", "x", "y"], ["z"])],
+                     [helper.make_tensor_value_info("c", TensorProto.BOOL, [1, 4]), _vi("x", [1, 4]),
+                      _vi("y", [1, 4])], [_vi("z", [1, 4])])
+    result = CliRunner().invoke(cli, ["analyze", str(path)], env={"NO_COLOR": "1"})
+    assert "1x4 bool" in result.output
+
+
 @pytest.mark.parametrize("trans_b, axis, refused", [(1, 0, False), (1, 1, True), (0, 1, False),
                                                      (0, 0, True)])
 def test_an_int8_product_needs_its_weight_scales_along_the_output_channels(
