@@ -157,7 +157,7 @@ def test_a_transpose_of_a_transpose_runs_as_one_or_none(tmp_path, first, second,
     if other_reader:
         nodes.append(helper.make_node("Tanh", ["b"], ["z"], name="tanh"))
         outputs.append(vi("z", middle))
-    path = save_onnx(tmp_path, "pair", nodes, [vi("x", shape)], outputs)
+    path = save_onnx(tmp_path, "pair", nodes, [vi("x", shape)], outputs, ir_version=8)
     ag = plan_model(str(path), ("64K",))
     assert sum(op.op_type == "Transpose" for op in ag.ops) == transposes
 
