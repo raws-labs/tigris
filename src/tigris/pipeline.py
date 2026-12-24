@@ -44,18 +44,21 @@ def _pools(mem: Budgets) -> tuple[int, int]:
 
 
 def load(model: str | Path, input_shapes: dict[str, tuple[int, ...]] | None = None,
-         *, int8_io: bool = False):
+         *, int8_io: bool = False, overwrite_inputs: bool = False):
     """Load a model and compute its tensor lifetimes and unscheduled memory.
 
     With ``int8_io`` every model input and output stored as quantized int8 is
     handed over and read back in that encoding, whatever dtype the model
-    declares there.
+    declares there. With ``overwrite_inputs`` a stage may write its output over
+    inputs nothing reads again, model inputs included.
     """
     from tigris.analysis.lifetime import compute_lifetimes
     from tigris.analysis.memory import compute_memory_timeline
     from tigris.loaders import load_model
 
     ag = load_model(Path(model), input_shapes)
+    # A subgraph can run more than once, so a plan with one keeps every tensor apart.
+    ag.overwrite_inputs = overwrite_inputs and not ag.subgraphs
     if int8_io:
         _declare_int8_interface(ag)
     return compute_memory_timeline(compute_lifetimes(ag))
@@ -186,17 +189,18 @@ def plan_model(
     input_shapes: dict[str, tuple[int, ...]] | None = None,
     chains: bool = True,
     int8_io: bool = False,
+    overwrite_inputs: bool = False,
 ):
     """Load and plan a model the way ``tigris compile`` does.
 
     ``mem`` holds the fast pool, then optionally the slow pool; ``int8_io``
-    is as for ``load``. With ``compress="lz4"`` each stage's weights are
+    and ``overwrite_inputs`` are as for ``load``. With ``compress="lz4"`` each stage's weights are
     decompressed into fast memory, beside the activations of the stage that
     reads them, and the graph's ``fast_memory_reserve_bytes`` is what they take.
     """
     if compress not in (None, "lz4"):
         raise ValueError(f"unknown weight compression {compress!r}: expected None or 'lz4'")
-    ag = load(model, input_shapes, int8_io=int8_io)
+    ag = load(model, input_shapes, int8_io=int8_io, overwrite_inputs=overwrite_inputs)
     total, slow = _pools(mem)
     if compress is None or total <= 0:
         return plan(ag, mem, chains=chains)

@@ -31,7 +31,10 @@ from tigris.analysis.partition_spatial import (
     solve_tile_plan,
 )
 from tigris.analysis.plan_graph import BUILD_LIMIT_DEFAULTS, _HEIGHT_SPATIAL_OPS
-from tigris.analysis.validation import io_in_fast, runs_whole, untiled_stage_spill, written_in_place
+from tigris.analysis.validation import (
+    io_in_fast, operator_overwrites, overwritten_bytes, runs_whole, untiled_stage_spill,
+    whole_stage_overwrite, written_in_place,
+)
 from tigris.graph.ir import AnalyzedGraph, Layout, Stage, TilePlan, UnchainedRun
 from tigris.graph.subgraphs import CONTROL_FLOW
 
@@ -57,6 +60,7 @@ class _Unit(NamedTuple):
     tile_plan: TilePlan | None = None
     chain_rows: int = 0             # output rows of a chain's tile
     missed: bool = False            # needs more fast memory than there is
+    overwrites: bool = False        # operators write over inputs that end with them
 
 
 @dataclass
@@ -84,6 +88,7 @@ class Planner:
         self.death = {name: step for name, step in last_reads(ag).items() if name in self.birth}
         self.weight_shapes = _ag_weight_shapes(ag)
         self.alias = pure_reinterpretations(ag)
+        self.overwrites = [operator_overwrites(ag, i) for i in self.ops]
         self.control = {i for i in self.ops if ag.ops[i].op_type in CONTROL_FLOW}
         # A reshape that moves no byte runs no kernel in a stage.
         self.kernel = [not (op.op_type in RESHAPE_OPS and op.outputs[0] in self.alias) for op in ag.ops]
@@ -138,18 +143,20 @@ class Planner:
 
     def _whole(self, first: int) -> list[tuple[int, _Unit]]:
         """The stages from `first` that some budget runs whole, by the fast bytes they need."""
-        ag, cost, found = self.ag, _StageCost(self.ag, first), []
+        ag, cost, found = self.ag, _StageCost(self.ag, first, self.overwrites), []
         loaded: set[str] = set()
         stored: dict[str, int] = {}
         ending: dict[int, list[str]] = {}
         moved = calls = 0
         for last in self.ops[first:]:
-            op, peak = ag.ops[last], 0
+            op, peak, tight = ag.ops[last], 0, 0
             if last in self.control:
                 if last > first:
                     break
-            elif (peak := cost.extend(last)) > self.total:
-                break
+            else:
+                peak, tight = cost.extend(last), cost.overwritten_peak()
+                if tight > self.total:
+                    break
             calls += self.kernel[last]
             for name in op.inputs:
                 if self.birth.get(name, first) < first and name not in loaded:
@@ -165,9 +172,15 @@ class Planner:
             if last > first and (len(loaded) > _MAX_IO[0] or len(stored) > _MAX_IO[1]):
                 continue
             in_place = first == 0 and last == self.ops[-1] and not self.body and self._runs_in_place()
-            slow = self._whole_slow(first, last, peak, in_place) if self.slow else 0
-            found.append((peak, _Unit(last, ((first, last),),
-                                      calls * _CALL + (0 if in_place else moved * _BYTE), slow)))
+            for held in dict.fromkeys((peak, tight)):
+                if held <= self.total:
+                    slow = self._whole_slow(first, last, held, in_place) if self.slow else 0
+                    # An operator that writes over its input takes a call for a row at the most.
+                    bands = sum(_rows(ag.tensors[ag.ops[step].outputs[0]]) for step in cost.above(held))
+                    found.append((held, _Unit(
+                        last, ((first, last),),
+                        (calls + bands) * _CALL + (0 if in_place else moved * _BYTE), slow,
+                        overwrites=held < peak)))
             if last in self.control:
                 break
         return found
@@ -179,7 +192,10 @@ class Planner:
         if any(name in self.alias for op in self.ag.ops[first:last + 1] for name in (*op.inputs, *op.outputs)):
             stage = replace(self.stage(first, last), peak_bytes=peak)
             spilled = untiled_stage_spill(self.ag, stage, peak, outputs_in_fast=in_place)
-        return spilled if in_place else self.held(first, last) + spilled
+        if in_place:
+            return spilled
+        return self.held(first, last) + spilled - whole_stage_overwrite(
+            self.ag, self.stage(first, last), self.death, spilled)
 
     def _runs_in_place(self) -> bool:
         """Whether one stage over the graph keeps the model inputs and outputs in fast memory."""
@@ -199,7 +215,10 @@ class Planner:
         if pair is not None:
             slow -= align_up(self.size[pair[1]])
         elif whole and self.slow:
-            slow += untiled_stage_spill(ag, tiled, budget)
+            spilled = untiled_stage_spill(ag, tiled, budget)
+            slow += spilled - whole_stage_overwrite(ag, tiled, self.death, spilled)
+        elif runs and self.slow:
+            slow -= overwritten_bytes(ag, [tiled], self.death)
         tiles, again = (plan.num_tiles, plan.overhead_bytes) if runs and not whole else (1, 0)
         return _Unit(first, ((first, first),),
                      self.kernel[first] * tiles * _CALL + (moved + again) * _BYTE,
@@ -400,16 +419,17 @@ class Planner:
         if not whole:
             yield self._tiled(first, budget)
         # A chain does no less than a stage that runs whole, unless a stride skips rows.
-        covered = {unit.end for unit in whole
-                   if not self.slow or unit.slow_bytes <= self.held(first, unit.end)}
+        covered = {unit.end: unit.slow_bytes for unit in whole}
         for stages in self.chains(first) if self.with_chains else ():
             end = stages[-1][1]
-            if end in covered and not self._skips_rows(first, end) or not fits_reserve(stages):
+            slow = self.held(first, end) - overwritten_bytes(
+                self.ag, [self.stage(*span) for span in stages], self.death) if self.slow else 0
+            if (covered.get(end, slow + 1) <= slow and not self._skips_rows(first, end)
+                    or not fits_reserve(stages)):
                 continue
             rows = self.tiles(stages).largest(budget)
             if not rows:
                 continue
-            slow = self.held(first, end) if self.slow else 0
             # Shorter tiles only help where a stride skips rows: those between two tiles stay uncomputed.
             for rows in range(rows, 0, -1 if self._skips_rows(first, end) else -rows):
                 yield _Unit(end, stages, self.chain_cost(stages, rows), slow, chain_rows=rows)
@@ -451,8 +471,10 @@ class Planner:
         for unit in solution.units:
             head = len(ag.stages)
             for first, last in unit.stages:
-                cost = _StageCost(ag, first)
+                cost = _StageCost(ag, first, self.overwrites)
                 peak = max(cost.extend(step) for step in self.ops[first:last + 1])
+                if unit.overwrites:
+                    peak = cost.overwritten_peak()
                 stage = _build_stage(ag, len(ag.stages), first, last, self.death, budget, peak)
                 # A refusal names its stage, which has its number only now.
                 stage.tile_plan = solve_tile_plan(ag, stage, budget) if unit.missed else unit.tile_plan
@@ -490,6 +512,11 @@ class Planner:
                 ag.unchained.append(UnchainedRun([a.stage_id, b.stage_id], passed, needed))
 
 
+def _rows(info) -> int:
+    """Rows of a tensor along its height; one where it has none."""
+    return info.shape[2] if len(info.shape) == 4 else 1
+
+
 class _StageCost:
     """The fast bytes a candidate stage holds, grown one op at a time.
 
@@ -504,10 +531,15 @@ class _StageCost:
     A tensor produced inside the stage is held from its own step until its
     last read, or until the end of the stage when something later reads it. A
     stage input is held from the start of the stage until its last read.
+
+    `overwrites` holds, for each operator, the bytes it saves by writing over
+    each input that could end with it.
     """
 
-    def __init__(self, ag: AnalyzedGraph, start: int) -> None:
+    def __init__(self, ag: AnalyzedGraph, start: int, overwrites: list[dict[str, int]]) -> None:
         self._ag = ag
+        self._overwrites = overwrites
+        self._saving: dict[int, dict[str, int]] = {}
         self._start = start
         self._bytes_at = np.zeros(len(ag.ops) - start, np.int64)
         self._produced_open = 0
@@ -560,12 +592,33 @@ class _StageCost:
             if self._ag.lifetimes[name].birth_step >= self._start:
                 continue
             covered = self._input_covered.get(name)
+            if covered is not None and covered < step:
+                self._saving.get(covered, {}).pop(name, None)     # read again, so it did not end there
             first = self._start if covered is None else covered + 1
             if first <= step:
                 self._charge(first, step, size)
             self._input_covered[name] = step
 
+        for name, saved in self._overwrites[step].items():
+            name = self._storage.get(name, name)
+            lt = self._ag.lifetimes.get(name)
+            if lt is not None and (lt.birth_step < self._start or lt.death_step == step):
+                self._saving.setdefault(step, {})[name] = saved
         return self.peak
+
+    def overwritten_peak(self) -> int:
+        """The peak when every operator writes over an input that ends with it."""
+        if not self._saving:
+            return self.peak
+        steps = self._bytes_at.copy()
+        for step, saved in self._saving.items():
+            steps[step - self._start] -= max(saved.values(), default=0)
+        return int(steps.max())
+
+    def above(self, held: int) -> list[int]:
+        """The operators that hold more than `held` bytes beside their inputs."""
+        return [] if held >= self.peak else [
+            self._start + int(at) for at in np.flatnonzero(self._bytes_at > held)]
 
 
 def _build_stage(

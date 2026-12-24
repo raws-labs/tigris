@@ -288,6 +288,9 @@ class AnalyzedGraph:
     # rounding, as PyTorch's quantize_per_tensor does; False when it is divided
     # by the scale. The plan's header flags record it.
     quantize_reciprocal: bool = False
+    # True when a stage may write its output over inputs nothing reads again,
+    # model inputs included. The plan's header flags record it.
+    overwrite_inputs: bool = False
     # Variables kept across invocations: each a model input holding the value
     # from the last invocation and, when this one assigns it, a model output,
     # by position in model_inputs and model_outputs, with its initial value.

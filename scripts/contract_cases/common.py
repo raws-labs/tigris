@@ -58,6 +58,9 @@ class ContractCase:
     exact_slow: bool = False
     # Compile with the int8 interface: quantized boundaries are handed over and read back as int8.
     int8_io: bool = False
+    # Let stages write over inputs nothing reads again, and compare outputs byte for byte and
+    # slow memory with the same model compiled without it.
+    overwrite_inputs: bool = False
     # Outputs another interpreter recorded for these inputs, compared in place of ONNX Runtime's.
     recorded_outputs: tuple[Array, ...] = ()
     # Vendor functions every accelerated run of the plan calls, per dispatcher

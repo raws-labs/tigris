@@ -2,6 +2,7 @@
   "artifact_format": 1,
   "endianness": "little",
   "header_flags": {
+    "overwrite_inputs": 8,
     "quantize_reciprocal": 4,
     "quantize_ties_even": 2,
     "xip": 1

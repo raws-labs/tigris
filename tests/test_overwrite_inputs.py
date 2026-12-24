@@ -1,0 +1,162 @@
+"""Stages that write their output over inputs nothing reads again."""
+
+import itertools
+
+import numpy as np
+import pytest
+from click.testing import CliRunner
+from onnx import TensorProto, helper, numpy_helper
+
+from conftest import save_onnx
+from tigris.analysis.validation import operator_overwrites, overwrite_lead, plan_gate, slow_pool_usage
+from tigris.cli import cli
+from tigris.emitters.binary.reader import read_binary_plan
+from tigris.emitters.binary.writer import emit_binary_bytes
+from tigris.pipeline import plan_model
+
+
+def _value(name, shape):
+    return helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+
+
+def _weight(name, shape):
+    rng = np.random.default_rng(len(name) + sum(shape))
+    return numpy_helper.from_array((rng.standard_normal(shape) * 0.3).astype(np.float32), name)
+
+
+def _conv(x, w, y, kernel=3, stride=1):
+    return helper.make_node("Conv", [x, w], [y], kernel_shape=[kernel, kernel],
+                            strides=[stride, stride], pads=[kernel // 2] * 4)
+
+
+def _convs(tmp_path):
+    """Three convolutions; the first halves the rows and writes more bytes per row than it reads."""
+    return save_onnx(tmp_path, "convs", [_conv("x", "w1", "a", 5, 2), _conv("a", "w2", "b"),
+                                         _conv("b", "w3", "y")],
+                     [_value("x", [1, 2, 32, 32])], [_value("y", [1, 4, 16, 16])],
+                     [_weight("w1", (12, 2, 5, 5)), _weight("w2", (12, 12, 3, 3)),
+                      _weight("w3", (4, 12, 3, 3))])
+
+
+def _skip(tmp_path):
+    """The input is read again by the last operator, so only later tensors are written over."""
+    return save_onnx(tmp_path, "skip", [_conv("x", "w1", "a"), _conv("a", "w2", "b"),
+                                        helper.make_node("Add", ["b", "x"], ["y"])],
+                     [_value("x", [1, 4, 32, 32])], [_value("y", [1, 4, 32, 32])],
+                     [_weight("w1", (8, 4, 3, 3)), _weight("w2", (4, 8, 3, 3))])
+
+
+def _two_inputs(tmp_path):
+    return save_onnx(tmp_path, "two", [_conv("x", "w1", "a"),
+                                       helper.make_node("Concat", ["a", "u"], ["c"], axis=1),
+                                       _conv("c", "w2", "y")],
+                     [_value("x", [1, 4, 32, 32]), _value("u", [1, 2, 32, 32])],
+                     [_value("y", [1, 6, 32, 32]), _value("a", [1, 4, 32, 32])],
+                     [_weight("w1", (4, 4, 3, 3)), _weight("w2", (6, 6, 3, 3))])
+
+
+def test_the_lead_is_the_smallest_that_keeps_unread_rows():
+    """Against every band height: each band reads its input rows before it writes."""
+    for row_in, row_out, rows, stride, pad in itertools.product(
+            (1, 3, 8), (1, 4, 9), (1, 2, 7), (1, 2, 3), (0, 1, 2, 5)):
+        lead = overwrite_lead(row_in, row_out, rows, stride, pad)
+        needed = max(row * row_out - max(0, row * stride - pad) * row_in for row in range(rows))
+        assert lead == max(0, needed), (row_in, row_out, rows, stride, pad)
+
+
+@pytest.mark.parametrize("build", [_convs, _skip, _two_inputs])
+def test_outputs_match_the_plan_that_keeps_its_inputs(tmp_path, require_host_library, build):
+    from tigris.runtime import Session
+
+    path = build(tmp_path)
+    saved = 0
+    for fast in ("2K", "4K", "8K", "16K", "24K", "64K"):
+        graphs = [plan_model(path, (fast, "8M"), overwrite_inputs=overwrite)
+                  for overwrite in (False, True)]
+        if not all(plan_gate(graph).passes for graph in graphs):
+            continue
+        slow, outputs = [], []
+        for graph in graphs:
+            slow.append(slow_pool_usage(graph).slow_peak_bytes)
+            plan = tmp_path / "model.tgrs"
+            plan.write_bytes(emit_binary_bytes(graph))
+            with Session(plan, slow_capacity=slow[-1]) as session:
+                rng = np.random.default_rng(5)
+                feeds = {item["name"]: rng.standard_normal(item["shape"]).astype(np.float32)
+                         for item in session.inputs}
+                # Every run places its inputs again.
+                runs = [[value.tobytes() for value in session.run(feeds).values()] for _ in range(2)]
+                assert runs[0] == runs[1]
+                assert session.memory["slow_peak_bytes"] <= slow[-1]
+            outputs.append(runs[0])
+        assert outputs[0] == outputs[1]
+        assert slow[1] <= slow[0]
+        saved += slow[1] < slow[0]
+    assert saved
+
+
+def test_a_plan_with_a_subgraph_keeps_its_inputs(tmp_path):
+    """A subgraph can run more than once, so its plan takes the same slow memory either way."""
+    branch = [helper.make_graph([helper.make_node(kind, ["x"], [name])], name, [],
+                                [_value(name, [1, 4, 32, 32])])
+              for kind, name in (("Relu", "then"), ("Neg", "else"))]
+    path = save_onnx(tmp_path, "if", [
+        helper.make_node("Greater", ["c", "zero"], ["positive"]),
+        helper.make_node("If", ["positive"], ["a"], then_branch=branch[0], else_branch=branch[1]),
+        _conv("a", "w", "y")],
+        [_value("x", [1, 4, 32, 32]), _value("c", [1])], [_value("y", [1, 4, 32, 32])],
+        [_weight("w", (4, 4, 3, 3)), numpy_helper.from_array(np.zeros(1, np.float32), "zero")])
+    kept, flagged = (plan_model(path, ("8K", "8M"), overwrite_inputs=overwrite)
+                     for overwrite in (False, True))
+    assert flagged.subgraphs
+    assert slow_pool_usage(kept).slow_peak_bytes == slow_pool_usage(flagged).slow_peak_bytes
+
+
+def test_the_bytes_an_operator_saves(tmp_path):
+    """x and b have rows of 512 bytes, a of 1024. An output trails its input by the rows it is
+    ahead at the worst band, plus the one row a band writes."""
+    graph = plan_model(_skip(tmp_path), ("64K",), overwrite_inputs=True)
+    x, a, b = (graph.tensors[name].size_bytes for name in "xab")
+    # At the last row, 31 rows of a are written and x is read from row 30.
+    assert operator_overwrites(graph, 0) == {"x": x + a - (31 * 1024 - 30 * 512 + 1024 + x)}
+    # At row 1, one row of b is written and a is still read from row 0.
+    assert operator_overwrites(graph, 1) == {"a": a + b - (512 + 512 + a)}
+    assert operator_overwrites(graph, 2) == {"b": b - 512, "x": x - 512}
+    graph.overwrite_inputs = False
+    assert not any(operator_overwrites(graph, index) for index in range(3))
+
+
+@pytest.mark.parametrize("build", [_convs, _skip, _two_inputs])
+def test_a_stage_that_runs_whole_needs_less_fast_memory(tmp_path, require_host_library, build):
+    from tigris.runtime import Session
+
+    path = build(tmp_path)
+    least, outputs = [], []
+    for overwrite in (False, True):
+        for fast in range(4096, 131073, 256):
+            graph = plan_model(path, (str(fast), "64"), overwrite_inputs=overwrite)
+            if plan_gate(graph).passes:
+                break
+        assert len(graph.stages) == 1
+        least.append(fast)
+        plan = tmp_path / "model.tgrs"
+        plan.write_bytes(emit_binary_bytes(graph))
+        with Session(plan) as session:
+            rng = np.random.default_rng(5)
+            feeds = {item["name"]: rng.standard_normal(item["shape"]).astype(np.float32)
+                     for item in session.inputs}
+            outputs.append([value.tobytes() for value in session.run(feeds).values()])
+            assert session.memory["fast_peak_bytes"] <= graph.stages[0].peak_bytes <= fast
+    assert least[1] < least[0]
+    assert outputs[0] == outputs[1]
+
+
+def test_compile_and_analyze_take_the_option(tmp_path):
+    path, plan = _convs(tmp_path), tmp_path / "model.tgrs"
+    runner = CliRunner()
+    for option, expected in (([], False), (["--allow-input-overwrite"], True)):
+        result = runner.invoke(cli, ["compile", str(path), "-m", "8K+1M", "-o", str(plan), *option])
+        assert result.exit_code == 0, result.output
+        assert read_binary_plan(plan.read_bytes())["overwrite_inputs"] is expected
+    result = runner.invoke(cli, ["analyze", str(path), "-m", "8K+1M", "--allow-input-overwrite"])
+    assert result.exit_code == 0, result.output

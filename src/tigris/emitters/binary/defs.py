@@ -131,6 +131,8 @@ FLAG_QUANTIZE_TIES_EVEN = 0x02
 # Schema 12+: float32 is multiplied by the float32 reciprocal of the scale
 # (PyTorch quantize_per_tensor) instead of divided by it, then rounded as above.
 FLAG_QUANTIZE_RECIPROCAL = 0x04
+# A stage may write its output over inputs nothing reads again, model inputs included.
+FLAG_OVERWRITE_INPUTS = 0x08
 
 # Tensor flags
 TENSOR_FLAG_CONSTANT = 0x01

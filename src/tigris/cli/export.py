@@ -18,7 +18,6 @@ from tigris.utils import fmt_bytes, plural
 LIMIT_NOT_MET = 3
 
 CPU_HELP = "ExecuTorch: the firmware's Cortex-M core, M0 to M85; read from the program by default"
-OVERWRITE_HELP = "ExecuTorch: reuse the model input's memory once it has been read"
 MACS_HELP = "ExecuTorch: limit on recomputed MACs, e.g. 5%"
 
 
@@ -276,7 +275,8 @@ def _share(ctx, param, value):
 
 
 cpu_option = click.option("--cpu", default=None, callback=_cpu, help=CPU_HELP)
-overwrite_option = click.option("--allow-input-overwrite", is_flag=True, help=OVERWRITE_HELP)
+overwrite_option = click.option("--allow-input-overwrite", is_flag=True,
+                                help="Reuse the model input's memory once it has been read")
 macs_option = click.option("--max-extra-macs", "max_extra_macs", metavar="PERCENT",
                            default=None, callback=_share, help=MACS_HELP)
 
@@ -305,7 +305,8 @@ _PTE_OPTIONS = {"cpu": "--cpu", "allow_input_overwrite": "--allow-input-overwrit
                    "arm-none-eabi has 4-byte pointers and enums sized to their values, ilp32 "
                    "4-byte pointers and enums, lp64 8-byte pointers")
 @cpu_option
-@overwrite_option
+@click.option("--allow-input-overwrite", is_flag=True,
+              help="ExecuTorch: reuse the model input's memory once it has been read")
 @click.option("--arena", metavar="SIZE", default=None, callback=_size,
               help="ExecuTorch: planned buffer limit, e.g. 64K")
 @click.option("--method", metavar="SIZE", default=None, callback=_size,

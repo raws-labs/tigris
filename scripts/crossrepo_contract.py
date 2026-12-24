@@ -140,10 +140,12 @@ def _compile_plan(
     xip: bool,
     units: tuple[str, ...] = (),
     int8_io: bool = False,
+    overwrite_inputs: bool = False,
 ) -> dict:
     budgets = (mem_budget,) if slow_budget is None else (mem_budget, slow_budget)
     # Stated units replace the planned ones, so the weights are reserved for those.
-    graph = plan_model(model_path, budgets, compress=None if units else compression, int8_io=int8_io)
+    graph = plan_model(model_path, budgets, compress=None if units else compression, int8_io=int8_io,
+                       overwrite_inputs=overwrite_inputs)
     if units:
         lay_out(graph, graph.budget.fast, *units)
         if compression:
@@ -1028,6 +1030,7 @@ def _prepare_case(case: ContractCase, work_dir: Path) -> tuple[Path, dict, list[
         xip=case.xip,
         units=case.units,
         int8_io=case.int8_io,
+        overwrite_inputs=case.overwrite_inputs,
     )
     _assert_plan_mode(case, plan)
     reference_outputs = list(case.recorded_outputs) or _reference_session(
@@ -1261,6 +1264,18 @@ def _run_case(
                    [str(plain["_compiler_scheduled_peak"])], "uncompressed execution")
         if outputs_path.read_bytes() != plain_outputs.read_bytes():
             raise AssertionError(f"{case.name}: outputs differ from the uncompressed plan")
+    if case.overwrite_inputs:
+        apart_path = case_dir / "apart.tgrs"
+        apart = _compile_plan(compile_path, apart_path, mem_budget=case.mem_budget,
+                              slow_budget=case.slow_budget, compression=case.compression,
+                              xip=case.xip, units=case.units, int8_io=case.int8_io)
+        if plan["_compiler_slow_peak"] >= apart["_compiler_slow_peak"]:
+            raise AssertionError(f"{case.name}: writing over inputs saves no slow memory")
+        apart_outputs = case_dir / "apart.bin"
+        runner.run(case.name, apart, apart_path, inputs_path, apart_outputs,
+                   [str(apart["_compiler_scheduled_peak"])], "execution that keeps its inputs")
+        if outputs_path.read_bytes() != apart_outputs.read_bytes():
+            raise AssertionError(f"{case.name}: outputs differ from the plan that keeps its inputs")
     print(f"PASS {case.name} memory-contract" + (" no-slow" if without_slow else "")
           + (" accelerated" if accelerated else ""))
     return plan_path
@@ -1937,6 +1952,27 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
                                                       tiled=True), exact_untiled=True,
                          tiled_operators=(kind,))
                  for q in (False, True) for kind in ("Gather", "GatherND", "DynamicUpdateSlice"))
+    # Chains, stripes, row bands and stages that run whole.
+    overwriting = {
+        "float_split_chain", "float_chained_normalization", "float_cotiled_gate_chain",
+        "float_tiled_chain_lz4", "int8_strided_pointwise_chain", "float_squeeze_excitation",
+        "float_tiled_averagepool", "int8_banded_max",
+        "float_rank2_row_band_squareddifference_constant", "gru_bands"}
+    cases.extend([replace(case, name=case.name + "_overwrite", overwrite_inputs=True,
+                          exact_untiled=False, exact_uncompressed=False, exact_slow=False)
+                  for case in cases if case.name in overwriting])
+    # Operators write over their inputs, so these stages run whole.
+    cases = [replace(case, expect_tiled=False, expect_chain=False)
+             if case.name == "float_chained_normalization_overwrite" else case for case in cases]
+    cases.extend(replace(case, name=case.name + "_overwrite", overwrite_inputs=True, mem_budget="6656",
+                         slow_budget="11K", units=(), expect_tiled=False, expect_chain=False,
+                         expect_line_buffered=False)
+                 for case in cases if case.name == "int8_mobilenet_v3_block")
+    # A padded Conv in bands over its input: the edge bands have uneven pads, which ESP-NN
+    # takes through a buffer its adapter has to reserve.
+    cases.extend(replace(case, name=case.name + "_overwrite", overwrite_inputs=True, mem_budget="320",
+                         slow_budget="64K", units=(), expect_tiled=False, expect_chain=False)
+                 for case in cases if case.name == "int8_interface_conv_relu")
     unrouted = set(_ROUTINGS) - {case.name for case in cases} - {"lstm_unrolled"}
     if unrouted:
         raise AssertionError(f"vendor routing stated for cases the gate does not run: {sorted(unrouted)}")
