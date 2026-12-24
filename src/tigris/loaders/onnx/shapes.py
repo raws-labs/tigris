@@ -8,6 +8,7 @@ subgraph keeps downstream tensors at unknown rank until it is folded away.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -110,7 +111,8 @@ _ARITHMETIC = frozenset({"Add", "Sub", "Mul", "Div", "Pow"})
 # exporter does to the gate weights of a recurrent layer, so the result is never
 # larger than those operands and is folded at any size.
 _REARRANGING = frozenset({"Concat", "Unsqueeze", "Squeeze", "Reshape", "Slice", "Transpose"})
-_COMPUTED = _ARITHMETIC | _REARRANGING | {"Cast", "Sqrt", "Reciprocal", "Neg", "Min", "Max", "Gather"}
+_COMPUTED = _ARITHMETIC | _REARRANGING | {"Cast", "Sqrt", "Reciprocal", "Neg", "Min", "Max", "Gather",
+                                          "ConstantOfShape"}
 
 
 def constant_value(attrs: dict) -> np.ndarray | None:
@@ -204,6 +206,12 @@ def _compute(kind: str, attrs: dict, values: list) -> np.ndarray | None:
         return left / right
     if kind == "Concat":
         return np.concatenate([np.atleast_1d(v) for v in values], axis=int(attrs.get("axis", 0)))
+    if kind == "ConstantOfShape":
+        extents = [int(extent) for extent in first]
+        if math.prod(extents) > MAX_FOLDED_ELEMENTS:
+            return None
+        fill = numpy_helper.to_array(attrs["value"]) if "value" in attrs else np.zeros(1, np.float32)
+        return np.full(extents, fill.item(), fill.dtype)
     if kind == "Gather":
         return np.take(first, values[1], axis=int(attrs.get("axis", 0)))
     if kind == "Unsqueeze":

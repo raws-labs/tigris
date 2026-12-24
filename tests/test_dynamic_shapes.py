@@ -11,7 +11,7 @@ from onnx import TensorProto, helper, numpy_helper
 from tigris.cli import cli
 from tigris.loaders import load_model
 from tigris.loaders.onnx.loader import resolve_shapes
-from tigris.loaders.onnx.shapes import bind_free_dims
+from tigris.loaders.onnx.shapes import MAX_FOLDED_ELEMENTS, bind_free_dims, static_value
 
 from conftest import save_onnx
 
@@ -171,6 +171,56 @@ def test_folded_model_loads_end_to_end(tmp_path):
     graph = load_model(path)
 
     assert graph.tensors["output"].shape == (1, 16)
+
+
+def test_pads_built_from_a_constant_of_shape_are_folded(tmp_path):
+    """The chain PyTorch's exporter writes for a reflect pad of (0, 2) on a rank-3 tensor."""
+    ints = {"given": [0, 2], "missing": [4], "pairs": [-1, 2], "flat": [-1],
+            "last": [-1], "before_first": [-9223372036854775807], "axis": [0], "back": [-1]}
+    initializers = [numpy_helper.from_array(np.array(value, np.int64), name)
+                    for name, value in ints.items()]
+    zero = numpy_helper.from_array(np.zeros(1, np.int64))
+    nodes = [
+        helper.make_node("ConstantOfShape", ["missing"], ["zeros"], value=zero),
+        helper.make_node("Concat", ["given", "zeros"], ["all"], axis=0),
+        helper.make_node("Reshape", ["all", "pairs"], ["table"]),
+        helper.make_node("Slice", ["table", "last", "before_first", "axis", "back"], ["reversed"]),
+        helper.make_node("Transpose", ["reversed"], ["columns"], perm=[1, 0]),
+        helper.make_node("Reshape", ["columns", "flat"], ["row"]),
+        helper.make_node("Cast", ["row"], ["pads"], to=TensorProto.INT64),
+        helper.make_node("Pad", ["input", "pads"], ["output"], mode="reflect"),
+    ]
+    path = save_onnx(
+        tmp_path, "pad_chain", nodes,
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 1, 8])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, None)],
+        initializers, opset=17, ir_version=8)
+
+    model = onnx.load(str(path))
+    resolve_shapes(model)
+
+    assert [node.op_type for node in model.graph.node] == ["Pad"]
+    assert [d.dim_value for d in model.graph.output[0].type.tensor_type.shape.dim] == [1, 1, 10]
+
+
+@pytest.mark.parametrize("extents, attrs, expected", [
+    ([2, 3], {}, np.zeros((2, 3), np.float32)),
+    ([3], {"value": numpy_helper.from_array(np.array([7], np.int64))}, np.full(3, 7, np.int64)),
+    ([], {}, np.zeros((), np.float32)),
+    ([MAX_FOLDED_ELEMENTS], {}, np.zeros(MAX_FOLDED_ELEMENTS, np.float32)),
+    ([MAX_FOLDED_ELEMENTS + 1], {}, None),
+    ([1 << 40, 1 << 40], {}, None),
+    ([-1], {}, None),
+], ids=["default fill", "int64 fill", "scalar", "at the limit", "above the limit", "huge", "negative"])
+def test_constant_of_shape_value(extents, attrs, expected):
+    value = static_value("ConstantOfShape", attrs, ["shape"],
+                         {"shape": np.array(extents, np.int64)}.get, lambda name: None)
+
+    if expected is None:
+        assert value is None
+    else:
+        assert value.dtype == expected.dtype
+        np.testing.assert_array_equal(value, expected, strict=True)
 
 
 def test_cli_warns_about_a_bound_dimension(tmp_path):
