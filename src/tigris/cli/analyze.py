@@ -114,7 +114,7 @@ def _report(ag, findings, budget: int, source: str, tflm_arena: int | None, smal
 
 
 def smallest_fit(model: str, fitting_budget: int, slow: int, flash: int, peak: int, input_shape,
-                 int8_io: bool) -> tuple[dict | None, object]:
+                 int8_io: bool, overwrite_inputs: bool = False) -> tuple[dict | None, object]:
     """The smallest fast budget at which compile writes a plan with the slow
     budget `slow` (0: unbounded) and the flash budget `flash` (0: none), as
     the report's smallest_fit. Candidates are the multiples of TENSOR_ALIGN
@@ -131,7 +131,7 @@ def smallest_fit(model: str, fitting_budget: int, slow: int, flash: int, peak: i
     from tigris.analysis.validation import plan_gate
 
     # Planning changes the graph it is given, so each candidate plans a copy.
-    loaded = pipeline.load(model, input_shape, int8_io=int8_io)
+    loaded = pipeline.load(model, input_shape, int8_io=int8_io, overwrite_inputs=overwrite_inputs)
 
     def refusal(multiple: int):
         """What stops compile writing a plan at this candidate (None: it
@@ -228,14 +228,15 @@ def _refusal(ag, gate, measured: bytes = b""):
     return None
 
 
-def _lz4_compiles(model: str, mem: tuple[str, ...], input_shape, int8_io: bool) -> bool:
+def _lz4_compiles(model: str, mem: tuple[str, ...], input_shape, int8_io: bool,
+                  overwrite_inputs: bool) -> bool:
     """Whether compile -c lz4 writes a plan at these budgets: the fast arena
     also holds each stage's decompressed weights, which can leave too little."""
     from tigris.analysis.validation import plan_gate
 
     try:
         graph = _planned(model, mem, compress="lz4", input_shapes=input_shape,
-                         report_bindings=False, int8_io=int8_io)
+                         report_bindings=False, int8_io=int8_io, overwrite_inputs=overwrite_inputs)
     except click.ClickException:
         return False
     return plan_gate(graph).passes
@@ -505,7 +506,8 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
             refuse_options(ctx, _COMPILED_OPTIONS, "ONNX, TFLite and .pt2 models")
             _analyze_pte(path, cpu, allow_input_overwrite, max_extra_macs, as_json)
             return
-    refuse_options(ctx, _PTE_OPTIONS, "ExecuTorch programs")
+    refuse_options(ctx, {name: option for name, option in _PTE_OPTIONS.items()
+                         if name != "allow_input_overwrite"}, "ExecuTorch programs")
 
     if as_json and trace:
         raise click.UsageError("--json and --trace are two different outputs; choose one")
@@ -516,7 +518,7 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
     budget = mem_pools[0] if mem_pools else 0
     slow_budget = mem_pools[1] if len(mem_pools) > 1 else 0
     ag = _planned(model, mem, input_shapes=input_shape, report_bindings=not as_json,
-                  int8_io=int8_io)
+                  int8_io=int8_io, overwrite_inputs=allow_input_overwrite)
     ag.budget = replace(ag.budget, flash=flash_budget)
     if trace:
         from tigris.cli.trace import trace_model
@@ -534,7 +536,7 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
     refusal = _refusal(ag, findings.gate, findings.plan) if supported and budget > 0 else None
     writes = supported and budget > 0 and refusal is None
     smallest, judged = (smallest_fit(model, budget if writes else 0, slow_budget, flash_budget,
-                                     peak, input_shape, int8_io)
+                                     peak, input_shape, int8_io, allow_input_overwrite)
                         if supported else (None, None))
     if budget <= 0:
         writes = smallest is not None and smallest["budget_bytes"] is not None
@@ -551,7 +553,7 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
     plan_mem = mem or ((str(ag.mem_budget),) if ag.mem_budget else ())
     if findings.lz4_plan_size_bytes and not (
             supported and not findings.blocking_stages
-            and _lz4_compiles(model, plan_mem, input_shape, int8_io)):
+            and _lz4_compiles(model, plan_mem, input_shape, int8_io, allow_input_overwrite)):
         findings.lz4_plan_size_bytes = 0
     from tigris.cli.trace import traffic as measure_traffic
     traffic = measure_traffic(ag) if supported and not unwritable else None

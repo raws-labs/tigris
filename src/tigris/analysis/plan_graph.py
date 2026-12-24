@@ -95,6 +95,13 @@ def graph_from_plan(plan: dict, fast_reserve: int = 0) -> AnalyzedGraph:
             op = OpNode(name=f"op{index}", op_type=OP_TYPE_BY_CODE[record["op_type"]],
                         inputs=[names[i] for i in record["inputs"]],
                         outputs=[names[i] for i in record["outputs"]], step=step)
+            if op.op_type in _HEIGHT_SPATIAL_OPS or op.op_type == "Conv1D":
+                window = record["spatial"]
+                op.attrs.update(
+                    kernel_shape=[window["kernel_h"], window["kernel_w"]],
+                    strides=[window["stride_h"], window["stride_w"]],
+                    dilations=[window["dilation_h"], window["dilation_w"]],
+                    pads=[window[f"pad_{side}"] for side in ("top", "left", "bottom", "right")])
             if op.op_type in CONTROL_FLOW and index in attrs:
                 for key, graph in zip(CONTROL_FLOW[op.op_type],
                                       struct.unpack("<2H", attrs[index])):
@@ -139,7 +146,8 @@ def graph_from_plan(plan: dict, fast_reserve: int = 0) -> AnalyzedGraph:
             model_inputs=inputs, model_outputs=outputs, stages=stages, budget=budget,
             state_ports=ports, schema_version=plan["version"],
             quantize_ties_even=plan["quantize_ties_even"],
-            quantize_reciprocal=plan["quantize_reciprocal"]))
+            quantize_reciprocal=plan["quantize_reciprocal"],
+            overwrite_inputs=plan["overwrite_inputs"] and not plan["subgraphs"]))
     # Every graph names the graphs it runs by their place in the plan.
     for graph in graphs:
         graph.subgraphs = graphs

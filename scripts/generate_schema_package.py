@@ -30,6 +30,7 @@ def schema_package() -> dict[str, object]:
             "payload_length_bits": 8,
         },
         "header_flags": {
+            "overwrite_inputs": defs.FLAG_OVERWRITE_INPUTS,
             "quantize_reciprocal": defs.FLAG_QUANTIZE_RECIPROCAL,
             "quantize_ties_even": defs.FLAG_QUANTIZE_TIES_EVEN,
             "xip": defs.FLAG_XIP,

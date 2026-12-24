@@ -15,7 +15,13 @@ from tigris.analysis.partition_spatial import (
     _get_stage_spatial_params,
     _row_view,
     _stage_is_row_tiled,
+    _independent_band,
+    solve_tile_plan,
+    TileCategory,
+    _window,
+    op_category,
 )
+from tigris.emitters.binary.defs import TILE_BAND_KIND_LEADING, TILE_BAND_KIND_STRIPE
 from tigris.analysis.broadcast import COMPARISONS, DENSE, LOGICAL_BINARY, PERIODIC, is_constant, stored_operands
 from tigris.capabilities import effective_operators
 from tigris.operator_contract import (
@@ -30,6 +36,7 @@ from tigris.graph.ir import (
     OpNode,
     QuantParam,
     Stage,
+    serialized_axis_map,
 )
 
 
@@ -892,7 +899,8 @@ def untiled_stage_spill(
     """Bytes a stage run in one pass pushes into slow memory on its own.
 
     The executor allocates each operator's output in the fast pool, compacts
-    when that fails, and falls back to slow when it still does not fit. What
+    when that fails, writes over an input that ends there where the plan allows
+    it, and falls back to slow when it still does not fit. What
     lands in slow stays there for the rest of the stage: nothing compacts the
     slow pool until the stage is over. So a stage whose working set exceeds
     the fast pool leaves a trail of intermediates in slow that no boundary
@@ -953,7 +961,12 @@ def untiled_stage_spill(
                 placed.add(name)
                 continue
             size = sized(name)
-            if sum(live.values()) + size <= capacity:
+            over = sum(live.values()) + size - capacity
+            if over > 0:
+                over -= max((saved for source, saved in operator_overwrites(ag, stage.op_indices[position]).items()
+                             if group_last[group := alias.get(source, source)] == position
+                             and group in live and group not in kept), default=0)
+            if over <= 0:
                 live[name] = size
             elif outputs_in_fast or name not in outputs:
                 # A stage output that lands in slow is already counted as a
@@ -975,7 +988,8 @@ def written_in_place(ag: AnalyzedGraph, stage: Stage, fast_total: int) -> tuple[
     scatters the result back to the same rows, so one buffer can carry both
     tensors. The runtime does that whenever the two agree on size and on row
     view, nothing after the stage reads the input, and the input is not a
-    model input, whose buffer belongs to the caller. Nor is it an output: the
+    model input, whose buffer belongs to the caller, unless the plan lets
+    stages overwrite those. Nor is it an output: the
     runtime keeps a model, state or subgraph output until the run or the
     subgraph ends, so nothing is written over it. To the analysis a state
     output is a model output, and so is a control-flow body's output in the
@@ -989,10 +1003,11 @@ def written_in_place(ag: AnalyzedGraph, stage: Stage, fast_total: int) -> tuple[
     """
     plan = stage.tile_plan
     if (len(stage.input_tensors) != 1 or len(stage.output_tensors) != 1
-            or plan is None or not plan.tileable or plan.axis != TILE_AXIS_HEIGHT_OR_LENGTH):
+            or plan is None or not plan.tileable or plan.axis != TILE_AXIS_HEIGHT_OR_LENGTH
+            or plan.band_kind == TILE_BAND_KIND_LEADING):
         return None
     src, dst = stage.input_tensors[0], stage.output_tensors[0]
-    if src in ag.model_inputs or src in ag.model_outputs:
+    if src in ag.model_outputs or (src in ag.model_inputs and not ag.overwrite_inputs):
         return None
     in_info, out_info = ag.tensors.get(src), ag.tensors.get(dst)
     if (in_info is None or out_info is None or in_info.size_bytes != out_info.size_bytes
@@ -1006,6 +1021,108 @@ def written_in_place(ag: AnalyzedGraph, stage: Stage, fast_total: int) -> tuple[
     if any(src in op.inputs for op in ag.ops[stage.op_indices[-1] + 1:]):
         return None
     return dst, src
+
+
+def overwrite_lead(row_in: int, row_out: int, rows: int, stride: int, pad: int) -> int:
+    """Bytes an input starts above the output written over it, so that no band
+    writes input rows a later band reads.
+
+    Once output rows [0, r) are written, the next band reads from input row
+    max(0, r * stride - pad). The lead is the largest excess of the bytes
+    written over the bytes no longer needed, linear on both sides of
+    r = pad / stride. Mirrors overwrite_lead in the runtime.
+    """
+    knee = pad // stride
+    return max(0, *(r * row_out - max(0, r * stride - pad) * row_in
+                    for r in (min(at, rows - 1) for at in (knee, knee + 1, rows - 1))))
+
+
+def overwritten_bytes(ag: AnalyzedGraph, group: list[Stage], last_read: dict[str, int]) -> int:
+    """Slow bytes a unit that runs in bands of rows saves by writing the output of
+    its last operator over the largest input that ends with its first stage.
+    Mirrors place_band_outputs in the runtime."""
+    first, last = group[0], group[-1]
+    if not ag.overwrite_inputs:
+        return 0
+    if len(group) == 1 and first.tile_plan.band_kind != TILE_BAND_KIND_STRIPE:
+        return 0
+    name = ag.ops[last.op_indices[-1]].outputs[0]
+    out = ag.tensors[name]
+    rows_out = _serialized_rows(out)
+    if name not in last.output_tensors or rows_out is None:
+        return 0
+    stride, pad, weight_shapes = 1, 0, _ag_weight_shapes(ag)
+    for op in (ag.ops[i] for stage in group for i in stage.op_indices):
+        category = op_category(op)
+        if category is TileCategory.UPSAMPLE:
+            return 0
+        if category in (TileCategory.CONV, TileCategory.POOL):
+            pad += int((op.attrs.get("pads") or (0,))[0]) * stride
+            stride *= _window(op, 0, weight_shapes)[1]
+    # An input one row high is broadcast over the bands, which need it whole.
+    rows_in = max(_serialized_rows(ag.tensors[name]) or 0 for name in first.input_tensors)
+    size_in = max((ag.tensors[name].size_bytes for name in first.input_tensors
+                   if last_read[name] <= first.op_indices[-1]
+                   and _serialized_rows(ag.tensors[name]) == rows_in), default=0)
+    if not size_in:
+        return 0
+    lead = align_up(overwrite_lead(size_in // rows_in, out.size_bytes // rows_out, rows_out, stride, pad))
+    size_out = align_up(out.size_bytes)
+    return max(0, align_up(size_in) + size_out - max(size_out, lead + align_up(size_in)))
+
+
+def operator_overwrites(ag: AnalyzedGraph, index: int) -> dict[str, int]:
+    """Fast bytes an operator saves by writing its output over each input that
+    could end with it. The runtime then runs it in bands of rows, one row at
+    the least, so the input starts one more output row above the output.
+    Mirrors place_op_over_input in the runtime."""
+    op = ag.ops[index]
+    names = [name for name in op.inputs if name in ag.tensors and not ag.tensors[name].is_constant]
+    if (not ag.overwrite_inputs or not names or len(op.outputs) != 1
+            or any(len(ag.tensors[name].shape) != 4 for name in (*names, *op.outputs))
+            or op_category(op) not in (TileCategory.CONV, TileCategory.POOL, TileCategory.POINTWISE)
+            or _independent_band(ag, op, row_tiled=False)):
+        return {}
+    out = ag.tensors[op.outputs[0]]
+    rows_out = _serialized_rows(out)
+    plan = solve_tile_plan(ag, Stage(0, [index], names, list(op.outputs)), 1 << 30)
+    if rows_out is None or plan is None or not plan.tileable or plan.band_kind != TILE_BAND_KIND_STRIPE:
+        return {}
+    stride, pad = 1, 0
+    if op_category(op) in (TileCategory.CONV, TileCategory.POOL):
+        stride = _window(op, 0, _ag_weight_shapes(ag))[1]
+        pad = int((op.attrs.get("pads") or (0,))[0])
+    rows_in = max(_serialized_rows(ag.tensors[name]) or 0 for name in names)
+    row_out, size_out = out.size_bytes // rows_out, align_up(out.size_bytes)
+    saved = {}
+    for name in names:
+        info = ag.tensors[name]
+        if _serialized_rows(info) != rows_in or name in ag.model_outputs:
+            continue
+        lead = overwrite_lead(info.size_bytes // rows_in, row_out, rows_out, stride, pad) + row_out
+        size = align_up(info.size_bytes)
+        if (less := size + size_out - max(size_out, align_up(lead) + size)) > 0:
+            saved[name] = less
+    return saved
+
+
+def _serialized_rows(info) -> int | None:
+    """Rows along the serialized axis 1 of a batch-1 tensor of rank 3 or more, else None."""
+    if len(info.shape) not in (3, 4) or info.shape[0] != 1:
+        return None
+    return int(info.shape[serialized_axis_map(len(info.shape), info.layout).index(1)]) or None
+
+
+def whole_stage_overwrite(ag: AnalyzedGraph, stage: Stage, last_read: dict[str, int], spilled: int) -> int:
+    """Slow bytes a stage that runs whole saves by giving the slow memory of the
+    inputs nothing reads again to its outputs and to the `spilled` bytes of its
+    operators. It loads those inputs before it writes anything."""
+    if not ag.overwrite_inputs:
+        return 0
+    ended = sum(align_up(ag.tensors[name].size_bytes) for name in stage.input_tensors
+                if last_read[name] <= stage.op_indices[-1])
+    stored = sum(align_up(ag.tensors[name].size_bytes) for name in stage.output_tensors)
+    return min(ended, stored + spilled)
 
 
 def row_band_aliases(ag: AnalyzedGraph, fast_total: int) -> dict[str, str]:
@@ -1138,7 +1255,10 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
         group_peak = interval_bytes(min(steps), max(steps))
         control = any(ag.ops[i].op_type in CONTROL_FLOW for i in steps)
         if len(group) == 1 and not control and runs_whole(ag, group[0], fast_total):
-            group_peak += untiled_stage_spill(ag, group[0], fast_total)
+            spilled = untiled_stage_spill(ag, group[0], fast_total)
+            group_peak += spilled - whole_stage_overwrite(ag, group[0], last_read, spilled)
+        elif not control:
+            group_peak -= overwritten_bytes(ag, group, last_read)
         # A control-flow stage holds its own tensors while the subgraph it
         # runs holds its peak beside them.
         group_peak += max((slow_pool_usage(ag.subgraphs[index], body=True).slow_peak_bytes

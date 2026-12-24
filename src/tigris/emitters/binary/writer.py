@@ -46,6 +46,7 @@ from .defs import (
     ACT_RELU,
     ACT_RELU6,
     COMPRESS_LZ4,
+    FLAG_OVERWRITE_INPUTS,
     FLAG_QUANTIZE_RECIPROCAL,
     FLAG_QUANTIZE_TIES_EVEN,
     FLAG_XIP,
@@ -1859,6 +1860,8 @@ def _emit(
     header_flags = FLAG_QUANTIZE_TIES_EVEN if ag.quantize_ties_even else 0
     if ag.quantize_reciprocal:
         header_flags |= FLAG_QUANTIZE_RECIPROCAL
+    if ag.overwrite_inputs:
+        header_flags |= FLAG_OVERWRITE_INPUTS
     if xip:
         header_flags |= FLAG_XIP
     header = HEADER_STRUCT.pack(

@@ -602,7 +602,7 @@ def test_reader_accepts_known_header_flags(flags):
     assert plan["quantize_reciprocal"] == bool(flags & defs.FLAG_QUANTIZE_RECIPROCAL)
 
 
-@pytest.mark.parametrize("flags", [0x8, 0x80000000])
+@pytest.mark.parametrize("flags", [0x10, 0x80000000])
 def test_reader_rejects_unknown_header_flags_from_schema_12(flags):
     data = bytearray((Path(__file__).parent / "schema_compat" / "schema-v12-quantize-ties-even.tgrs").read_bytes())
     struct.pack_into("<I", data, 44, flags | defs.FLAG_QUANTIZE_TIES_EVEN)
