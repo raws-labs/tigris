@@ -2183,8 +2183,10 @@ class ChainTiles:
         one, two = (np.array(_chain_buffers(
             ag, chain_stages, _back_propagate_tile_heights(params, rows), weight_shapes)) for rows in (1, 2))
         self._first, self._more = one[:, 0] * one[:, 1], one[:, 0] * (two - one)[:, 1]
-        # Chain members hold rank-4 NCHW tensors only (_is_stage_tileable).
-        self.output_height = int(ag.tensors[chain_stages[-1].output_tensors[0]].shape[2])
+        # Chain members hold rank-4 NCHW tensors only (_is_stage_tileable). The tiles cover the last
+        # operator's rows: a stage output written ahead of a spatial operator can have more.
+        last_op = ag.ops[chain_stages[-1].op_indices[-1]]
+        self.output_height = int(ag.tensors[last_op.outputs[0]].shape[2])
 
     def fast_bytes(self, rows: int) -> int:
         """The fast memory a tile of `rows` output rows needs."""

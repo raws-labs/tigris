@@ -3,7 +3,7 @@
 import numpy as np
 import onnx
 import pytest
-from onnx import TensorProto, helper
+from onnx import TensorProto, helper, numpy_helper
 
 from tigris.analysis.partition_spatial import (
     _back_propagate_tile_heights,
@@ -15,6 +15,7 @@ from tigris.analysis.partition_spatial import (
     _stage_2d_eligible,
 )
 from tigris.analysis.planner import Planner
+from tigris.analysis.validation import plan_gate
 from tigris.emitters.binary.defs import TILE_BAND_KIND_HW, TILE_BAND_KIND_STRIPE
 from tigris.emitters.binary.reader import read_binary_plan
 from tigris.emitters.binary.writer import emit_binary_bytes
@@ -1235,3 +1236,62 @@ def test_analyze_reports_each_graphs_unchained_runs(tmp_path):
     # A compressed plan's chain also holds decompressed weights, which the figure leaves out.
     assert [click.unstyle(cell) for cell in unchained_row(runs, 2, True)] == [
         "unchained in subgraph 2", "1.44 MiB", "between 3 stages in 1 run, through slow memory"]
+
+
+def _uneven_model(tmp_path, nodes, inputs, outputs, weights):
+    rng = np.random.default_rng(11)
+    inputs, outputs = ([helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+                        for name, shape in values] for values in (inputs, outputs))
+    return save_onnx(tmp_path, "uneven", nodes, inputs, outputs,
+                     [numpy_helper.from_array(rng.standard_normal(shape).astype(np.float32), name)
+                      for name, shape in weights])
+
+
+def test_a_chain_member_reads_inputs_of_one_height(tmp_path, require_host_library):
+    """The second operand joins behind a window that cuts rows, so it is shorter than the first
+    input and no tile loads the same rows of both."""
+    from tigris.runtime import Session
+
+    path = _uneven_model(tmp_path, [
+        helper.make_node("Conv", ["x", "w1"], ["a"], kernel_shape=[3, 3]),
+        helper.make_node("Add", ["a", "x_short"], ["b"]),
+        helper.make_node("Conv", ["b", "w2"], ["y"], kernel_shape=[3, 3])],
+        [("x", [1, 1, 19, 13]), ("x_short", [1, 9, 17, 11])], [("y", [1, 2, 15, 9])],
+        [("w1", (9, 1, 3, 3)), ("w2", (2, 9, 3, 3))])
+    ran = 0
+    for fast in range(1024, 12289, 1024):
+        graph = plan_model(path, (str(fast), "1M"))
+        for stage in graph.stages:
+            if stage.chain_len >= 2:
+                assert len({graph.tensors[name].shape[2] for name in stage.input_tensors}) == 1
+        if not plan_gate(graph).passes:
+            continue
+        plan = tmp_path / "model.tgrs"
+        plan.write_bytes(emit_binary_bytes(graph))
+        with Session(plan) as session:
+            session.run({item["name"]: np.ones(item["shape"], np.float32) for item in session.inputs})
+        ran += 1
+    assert ran
+
+
+def test_a_chain_covers_the_rows_of_its_last_operator(tmp_path, require_host_library):
+    """The last stage also stores the output ahead of an unpadded window, which has more rows."""
+    from tigris.runtime import Session
+
+    path = _uneven_model(tmp_path, [
+        helper.make_node("Relu", ["x"], ["a"]),
+        helper.make_node("Conv", ["a", "w1"], ["b"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+        helper.make_node("Conv", ["b", "w2"], ["y"], kernel_shape=[3, 3])],
+        [("x", [1, 3, 39, 7])], [("b", [1, 8, 39, 7]), ("y", [1, 9, 37, 5])],
+        [("w1", (8, 3, 3, 3)), ("w2", (9, 8, 3, 3))])
+    outputs = set()
+    for fast, units in ((1 << 20, "0-2"), (8192, "0+1-2"), (10240, "0+1-2"), (12288, "0+1-2")):
+        graph = lay_out(load(path), fast, units)
+        assert plan_gate(graph).passes
+        assert graph.stages[0].chain_len == (2 if "+" in units else 0)
+        plan = tmp_path / "model.tgrs"
+        plan.write_bytes(emit_binary_bytes(graph))
+        with Session(plan) as session:
+            x = np.random.default_rng(3).standard_normal((1, 39, 7, 3)).astype(np.float32)
+            outputs.add(b"".join(value.tobytes() for value in session.run({"x": x}).values()))
+    assert len(outputs) == 1

@@ -210,8 +210,11 @@ class Planner:
     def _streams(self, first: int, last: int) -> bool:
         """Whether a stage over the span can be a member of a chain."""
         stage = self.stage(first, last)
+        # A tile loads the same rows of every input, so one that joins behind a
+        # window with another height cannot stream.
+        heights = {self.ag.tensors[name].shape[2:3] for name in stage.input_tensors}
         return (len(stage.input_tensors) <= _MAX_IO[0] and len(stage.output_tensors) <= _MAX_IO[1]
-                and _is_stage_tileable(self.ag, stage))
+                and len(heights) == 1 and _is_stage_tileable(self.ag, stage))
 
     def _chains(self, first: int, end: int | None = None) -> list[tuple[_Span, ...]]:
         """The chains that start at `first`, one per operator one can end at: those that some
