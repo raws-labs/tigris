@@ -208,7 +208,7 @@ See [Contributing](CONTRIBUTING.md) for native-library staging and wheel builds.
 
 ## Maintainer
 
-TiGrIS is maintained by RAWS Labs. For applied embedded-ML engineering or collaboration, see [raws.at](https://www.raws.at/).
+TiGrIS is maintained by RAWS Labs. RAWS also takes on extensions, such as support for a new model, runtime or board, and their upkeep: see [raws.at](https://www.raws.at/).
 
 ## Development
 
