@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import onnx
 import pytest
+from click.testing import CliRunner
 from onnx import TensorProto, helper, numpy_helper
 
 from tigris import (
@@ -18,6 +19,7 @@ from tigris import (
     TILE_AXIS_HEIGHT_OR_LENGTH,
     TILE_AXIS_HW,
 )
+from tigris.cli import cli
 from tigris.emitters.binary import defs
 from tigris.emitters.binary.defs import (
     HEADER_SIZE,
@@ -38,6 +40,7 @@ from tigris.emitters.binary.reader import read_binary_plan
 from tigris.emitters.binary.writer import (
     _build_quant_params,
     _build_tile_plans,
+    _pack_spatial_attrs,
     emit_binary,
     emit_binary_bytes,
 )
@@ -737,6 +740,46 @@ def test_a_mean_over_a_stored_axis_is_emitted_where_the_runtime_holds_it(
     axes = [a for a in plan["op_attributes"] if a["type"] == OP_ATTR_AXES]
     assert len(axes) == 1
     assert list(axes[0]["data"]) == [2]
+
+
+@pytest.mark.parametrize("attribute, label, count, limit", [
+    ("kernel_shape", "kernel", 2, 255), ("strides", "stride", 2, 255),
+    ("pads", "padding", 4, 65535), ("dilations", "dilation", 2, 65535),
+    ("group", "group count", 1, 65535)])
+def test_a_window_attribute_past_its_plan_field_is_refused(attribute, label, count, limit):
+    def pack(position, value):
+        values = [1] * count
+        values[position] = value
+        attrs = {"kernel_shape": [1, 1], attribute: values[0] if attribute == "group" else values}
+        return _pack_spatial_attrs(OpNode("pool", "MaxPool", ["x"], ["y"], attrs))
+
+    for position in range(count):
+        assert limit in defs.SPATIAL_ATTRS_STRUCT.unpack(pack(position, limit))
+        for value in (limit + 1, -1):
+            with pytest.raises(ValueError) as refused:
+                pack(position, value)
+            assert str(refused.value) == (
+                f"operator 'pool' (MaxPool): {label} {value} is outside 0 to {limit}, "
+                "the range a plan can hold")
+
+
+def test_analyze_and_compile_refuse_a_kernel_past_its_plan_field(tmp_path):
+    path = save_onnx(
+        tmp_path, "wide", [helper.make_node("Conv", ["x", "w"], ["y"], name="conv")],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 512])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1, 257])],
+        [numpy_helper.from_array(np.ones((1, 1, 256), np.float32), "w")])
+    reason = ("operator 'conv' (Conv1D): kernel 256 is outside 0 to 255, "
+              "the range a plan can hold")
+    plan = tmp_path / "wide.tgrs"
+
+    analyzed = CliRunner().invoke(cli, ["analyze", str(path), "-m", "64K"])
+    compiled = CliRunner().invoke(cli, ["compile", str(path), "-m", "64K", "-o", str(plan)])
+
+    assert f"cannot compile: {reason}" in analyzed.output
+    assert compiled.exit_code == 1
+    assert f"no plan written: {reason}" in compiled.output
+    assert not plan.exists()
 
 
 def _pool_model(path, pool, quantized):

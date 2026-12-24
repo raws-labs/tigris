@@ -305,6 +305,18 @@ def _pack_spatial_attrs(
         pad_bottom = int(pa[2]) if len(pa) >= 3 else 0
         pad_right = int(pa[3]) if len(pa) >= 4 else 0
 
+    for label, limit, values in (
+        ("kernel", 0xFF, (kernel_h, kernel_w)),
+        ("stride", 0xFF, (stride_h, stride_w)),
+        ("padding", 0xFFFF, (pad_top, pad_bottom, pad_left, pad_right)),
+        ("dilation", 0xFFFF, (dilation_h, dilation_w)),
+        ("group count", 0xFFFF, (gr,)),
+    ):
+        for value in values:
+            if not 0 <= value <= limit:
+                raise ValueError(f"operator {op.name!r} ({op.op_type}): {label} {value} is outside "
+                                 f"0 to {limit}, the range a plan can hold")
+
     return SPATIAL_ATTRS_STRUCT.pack(
         kernel_h, kernel_w, stride_h, stride_w,
         pad_top, pad_bottom, pad_left, pad_right,
