@@ -18,7 +18,7 @@ from typing import NamedTuple
 import numpy as np
 
 from tigris.analysis.lifetime import RESHAPE_OPS, last_reads, pure_reinterpretations
-from tigris.analysis.memory import align_up
+from tigris.analysis.memory import TENSOR_ALIGN, align_up
 from tigris.analysis.partition_spatial import (
     ChainTiles,
     TileCategory,
@@ -32,7 +32,7 @@ from tigris.analysis.partition_spatial import (
 )
 from tigris.analysis.plan_graph import BUILD_LIMIT_DEFAULTS, _HEIGHT_SPATIAL_OPS
 from tigris.analysis.validation import (
-    io_in_fast, operator_overwrites, overwritten_bytes, runs_whole, untiled_stage_spill,
+    io_in_fast, operator_overwrites, overwritten_bytes, runs_whole, streamed_input, untiled_stage_spill,
     whole_stage_overwrite, written_in_place,
 )
 from tigris.graph.ir import AnalyzedGraph, Layout, Stage, TilePlan, UnchainedRun
@@ -201,11 +201,11 @@ class Planner:
         """Whether one stage over the graph keeps the model inputs and outputs in fast memory."""
         return io_in_fast(replace(self.ag, stages=[self.stage(0, self.ops[-1])]))
 
-    def _tiled(self, first: int, budget: int) -> _Unit:
+    def _tiled(self, first: int, budget: int, *, whole_rows: bool = False) -> _Unit:
         """One operator in tiles."""
         ag, stage = self.ag, self.stage(first, first)
         moved = sum(self.size[name] for name in (*stage.input_tensors, *stage.output_tensors))
-        plan = solve_tile_plan(ag, stage, budget)
+        plan = solve_tile_plan(ag, stage, budget, whole_rows=whole_rows)
         runs = plan is not None and plan.tileable and 0 < plan.tiled_peak_bytes <= budget
         tiled = replace(stage, tile_plan=plan)
         pair = written_in_place(ag, tiled, budget) if runs and self.slow else None
@@ -218,7 +218,7 @@ class Planner:
             spilled = untiled_stage_spill(ag, tiled, budget)
             slow += spilled - whole_stage_overwrite(ag, tiled, self.death, spilled)
         elif runs and self.slow:
-            slow -= overwritten_bytes(ag, [tiled], self.death)
+            slow -= self._saved([tiled], budget)
         tiles, again = (plan.num_tiles, plan.overhead_bytes) if runs and not whole else (1, 0)
         return _Unit(first, ((first, first),),
                      self.kernel[first] * tiles * _CALL + (moved + again) * _BYTE,
@@ -408,22 +408,51 @@ class Planner:
 
     # The shortest path
 
+    def _saved(self, group: list[Stage], budget: int) -> int:
+        """Slow bytes a unit that runs in bands does without: its streamed input,
+        or what its output shares with its input."""
+        name = streamed_input(self.ag, group, self.death, budget)
+        return align_up(self.size[name]) if name else overwritten_bytes(self.ag, group, self.death)
+
+    def _below_whole(self, first: int, budget: int) -> int:
+        """The budget, or less where the operator's inputs and outputs would fit it together."""
+        stage = self.stage(first, first)
+        whole = sum(align_up(self.size[name]) for name in {*stage.input_tensors, *stage.output_tensors})
+        return min(budget, whole - TENSOR_ALIGN)
+
+    def _streams_input(self, unit: _Unit, budget: int) -> bool:
+        stages = [replace(self.stage(*span), tile_plan=unit.tile_plan) for span in unit.stages]
+        return not unit.missed and streamed_input(self.ag, stages, self.death, budget) is not None
+
     def _units(self, first: int, budget: int, reserve: int | None):
-        """The edges that start at `first`; with `reserve`, those whose weights fit in it."""
+        """The edges that start at `first`; those that stream the model input, where it is
+        to be streamed and any does."""
+        if first == 0 and self.ag.stream_input and not self.body:
+            streaming = [unit for unit in self._edges(first, budget, reserve, banded=True)
+                         if self._streams_input(unit, budget)]
+            if streaming:
+                return streaming
+        return self._edges(first, budget, reserve)
+
+    def _edges(self, first: int, budget: int, reserve: int | None, *, banded: bool = False):
+        """The edges that start at `first`, without the stages that run whole if `banded`;
+        with `reserve`, those whose weights fit in it."""
         def fits_reserve(stages):
             return reserve is None or ((size := self._blocks(stages)) is not None and size <= reserve)
 
-        whole = [unit for peak, unit in self.whole(first)
-                 if peak <= budget and (fits_reserve(unit.stages) or unit.end == first)]
+        whole = [] if banded else [
+            unit for peak, unit in self.whole(first)
+            if peak <= budget and (fits_reserve(unit.stages) or unit.end == first)]
         yield from whole
         if not whole:
-            yield self._tiled(first, budget)
+            yield (self._tiled(first, self._below_whole(first, budget), whole_rows=True) if banded
+                   else self._tiled(first, budget))
         # A chain does no less than a stage that runs whole, unless a stride skips rows.
         covered = {unit.end: unit.slow_bytes for unit in whole}
         for stages in self.chains(first) if self.with_chains else ():
             end = stages[-1][1]
-            slow = self.held(first, end) - overwritten_bytes(
-                self.ag, [self.stage(*span) for span in stages], self.death) if self.slow else 0
+            slow = (self.held(first, end) - self._saved([self.stage(*span) for span in stages], budget)
+                    if self.slow else 0)
             if (covered.get(end, slow + 1) <= slow and not self._skips_rows(first, end)
                     or not fits_reserve(stages)):
                 continue

@@ -1037,6 +1037,41 @@ def overwrite_lead(row_in: int, row_out: int, rows: int, stride: int, pad: int) 
                     for r in (min(at, rows - 1) for at in (knee, knee + 1, rows - 1))))
 
 
+def first_unit(ag: AnalyzedGraph) -> list[Stage]:
+    """The stages that run first, as one unit: a chain, or a single stage."""
+    return ag.stages[:max(1, ag.stages[0].chain_len)] if ag.stages else []
+
+
+def unstreamed(ag: AnalyzedGraph, group: list[Stage], last_read: dict[str, int],
+               fast_total: int) -> str | None:
+    """Why the application cannot supply the model input row by row while
+    `group`, the first unit, reads it; None when it can. The runtime's
+    loader checks the same in streamed_input_valid."""
+    if len(ag.model_inputs) != 1:
+        return f"only a model with one input can stream it, this one has {len(ag.model_inputs)}"
+    if any(op.op_type in CONTROL_FLOW for op in ag.ops):
+        return "a model with subgraphs cannot stream its input"
+    name = ag.model_inputs[0]
+    first = group[0] if group else None
+    if first is None or first.op_indices[0] != 0 or first.input_tensors != [name]:
+        return f"input {name!r} cannot be streamed: the first operators do not read it alone"
+    if name in ag.model_outputs or last_read[name] > first.op_indices[-1]:
+        return f"input {name!r} cannot be streamed: it is read again after the first stage"
+    if (_serialized_rows(ag.tensors[name]) or 0) < 2 or len(group) == 1 and (
+            runs_whole(ag, first, fast_total) or first.tile_plan.band_kind != TILE_BAND_KIND_STRIPE):
+        return f"input {name!r} cannot be streamed: the first stage does not read it in bands of rows"
+    return None
+
+
+def streamed_input(ag: AnalyzedGraph, group: list[Stage], last_read: dict[str, int],
+                   fast_total: int) -> str | None:
+    """The model input that the application supplies row by row while `group`
+    reads it; None when the graph streams none or the group cannot take it so."""
+    if not ag.stream_input or unstreamed(ag, group, last_read, fast_total):
+        return None
+    return ag.model_inputs[0]
+
+
 def overwritten_bytes(ag: AnalyzedGraph, group: list[Stage], last_read: dict[str, int]) -> int:
     """Slow bytes a unit that runs in bands of rows saves by writing the output of
     its last operator over the largest input that ends with its first stage.
@@ -1139,8 +1174,8 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
 
     The slow-resident set is every tensor that crosses a stage boundary (a
     stage's input or output tensor) and every control-flow result, except
-    what a chain streams between its stages. Unless `body` is set, every model
-    input is resident from the start until at least the end of the first
+    what a chain streams between its stages and a streamed model input. Unless
+    `body` is set, every other model input is resident from the start until at least the end of the first
     group. When the model I/O stays in fast memory (io_in_fast), only the
     single stage's spill reaches slow memory. PSRAM is freed per execution
     group (a stage, or a chain, which runs as a unit), not at per-op
@@ -1206,6 +1241,8 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
             if ag.ops[i].op_type in CONTROL_FLOW:
                 slow_names.update(ag.ops[i].outputs)
     slow_names -= streamed
+    supplied = None if body else streamed_input(ag, groups[0], last_read, fast_total)
+    slow_names.discard(supplied)
 
     # A stage that writes its output over its own input holds one buffer, not
     # two, so the pair counts once over the union of their lifetimes.
@@ -1234,7 +1271,7 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
     # are counted by the operator that runs it.
     first_end = max((i for s in groups[0] for i in s.op_indices), default=-1)
     for n in () if body else ag.model_inputs:
-        if n in slow_names or n not in ag.lifetimes:
+        if n in slow_names or n == supplied or n not in ag.lifetimes:
             continue
         lt = ag.lifetimes[n]
         buffers.append((lt.birth_step, max(lt.death_step, first_end), aligned(lt.size_bytes)))
@@ -1257,7 +1294,7 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
         if len(group) == 1 and not control and runs_whole(ag, group[0], fast_total):
             spilled = untiled_stage_spill(ag, group[0], fast_total)
             group_peak += spilled - whole_stage_overwrite(ag, group[0], last_read, spilled)
-        elif not control:
+        elif not control and (supplied is None or group is not groups[0]):
             group_peak -= overwritten_bytes(ag, group, last_read)
         # A control-flow stage holds its own tensors while the subgraph it
         # runs holds its peak beside them.

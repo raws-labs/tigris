@@ -133,6 +133,8 @@ FLAG_QUANTIZE_TIES_EVEN = 0x02
 FLAG_QUANTIZE_RECIPROCAL = 0x04
 # A stage may write its output over inputs nothing reads again, model inputs included.
 FLAG_OVERWRITE_INPUTS = 0x08
+# The application supplies the one model input row by row while the first stage or chain reads it.
+FLAG_STREAM_INPUT = 0x10
 
 # Tensor flags
 TENSOR_FLAG_CONSTANT = 0x01

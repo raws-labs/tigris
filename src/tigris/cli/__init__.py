@@ -78,22 +78,29 @@ _int8_io_option = click.option(
     help="Hand over model inputs and read back outputs in the plan's int8 encoding; "
          "the application quantizes and dequantizes")
 
+_stream_input_option = click.option(
+    "--stream-input", is_flag=True,
+    help="Take the model input row by row during the run instead of whole before it")
+
 
 def _planned(model: str, mem: tuple[str, ...], *, compress: str | None = None,
              input_shapes: dict[str, tuple[int, ...]] | None = None,
-             report_bindings: bool = True, int8_io: bool = False, overwrite_inputs: bool = False):
+             report_bindings: bool = True, int8_io: bool = False, overwrite_inputs: bool = False,
+             stream_input: bool = False):
     """Plan a model as ``pipeline.plan_model`` does, for a command: dimensions
     the compiler bound are reported once, an error is a ClickException."""
     from tigris import pipeline
 
     try:
         if compress is None:
-            ag = pipeline.load(model, input_shapes, int8_io=int8_io, overwrite_inputs=overwrite_inputs)
+            ag = pipeline.load(model, input_shapes, int8_io=int8_io, overwrite_inputs=overwrite_inputs,
+                               stream_input=stream_input)
             if report_bindings:
                 _report_shape_bindings(ag)
             return pipeline.plan(ag, mem)
         ag = pipeline.plan_model(model, mem, compress=compress, input_shapes=input_shapes,
-                                 int8_io=int8_io, overwrite_inputs=overwrite_inputs)
+                                 int8_io=int8_io, overwrite_inputs=overwrite_inputs,
+                                 stream_input=stream_input)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     if report_bindings:

@@ -34,7 +34,8 @@ class TraceEvent(ct.Structure):
 
 
 TRACE_KINDS = {1: "stage_begin", 2: "stage_end", 3: "tile_begin", 4: "load", 5: "spill", 6: "alloc",
-               7: "reset", 8: "move", 9: "weights", 10: "op", 11: "copy"}
+               7: "reset", 8: "move", 9: "weights", 10: "op", 11: "copy",
+               12: "input"}
 TRACE_PATHS = {0: "normal", 1: "tiled", 2: "tiled_2d", 3: "by_input", 4: "transpose", 5: "rows",
                6: "reshape", 7: "chain", 8: "control"}
 _NONE_U16 = 0xFFFF

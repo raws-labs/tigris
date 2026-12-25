@@ -47,6 +47,7 @@ from .defs import (
     ACT_RELU6,
     COMPRESS_LZ4,
     FLAG_OVERWRITE_INPUTS,
+    FLAG_STREAM_INPUT,
     FLAG_QUANTIZE_RECIPROCAL,
     FLAG_QUANTIZE_TIES_EVEN,
     FLAG_XIP,
@@ -1862,6 +1863,12 @@ def _emit(
         header_flags |= FLAG_QUANTIZE_RECIPROCAL
     if ag.overwrite_inputs:
         header_flags |= FLAG_OVERWRITE_INPUTS
+    if ag.stream_input:
+        from tigris.analysis.lifetime import last_reads
+        from tigris.analysis.validation import first_unit, unstreamed
+        if reason := unstreamed(ag, first_unit(ag), last_reads(ag), ag.budget.fast + ag.budget.fast_reserve):
+            raise ValueError(reason)
+        header_flags |= FLAG_STREAM_INPUT
     if xip:
         header_flags |= FLAG_XIP
     header = HEADER_STRUCT.pack(

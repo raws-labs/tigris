@@ -49,6 +49,12 @@ _RUNTIME_CHECK = (
     'calls; build with the runtime of the same TiGrIS release as the compiler"\n'
     "#endif\n"
 )
+_STREAM_CHECK = (
+    "#ifndef TIGRIS_FLAG_STREAM_INPUT\n"
+    '#error "these runtime headers predate tigris_input_stream(), which this generated code '
+    'calls; build with the runtime of the same TiGrIS release as the compiler"\n'
+    "#endif\n"
+)
 _APP_RUNTIME_INCLUDES = (
     '#include "tigris.h"\n'
     '#include "tigris_iface.h"\n'
@@ -194,6 +200,47 @@ def generate_c(
     return header_comment + app
 
 
+def _app_input_rows(plan: dict) -> str:
+    """The function that supplies the rows of a streamed model input, for an
+    example application; nothing for a plan that takes its inputs whole."""
+    if not plan["stream_input"]:
+        return ""
+    tensor = plan["tensors"][plan["model_inputs"][0]]
+    return f"""
+{_STREAM_CHECK}
+/* Called during the run for the next rows of the model input, in the plan's
+ * dtype and layout. Replace the zeros with rows from the camera, decoder or file. */
+static int input_rows(void *ctx, int32_t first_row, int32_t rows, void *dst)
+{{
+    (void)ctx;
+    (void)first_row;
+    memset(dst, 0, (size_t)rows * {tensor["size_bytes"] // tensor["shape"][1]}u);
+    return 0;
+}}
+"""
+
+
+def _app_inputs(plan: dict, step: int, on_error: str) -> str:
+    """The statements of main that hand over the model inputs; ``on_error`` is
+    the platform's block for a failed allocation."""
+    if plan["stream_input"]:
+        return f"""\
+    /* {step}. Name the source of the model input's rows */
+    tigris_input_stream(&mem, input_rows, NULL);
+"""
+    return f"""\
+    /* {step}. Allocate and zero-fill model inputs */
+    for (uint8_t i = 0; i < plan.header->num_model_inputs; i++) {{
+        uint16_t tidx = plan.model_inputs[i];
+        tigris_error_t ierr = tigris_input_alloc(&plan, &mem, tidx);
+        if (ierr != TIGRIS_OK) {{
+{on_error}
+        }}
+        memset(mem.tensor_ptrs[tidx], 0, plan.tensors[tidx].size_bytes);
+    }}
+"""
+
+
 def _app_run(plan: dict, dispatch: str) -> str:
     """The one inference of an example application, written at the indent of
     main's body. A plan that keeps variables gets a static state buffer,
@@ -294,6 +341,12 @@ def generate_kernel_config(plan: dict, guard: str = "TIGRIS_PLAN_KERNELS_H") -> 
 """
 
 
+def _core_input_source(plan: dict, core_name: str) -> str:
+    """The parameter through which core init and reset take the model inputs."""
+    return ("tigris_input_rows_fn input_rows" if plan["stream_input"]
+            else f"{core_name}_input_init_fn init_input")
+
+
 def generate_core_header(plan: dict, core_name: str = "tigris_codegen") -> str:
     """Return the model-specific public header for ``codegen --format core``."""
     _validate_core_name(core_name)
@@ -308,6 +361,17 @@ def generate_core_header(plan: dict, core_name: str = "tigris_codegen") -> str:
         raise ValueError("Core fast-arena requirement exceeds uint32")
     if slow_arena_bytes > 0xFFFFFFFF:
         raise ValueError("Core slow-arena requirement exceeds uint32")
+    source = _core_input_source(plan, core_name)
+    input_type, placement = f"{_STREAM_CHECK}\n", (
+        "name the source\n * of the model input's rows, which every run calls; see tigris_input_stream().\n"
+        " * Call once before using reset/run.")
+    if not plan["stream_input"]:
+        input_type = (
+            f"typedef void (*{core_name}_input_init_fn)(\n"
+            "    void *data, uint32_t size_bytes, uint16_t tensor_index, void *user_ctx);\n\n")
+        placement = (
+            "place inputs with\n * tigris_input_alloc(). Call once before using reset/run. ``init_input`` may\n"
+            " * be NULL.")
     return f"""\
 /* Auto-generated-code API.  This header is target-neutral. */
 #ifndef {guard}
@@ -342,23 +406,18 @@ def generate_core_header(plan: dict, core_name: str = "tigris_codegen") -> str:
  * prepared once with tigris_state_init(), which also resets it. */
 #define {macro_prefix}_STATE_BYTES {plan['state']['bytes']}u
 
-typedef void (*{core_name}_input_init_fn)(
-    void *data, uint32_t size_bytes, uint16_t tensor_index, void *user_ctx);
-
-/* Load and validate the serialized plan supplied by the embedding app. */
+{input_type}/* Load and validate the serialized plan supplied by the embedding app. */
 tigris_error_t {core_name}_load_plan(
     const uint8_t *plan_data, uint32_t plan_len, tigris_plan_t *out_plan);
 
-/* Set up runtime memory, prepare the selected backend, and place inputs with
- * tigris_input_alloc(). Call once before using reset/run. ``init_input`` may
- * be NULL. Returns TIGRIS_ERR_TENSOR_SLOTS when tensor_capacity is below the
+/* Set up runtime memory, prepare the selected backend, and {placement} Returns TIGRIS_ERR_TENSOR_SLOTS when tensor_capacity is below the
  * plan's tensor count, and TIGRIS_ERR_MEM when an arena is too small. */
 tigris_error_t {core_name}_init(
     const tigris_plan_t *plan, tigris_mem_t *mem,
     void **tensor_ptrs, uint16_t tensor_capacity,
     void *fast_arena, uint32_t fast_arena_size,
     void *slow_arena, uint32_t slow_arena_size,
-    {core_name}_input_init_fn init_input, void *user_ctx);
+    {source}, void *user_ctx);
 
 /* Reset activations and inputs for another inference. The backend reservation
  * created by init is retained, so CMSIS-NN scratch cannot alias activations.
@@ -367,7 +426,7 @@ tigris_error_t {core_name}_init(
  * inputs go. */
 tigris_error_t {core_name}_reset(
     const tigris_plan_t *plan, tigris_mem_t *mem,
-    {core_name}_input_init_fn init_input, void *user_ctx);
+    {source}, void *user_ctx);
 
 /* The backend dispatcher is generated from --backend. */
 tigris_kernel_fn {core_name}_dispatch(void);
@@ -397,6 +456,19 @@ def _generate_core(
 ) -> str:
     """Generate embeddable backend glue with no platform or entry-point policy."""
     dispatch, kernel_header = _KERNEL_DISPATCH[kernel_backend]
+    source = _core_input_source(plan, core_name)
+    place_inputs = """\
+    for (uint8_t i = 0; i < plan->header->num_model_inputs; i++) {
+        uint16_t tidx = plan->model_inputs[i];
+        tigris_error_t err = tigris_input_alloc(plan, mem, tidx);
+        if (err != TIGRIS_OK)
+            return err;
+        if (init_input)
+            init_input(mem->tensor_ptrs[tidx], plan->tensors[tidx].size_bytes, tidx, user_ctx);
+    }
+"""
+    if plan["stream_input"]:
+        place_inputs = "    (void)plan;\n    tigris_input_stream(mem, input_rows, user_ctx);\n"
     teardown = prepare = ""
     if kernel_backend == "cmsis-nn":
         teardown = """\
@@ -429,17 +501,9 @@ def _generate_core(
 
 static tigris_error_t {core_name}_allocate_inputs(
     const tigris_plan_t *plan, tigris_mem_t *mem,
-    {core_name}_input_init_fn init_input, void *user_ctx)
+    {source}, void *user_ctx)
 {{
-    for (uint8_t i = 0; i < plan->header->num_model_inputs; i++) {{
-        uint16_t tidx = plan->model_inputs[i];
-        tigris_error_t err = tigris_input_alloc(plan, mem, tidx);
-        if (err != TIGRIS_OK)
-            return err;
-        if (init_input)
-            init_input(mem->tensor_ptrs[tidx], plan->tensors[tidx].size_bytes, tidx, user_ctx);
-    }}
-    return TIGRIS_OK;
+{place_inputs}    return TIGRIS_OK;
 }}
 
 /* tigris_mem_init() fails only on a NULL argument or an arena too small to align. */
@@ -459,7 +523,7 @@ tigris_error_t {core_name}_init(
     void **tensor_ptrs, uint16_t tensor_capacity,
     void *fast_arena, uint32_t fast_arena_size,
     void *slow_arena, uint32_t slow_arena_size,
-    {core_name}_input_init_fn init_input, void *user_ctx)
+    {source}, void *user_ctx)
 {{
     if (plan->header->num_tensors > tensor_capacity)
         return TIGRIS_ERR_TENSOR_SLOTS;
@@ -472,12 +536,12 @@ tigris_error_t {core_name}_init(
     if (err != TIGRIS_MEM_OK)
         return {core_name}_mem_error(err);
 {prepare}
-    return {core_name}_allocate_inputs(plan, mem, init_input, user_ctx);
+    return {core_name}_allocate_inputs(plan, mem, {source.split()[-1]}, user_ctx);
 }}
 
 tigris_error_t {core_name}_reset(
     const tigris_plan_t *plan, tigris_mem_t *mem,
-    {core_name}_input_init_fn init_input, void *user_ctx)
+    {source}, void *user_ctx)
 {{
     if (!plan || !plan->header || !mem || !mem->tensor_ptrs ||
         !mem->fast_base || (!mem->slow_base && mem->slow_size))
@@ -491,7 +555,7 @@ tigris_error_t {core_name}_reset(
         mem->fast_base, mem->fast_size, mem->slow_base, mem->slow_size);
     if (err != TIGRIS_MEM_OK)
         return {core_name}_mem_error(err);
-    return {core_name}_allocate_inputs(plan, mem, init_input, user_ctx);
+    return {core_name}_allocate_inputs(plan, mem, {source.split()[-1]}, user_ctx);
 }}
 
 tigris_kernel_fn {core_name}_dispatch(void)
@@ -554,11 +618,16 @@ def _generate_posix(plan: dict, kernel_backend: str) -> str:
         free(plan_buf);
         return 1;""")
     workspace_declaration = (
-        _build_limit_assertions(plan) + _executor_workspace_declaration(plan)
+        _build_limit_assertions(plan) + _executor_workspace_declaration(plan) + _app_input_rows(plan)
     )
     slow_buffer = "allocate_aligned(slow_size)" if slow_size else "NULL"
     slow_missing = " || !slow_buf" if slow_size else ""
 
+    inputs = _app_inputs(plan, 4, """\
+            fprintf(stderr, "Input allocation failed for tensor %u: %s\\n",
+                    tidx, tigris_error_str(ierr));
+            free(tensor_ptrs); free(slow_buf); free(fast_buf); free(plan_buf);
+            return 1;""")
     return f"""\
 #define _POSIX_C_SOURCE 200112L
 
@@ -649,19 +718,7 @@ int main(int argc, char **argv)
         return 1;
     }}
 
-    /* 4. Allocate and zero-fill model inputs */
-    for (uint8_t i = 0; i < plan.header->num_model_inputs; i++) {{
-        uint16_t tidx = plan.model_inputs[i];
-        tigris_error_t ierr = tigris_input_alloc(&plan, &mem, tidx);
-        if (ierr != TIGRIS_OK) {{
-            fprintf(stderr, "Input allocation failed for tensor %u: %s\\n",
-                    tidx, tigris_error_str(ierr));
-            free(tensor_ptrs); free(slow_buf); free(fast_buf); free(plan_buf);
-            return 1;
-        }}
-        memset(mem.tensor_ptrs[tidx], 0, plan.tensors[tidx].size_bytes);
-    }}
-
+{inputs}
     /* 5. Run inference */
     tigris_exec_stats_t stats;
     {_app_run(plan, dispatch)}
@@ -732,7 +789,7 @@ def _generate_esp(plan: dict, kernel_backend: str) -> str:
         esp_partition_munmap(mmap_handle);
         return;""")
     workspace_declaration = (
-        _build_limit_assertions(plan) + _executor_workspace_declaration(plan)
+        _build_limit_assertions(plan) + _executor_workspace_declaration(plan) + _app_input_rows(plan)
     )
     psram_buffer = "heap_caps_malloc(slow_size, MALLOC_CAP_SPIRAM)" if slow_size else "NULL"
     sram_buffer = ("heap_caps_malloc(slow_size,\n        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)"
@@ -752,6 +809,10 @@ def _generate_esp(plan: dict, kernel_backend: str) -> str:
     }
 """
 
+    inputs = _app_inputs(plan, 5, """\
+            ESP_LOGE(TAG, "input allocation failed for tensor %u: %s",
+                     tidx, tigris_error_str(ierr));
+            goto cleanup;""")
     return f"""\
 #include <stdio.h>
 #include <string.h>
@@ -843,18 +904,7 @@ void app_main(void)
         goto cleanup;
     }}
 {prepare_block}
-    /* 5. Allocate and zero-fill model inputs */
-    for (uint8_t i = 0; i < plan.header->num_model_inputs; i++) {{
-        uint16_t tidx = plan.model_inputs[i];
-        tigris_error_t ierr = tigris_input_alloc(&plan, &mem, tidx);
-        if (ierr != TIGRIS_OK) {{
-            ESP_LOGE(TAG, "input allocation failed for tensor %u: %s",
-                     tidx, tigris_error_str(ierr));
-            goto cleanup;
-        }}
-        memset(mem.tensor_ptrs[tidx], 0, plan.tensors[tidx].size_bytes);
-    }}
-
+{inputs}
     /* 6. Run inference */
     int64_t t0 = esp_timer_get_time();
     tigris_exec_stats_t stats;
@@ -922,7 +972,7 @@ def _generate_cmsis(plan: dict, kernel_backend: str) -> str:
         )
     slow_arena_size = slow_arena_required(plan)
     workspace_declaration = (
-        _build_limit_assertions(plan) + _executor_workspace_declaration(plan)
+        _build_limit_assertions(plan) + _executor_workspace_declaration(plan) + _app_input_rows(plan)
     )
     if slow_arena_size > 0xFFFFFFFF:
         raise ValueError(
@@ -972,6 +1022,10 @@ def _generate_cmsis(plan: dict, kernel_backend: str) -> str:
         fast_arena_expr = f"{core_fast_arena_size}u"
         prepare_block = ""
 
+    inputs = _app_inputs(plan, 3, """\
+            printf("Input allocation failed for tensor %u: %s\\n",
+                   tidx, tigris_error_str(ierr));
+            return 1;""")
     return f"""\
 /*
  * Cortex-M deployment harness.
@@ -1032,18 +1086,7 @@ int main(void)
     }}
 {prepare_block}
 
-    /* 3. Allocate and zero-fill model inputs */
-    for (uint8_t i = 0; i < plan.header->num_model_inputs; i++) {{
-        uint16_t tidx = plan.model_inputs[i];
-        tigris_error_t ierr = tigris_input_alloc(&plan, &mem, tidx);
-        if (ierr != TIGRIS_OK) {{
-            printf("Input allocation failed for tensor %u: %s\\n",
-                   tidx, tigris_error_str(ierr));
-            return 1;
-        }}
-        memset(mem.tensor_ptrs[tidx], 0, plan.tensors[tidx].size_bytes);
-    }}
-
+{inputs}
     /* 4. Run inference */
     tigris_exec_stats_t stats;
     {_app_run(plan, dispatch)}

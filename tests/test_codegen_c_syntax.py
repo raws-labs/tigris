@@ -272,6 +272,28 @@ def test_stateful_harness_and_core_are_valid_c99(tmp_path, backend):
         assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("backend", ["reference", "esp-nn", "cmsis-nn"])
+def test_streamed_harness_and_core_are_valid_c99(conv_relu_chain_path, tmp_path, backend):
+    """A plan that streams its input gets a function for the rows and no input buffer."""
+    plan = read_binary_plan(emit_binary_bytes(plan_model(conv_relu_chain_path, (4096,), stream_input=True)))
+    header = tmp_path / "generated_core.h"
+    header.write_text(generate_core_header(plan))
+    assert "tigris_input_rows_fn input_rows" in header.read_text()
+    for fmt in ("app", "core"):
+        code = generate_c(plan, backend, output_format=fmt, core_header=header.name)
+        assert "tigris_input_stream(" in code and "tigris_input_alloc(&plan" not in code
+        source = tmp_path / f"stream_{fmt}.c"
+        source.write_text(code)
+        result = _syntax_check(source, _RUNTIME_INCLUDE, tmp_path, backend)
+        assert result.returncode == 0, result.stdout + result.stderr
+    older = tmp_path / "older-include"
+    shutil.copytree(_RUNTIME_INCLUDE, older)
+    text = (older / "tigris.h").read_text()
+    (older / "tigris.h").write_text(text.replace("#define TIGRIS_FLAG_STREAM_INPUT", "#define OTHER"))
+    result = _syntax_check(source, older, tmp_path, backend)
+    assert "these runtime headers predate tigris_input_stream()" in result.stderr
+
+
 def _syntax_check(source: Path, include: Path, tmp_path: Path, backend: str):
     command = [_CC, "-std=c99", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
                f"-I{include}", f"-I{tmp_path}"]
@@ -332,12 +354,21 @@ static _Alignas(32) uint8_t workspace[TIGRIS_CODEGEN_EXECUTOR_WORKSPACE_BYTES];
 static void *tensor_ptrs[TIGRIS_CODEGEN_TENSOR_CAPACITY];
 static uint8_t outputs[3][1 << 16];
 
+#ifdef STREAMED
+static int fill(void *ctx, int32_t first_row, int32_t rows, void *dst)
+{
+    (void)ctx;
+    memset(dst, first_row, (size_t)rows * ROW_BYTES);
+    return 0;
+}
+#else
 static void fill(void *data, uint32_t size, uint16_t index, void *ctx)
 {
     (void)ctx;
     for (uint32_t i = 0; i < size; i++)
         ((uint8_t *)data)[i] = (uint8_t)(7u * i + index);
 }
+#endif
 
 int main(int argc, char **argv)
 {
@@ -431,14 +462,14 @@ def _sanitized_binary(objects, sources, include: Path, output: Path) -> Path:
     return output
 
 
-@pytest.mark.parametrize("plan_kind", ["compressed-one-stage", "staged"])
+@pytest.mark.parametrize("plan_kind", ["compressed-one-stage", "staged", "streamed"])
 def test_generated_code_runs_on_the_host(
     sanitized_runtime, conv_relu_chain_path, tmp_path, plan_kind
 ):
     """Generated app and core code place their inputs with tigris_input_alloc()
     and run under sanitizers at the arena the plan states: a compressed
     one-stage plan reads its inputs in place above the weights, a staged plan
-    reads them from slow. The core runs three times on one manager with the
+    reads them from slow, and a streamed one takes its rows from a function. The core runs three times on one manager with the
     same result, and an arena one allocation unit short is refused."""
     if plan_kind == "compressed-one-stage":
         from click.testing import CliRunner
@@ -450,7 +481,8 @@ def test_generated_code_runs_on_the_host(
         assert result.exit_code == 0, result.output
         data = (tmp_path / "compiled.tgrs").read_bytes()
     else:
-        data = emit_binary_bytes(plan_model(conv_relu_chain_path, (4096,)))
+        data = emit_binary_bytes(plan_model(conv_relu_chain_path, (4096,),
+                                            stream_input=plan_kind == "streamed"))
     plan_path = tmp_path / "model.tgrs"
     plan_path.write_bytes(data)
     (tmp_path / "generated_core.h").write_text(generate_core_header(read_binary_plan(data)))
@@ -468,7 +500,13 @@ def test_generated_code_runs_on_the_host(
     core.write_text(generate_c(read_binary_plan(data), "reference", output_format="core",
                                core_header="generated_core.h"))
     driver = tmp_path / "driver.c"
-    driver.write_text(_CORE_DRIVER)
+    driver_text = _CORE_DRIVER
+    if plan_kind == "streamed":
+        plan = read_binary_plan(data)
+        tensor = plan["tensors"][plan["model_inputs"][0]]
+        driver_text = (f"#define STREAMED\n#define ROW_BYTES {tensor['size_bytes'] // tensor['shape'][1]}u\n"
+                       + _CORE_DRIVER)
+    driver.write_text(driver_text)
     binary = _sanitized_binary(sanitized_runtime, [core, driver], tmp_path, tmp_path / "core")
     result = subprocess.run([str(binary), str(plan_path), "0"], text=True,
                             capture_output=True, check=False, env=env)

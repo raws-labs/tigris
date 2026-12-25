@@ -147,7 +147,8 @@ def graph_from_plan(plan: dict, fast_reserve: int = 0) -> AnalyzedGraph:
             state_ports=ports, schema_version=plan["version"],
             quantize_ties_even=plan["quantize_ties_even"],
             quantize_reciprocal=plan["quantize_reciprocal"],
-            overwrite_inputs=plan["overwrite_inputs"] and not plan["subgraphs"]))
+            overwrite_inputs=plan["overwrite_inputs"] and not plan["subgraphs"],
+            stream_input=plan["stream_input"]))
     # Every graph names the graphs it runs by their place in the plan.
     for graph in graphs:
         graph.subgraphs = graphs
