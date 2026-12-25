@@ -798,6 +798,7 @@ class SlowMemoryUsage:
     slow_peak_bytes: int
     slow_budget: int
     overflow_stage_ids: tuple[int, ...]
+    stage_bytes: tuple[int, ...] = ()   # in use while each stage runs; a chain's in each of its stages
 
     @property
     def fits(self) -> bool:
@@ -1206,7 +1207,7 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
         # Model I/O stays in fast; only what the stage cannot fit reaches slow memory.
         peak = untiled_stage_spill(ag, ag.stages[0], fast_total, outputs_in_fast=True)
         return SlowMemoryUsage(peak, slow_budget,
-                               (0,) if slow_budget > 0 and peak > slow_budget else ())
+                               (0,) if slow_budget > 0 and peak > slow_budget else (), (peak,))
     ag = compute_lifetimes(ag)
     last_read = last_reads(ag)
     aligned = align_up
@@ -1285,9 +1286,11 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
 
     peak = 0
     overflow: list[int] = []
+    stage_bytes: list[int] = []
     for group in groups:
         steps = [i for s in group for i in s.op_indices]
         if not steps:
+            stage_bytes += [0] * len(group)
             continue
         group_peak = interval_bytes(min(steps), max(steps))
         control = any(ag.ops[i].op_type in CONTROL_FLOW for i in steps)
@@ -1303,11 +1306,12 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
                            for index in (op.attrs[key] for key in CONTROL_FLOW[op.op_type])),
                           default=0)
         peak = max(peak, group_peak)
+        stage_bytes += [group_peak] * len(group)
         # Without a slow budget the requirement is still reported, but there
         # is no capacity to overflow.
         if slow_budget > 0 and group_peak > slow_budget:
             overflow.append(group[0].stage_id)
-    return SlowMemoryUsage(peak, slow_budget, tuple(overflow))
+    return SlowMemoryUsage(peak, slow_budget, tuple(overflow), tuple(stage_bytes))
 
 
 @dataclass(frozen=True)

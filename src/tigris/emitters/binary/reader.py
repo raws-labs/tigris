@@ -284,7 +284,7 @@ def read_binary_plan(data: bytes, *, decompress_weights: bool = True) -> dict:
             ops_off, ops_count,
             inp_off, inp_count,
             out_off, out_count,
-            tile_idx, _pad,
+            tile_idx, slow_units,
             chain_id, chain_len,
             chain_tile_h, stage_flags,
         ) = STAGE_STRUCT.unpack_from(data, pos)
@@ -294,6 +294,7 @@ def read_binary_plan(data: bytes, *, decompress_weights: bool = True) -> dict:
             "inputs": _read_index_pool(inp_off, inp_count),
             "outputs": _read_index_pool(out_off, out_count),
             "tile_plan_idx": tile_idx,
+            "slow_units": slow_units,
             "chain_id": chain_id,
             "chain_len": chain_len,
             "chain_tile_h": chain_tile_h,
