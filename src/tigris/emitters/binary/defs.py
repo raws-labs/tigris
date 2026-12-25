@@ -165,7 +165,12 @@ SPATIAL_ATTRS_STRUCT = struct.Struct("<4B7H")
 OP_WEIGHT_BIAS_STRUCT = struct.Struct("<HH")
 OP_ACTIVATION_STRUCT = struct.Struct("<Bbbx")
 
+# slow_units, the ninth field: slow memory in use while the stage or its chain
+# runs, in units of SLOW_UNIT bytes rounded up. 0 where the plan does not state
+# it, as with control flow, and NO_SLOW_UNITS where it does not fit the field.
 STAGE_STRUCT = struct.Struct("<I12H")
+SLOW_UNIT = 64
+NO_SLOW_UNITS = 0xFFFF
 TILE_PLAN_STRUCT = struct.Struct("<BB5H2I2H")
 TILE_PLAN_V10_STRUCT = struct.Struct("<BBH7I")
 # The schema 10 fields, then the stated tiling: extent, tiles, original (u32), halo (u16), axis (u8), band (u8).

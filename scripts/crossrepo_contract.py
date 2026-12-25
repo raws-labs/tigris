@@ -977,10 +977,33 @@ class _ContractRunner(NamedTuple):
                           *args], where)
         if full_budget is not None:
             _assert_memory_contract(case_name, plan, completed.stdout, full_budget=full_budget)
+            self._lend_slow(where, plan, plan_path, inputs_path, outputs_path, args)
         if _is_int8_plan(plan):
             self.replay.replay(self.accel, case_name, plan, plan_path, inputs_path, outputs_path, args,
                                where, completed.stdout, routing, full_budget)
         return completed
+
+    def _lend_slow(self, where: str, plan: dict, plan_path: Path, inputs_path: Path,
+                   outputs_path: Path, args: list[str]) -> None:
+        """Every slow byte the plan states free while a stage runs can be
+        overwritten at each kernel call, in a slow arena of the compiler's
+        figure, and the outputs stay the same bytes. CMSIS-NN taking its
+        scratch from there gives them too."""
+        slow = plan["_compiler_slow_peak"]
+        if not any(stage["slow_units"] for stage in plan["stages"]):
+            return
+        args = [arg for arg in args if not arg.startswith("--slow-arena")]
+        commands = {"every free slow byte lent": [str(self.path)]}
+        if _is_int8_plan(plan):
+            accel = _ACCEL_DISPATCHES["cmsis-nn"]
+            commands["CMSIS-NN scratch in slow memory"] = [
+                str(self.accel / accel.runner), f"--dispatch={accel.dispatch}"]
+        for label, command in commands.items():
+            lent = outputs_path.with_name("lent-slow.bin")
+            _run([*command, str(plan_path), str(inputs_path), str(lent), *args,
+                  f"--slow-arena={slow}", "--lend-slow"], f"{where}, {label}")
+            if lent.read_bytes() != outputs_path.read_bytes():
+                raise AssertionError(f"{where}: the run with {label} changed the outputs")
 
     def refuse_below_peak(self, case_name: str, plan: dict, plan_path: Path,
                           inputs_path: Path, outputs_path: Path) -> None:

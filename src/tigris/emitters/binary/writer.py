@@ -3,6 +3,7 @@
 import math
 import struct
 from collections.abc import Container
+from itertools import zip_longest
 from pathlib import Path
 
 import numpy as np
@@ -114,6 +115,8 @@ from .defs import (
     SECTION_ENTRY_SIZE,
     SECTION_ENTRY_STRUCT,
     SPATIAL_ATTRS_STRUCT,
+    NO_SLOW_UNITS,
+    SLOW_UNIT,
     STAGE_FLAG_LINE_BUFFERED,
     STAGE_STRUCT,
     TENSOR_FLAG_LINEAR,
@@ -1308,11 +1311,13 @@ def _build_stages(
     tensor_idx: dict[str, int],
     index_pool: _IndexPool,
     stage_to_tile: dict[int, int],
+    slow_bytes: tuple[int, ...],
 ) -> bytes:
-    """Build stage table. Returns bytes."""
+    """Build stage table. `slow_bytes` holds the slow memory in use while each
+    stage runs, empty where it is not known. Returns bytes."""
     buf = bytearray()
 
-    for stage in ag.stages:
+    for stage, slow in zip_longest(ag.stages, slow_bytes, fillvalue=0):
         ops_off, ops_count = index_pool.add(stage.op_indices)
 
         inp_indices = [tensor_idx[n] for n in stage.input_tensors if n in tensor_idx]
@@ -1339,7 +1344,8 @@ def _build_stages(
             ops_off, ops_count,
             inp_off, inp_count,
             out_off, out_count,
-            stage_to_tile.get(stage.stage_id, NO_TILE_PLAN), 0,
+            stage_to_tile.get(stage.stage_id, NO_TILE_PLAN),
+            min(-(-slow // SLOW_UNIT), NO_SLOW_UNITS),
             stage.chain_id,
             stage.chain_len,
             stage.chain_tile_h,
@@ -1683,6 +1689,7 @@ def _emit(
     """
     from tigris.analysis.validation import (
         scheduled_fast_peak,
+        slow_pool_usage,
         validate_execution_dtype,
         validate_memory_plan,
         validate_model_outputs,
@@ -1791,7 +1798,8 @@ def _emit(
         )
     op_attributes_data = _build_op_attributes(attribute_records)
     tile_data, stage_to_tile = _build_tile_plans(ag)
-    stage_data = _build_stages(ag, tensor_idx, index_pool, stage_to_tile)
+    stage_data = _build_stages(ag, tensor_idx, index_pool, stage_to_tile,
+                               () if ranges else slow_pool_usage(ag).stage_bytes)
     if scheduled_peak is None:
         scheduled_peak = scheduled_fast_peak(ag)
     _require_uint(scheduled_peak, 32, "scheduled fast peak")

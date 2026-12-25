@@ -14,6 +14,7 @@ from onnx import TensorProto, helper, numpy_helper
 
 from pathlib import Path
 
+from test_overwrite_inputs import _convs, _skip
 from tigris.analysis.plan_graph import graph_from_plan, slow_arena_required
 from tigris.analysis.validation import io_in_fast, row_band_aliases, slow_pool_usage
 from tigris.emitters.binary.reader import read_binary_plan
@@ -524,3 +525,37 @@ def test_a_branch_input_its_graph_does_not_read_is_counted_once(tmp_path):
     onnx.save(model, path)
     ag = plan_model(str(path), ("4K", "8M"))
     assert slow_pool_usage(ag).slow_peak_bytes == 192
+
+
+def test_the_plan_states_the_slow_memory_of_each_stage(tmp_path):
+    """A stage's figure is what the tensors in slow memory hold while it runs, and a
+    chain's stages share one."""
+    chained = unchained = 0
+    for model, budgets in ((_convs(tmp_path), ("8K", "8M")), (_convs(tmp_path), ("8K", "20K")),
+                           (_skip(tmp_path), ("8K", "8M"))):
+        ag = plan_model(model, budgets)
+        usage = slow_pool_usage(ag)
+        stages = read_binary_plan(emit_binary_bytes(ag))["stages"]
+        assert max(usage.stage_bytes) == usage.slow_peak_bytes
+        assert [stage["slow_units"] for stage in stages] == [-(-n // 64) for n in usage.stage_bytes]
+        for stage, held in zip(ag.stages, usage.stage_bytes):
+            if stage.chain_len >= 2:
+                assert held == usage.stage_bytes[stage.chain_id]
+                chained += 1
+            else:
+                unchained += held < usage.slow_peak_bytes
+    assert chained and unchained
+
+
+def test_a_plan_with_control_flow_states_no_slow_figures(tmp_path):
+    """A subgraph's stages run beside the tensors of whatever graph runs it."""
+    branch = [helper.make_graph([helper.make_node(op, ["x"], [f"{op}_y"])], op, [],
+                                [_value(f"{op}_y", [1, 4])]) for op in ("Relu", "Sigmoid")]
+    node = helper.make_node("If", ["c"], ["y"], then_branch=branch[0], else_branch=branch[1])
+    graph = helper.make_graph([node], "branch", [
+        helper.make_tensor_value_info("c", TensorProto.BOOL, [1]), _value("x", [1, 4])],
+        [_value("y", [1, 4])])
+    path = tmp_path / "branch.onnx"
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), path)
+    stages = read_binary_plan(emit_binary_bytes(plan_model(path, ("4K", "8M"))))["stages"]
+    assert len(stages) == 3 and not any(stage["slow_units"] for stage in stages)
