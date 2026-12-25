@@ -17,6 +17,7 @@ from tigris import (
 
 from .defs import (
     FLAG_OVERWRITE_INPUTS,
+    FLAG_STREAM_INPUT,
     FLAG_QUANTIZE_RECIPROCAL,
     FLAG_QUANTIZE_TIES_EVEN,
     FLAG_XIP,
@@ -87,7 +88,8 @@ def read_binary_plan(data: bytes, *, decompress_weights: bool = True) -> dict:
     """Parse a binary plan, optionally leaving weight blocks compressed.
 
     Returns a dict with keys: magic, version, file_size, num_tensors, num_ops,
-    num_stages, num_tile_plans, flags, quantize_ties_even, quantize_reciprocal, overwrite_inputs, budget, peak,
+    num_stages, num_tile_plans, flags, quantize_ties_even, quantize_reciprocal, overwrite_inputs, stream_input,
+    budget, peak,
     scheduled_peak (None before schema 11), model_name, tensors, ops, stages,
     tile_plans, model_inputs, model_outputs.
     """
@@ -112,7 +114,8 @@ def read_binary_plan(data: bytes, *, decompress_weights: bool = True) -> dict:
         raise ValueError(
             f"Unsupported schema version: {version} (expected one of: {supported})"
         )
-    known = FLAG_XIP | FLAG_QUANTIZE_TIES_EVEN | FLAG_QUANTIZE_RECIPROCAL | FLAG_OVERWRITE_INPUTS
+    known = (FLAG_XIP | FLAG_QUANTIZE_TIES_EVEN | FLAG_QUANTIZE_RECIPROCAL | FLAG_OVERWRITE_INPUTS
+             | FLAG_STREAM_INPUT)
     if version >= SCHEMA_VERSION_QUANTIZE_RULE and flags & ~known:
         raise ValueError(f"Unknown header flags: {flags:#010x}")
     if file_size != len(data):
@@ -539,6 +542,7 @@ def read_binary_plan(data: bytes, *, decompress_weights: bool = True) -> dict:
                                 and bool(flags & FLAG_QUANTIZE_RECIPROCAL)),
         "overwrite_inputs": (version >= SCHEMA_VERSION_QUANTIZE_RULE
                              and bool(flags & FLAG_OVERWRITE_INPUTS)),
+        "stream_input": version >= SCHEMA_VERSION_QUANTIZE_RULE and bool(flags & FLAG_STREAM_INPUT),
         "budget": budget,
         "peak": peak,
         "scheduled_peak": scheduled_peak,

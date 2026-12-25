@@ -1510,8 +1510,10 @@ def _solve_resize_height(ag: AnalyzedGraph, stage: Stage, ops: list[OpNode], bud
                     band_axis=1, band_in_output_rows=True)
 
 
-def solve_tile_plan(ag: AnalyzedGraph, stage: Stage, budget: int) -> TilePlan | None:
-    """How a stage tiles to hold at most `budget` fast bytes; None for control flow, which holds none."""
+def solve_tile_plan(ag: AnalyzedGraph, stage: Stage, budget: int, *,
+                    whole_rows: bool = False) -> TilePlan | None:
+    """How a stage tiles to hold at most `budget` fast bytes; None for control flow, which holds none.
+    With `whole_rows` no tile cuts the rows that a stripe could take whole."""
     stage_ops = [ag.ops[i] for i in stage.op_indices]
     if any(op.op_type in CONTROL_FLOW for op in stage_ops):
         return None  # runs in slow memory; its subgraphs are tiled apart
@@ -1662,7 +1664,8 @@ def solve_tile_plan(ag: AnalyzedGraph, stage: Stage, budget: int) -> TilePlan | 
     min_2d_tile_infeasible = False
     min_2d_bytes = 0
     if (
-        _stage_2d_eligible(ag, stage, stage_ops)
+        not whole_rows
+        and _stage_2d_eligible(ag, stage, stage_ops)
         and _find_source_dim_extent(ag, stage, dim=3, ranks={4}) > 0
     ):
         plan_2d = _solve_forward_2d(ag, stage, stage_ops, budget, rf_h, weight_shapes)

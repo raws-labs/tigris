@@ -9,7 +9,8 @@ import click
 
 from tigris import TILE_AXIS_HW
 from tigris.analysis.memory import TENSOR_ALIGN, align_up
-from tigris.cli import _int8_io_option, _memory_sizes, _parse_input_shape, _planned, cli, text
+from tigris.cli import (
+    _int8_io_option, _memory_sizes, _parse_input_shape, _planned, _stream_input_option, cli, text)
 from tigris.cli.export import cpu_option, macs_option, overwrite_option, refuse_options
 from tigris.graph.subgraphs import all_graphs
 from tigris.frontends.pt2 import EXECUTORCH_CPU
@@ -114,7 +115,8 @@ def _report(ag, findings, budget: int, source: str, tflm_arena: int | None, smal
 
 
 def smallest_fit(model: str, fitting_budget: int, slow: int, flash: int, peak: int, input_shape,
-                 int8_io: bool, overwrite_inputs: bool = False) -> tuple[dict | None, object]:
+                 int8_io: bool, overwrite_inputs: bool = False,
+                 stream_input: bool = False) -> tuple[dict | None, object]:
     """The smallest fast budget at which compile writes a plan with the slow
     budget `slow` (0: unbounded) and the flash budget `flash` (0: none), as
     the report's smallest_fit. Candidates are the multiples of TENSOR_ALIGN
@@ -131,7 +133,8 @@ def smallest_fit(model: str, fitting_budget: int, slow: int, flash: int, peak: i
     from tigris.analysis.validation import plan_gate
 
     # Planning changes the graph it is given, so each candidate plans a copy.
-    loaded = pipeline.load(model, input_shape, int8_io=int8_io, overwrite_inputs=overwrite_inputs)
+    loaded = pipeline.load(model, input_shape, int8_io=int8_io, overwrite_inputs=overwrite_inputs,
+                           stream_input=stream_input)
 
     def refusal(multiple: int):
         """What stops compile writing a plan at this candidate (None: it
@@ -229,14 +232,15 @@ def _refusal(ag, gate, measured: bytes = b""):
 
 
 def _lz4_compiles(model: str, mem: tuple[str, ...], input_shape, int8_io: bool,
-                  overwrite_inputs: bool) -> bool:
+                  overwrite_inputs: bool, stream_input: bool) -> bool:
     """Whether compile -c lz4 writes a plan at these budgets: the fast arena
     also holds each stage's decompressed weights, which can leave too little."""
     from tigris.analysis.validation import plan_gate
 
     try:
         graph = _planned(model, mem, compress="lz4", input_shapes=input_shape,
-                         report_bindings=False, int8_io=int8_io, overwrite_inputs=overwrite_inputs)
+                         report_bindings=False, int8_io=int8_io, overwrite_inputs=overwrite_inputs,
+                         stream_input=stream_input)
     except click.ClickException:
         return False
     return plan_gate(graph).passes
@@ -425,7 +429,7 @@ def _stages(ag) -> None:
 # Options of models tigris compiles, which an ExecuTorch program does not take.
 _COMPILED_OPTIONS = {"mem": "-m", "flash": "-f", "verbose": "--verbose",
                      "input_shape": "--input-shape", "trace": "--trace", "input_files": "--input",
-                     "int8_io": "--int8-io"}
+                     "int8_io": "--int8-io", "stream_input": "--stream-input"}
 _PTE_OPTIONS = {"cpu": "--cpu", "allow_input_overwrite": "--allow-input-overwrite",
                 "max_extra_macs": "--max-extra-macs"}
 
@@ -483,12 +487,13 @@ def _analyze_pte(path: Path, cpu: str | None, allow_input_overwrite: bool,
 @click.option("--input", "input_files", multiple=True,
               help="Input for --trace as .bin or .npy; NAME=FILE for several (default: zeros)")
 @_int8_io_option
+@_stream_input_option
 @cpu_option
 @overwrite_option
 @macs_option
 def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
             input_shape: dict[str, tuple[int, ...]], as_json: bool, trace: bool,
-            input_files: tuple[str, ...], int8_io: bool, cpu: str | None,
+            input_files: tuple[str, ...], int8_io: bool, stream_input: bool, cpu: str | None,
             allow_input_overwrite: bool, max_extra_macs: float | None):
     """Check whether a model fits a memory budget, and why not."""
     from tigris.analysis.findings import compute_findings
@@ -518,7 +523,8 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
     budget = mem_pools[0] if mem_pools else 0
     slow_budget = mem_pools[1] if len(mem_pools) > 1 else 0
     ag = _planned(model, mem, input_shapes=input_shape, report_bindings=not as_json,
-                  int8_io=int8_io, overwrite_inputs=allow_input_overwrite)
+                  int8_io=int8_io, overwrite_inputs=allow_input_overwrite,
+                  stream_input=stream_input)
     ag.budget = replace(ag.budget, flash=flash_budget)
     if trace:
         from tigris.cli.trace import trace_model
@@ -536,7 +542,7 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
     refusal = _refusal(ag, findings.gate, findings.plan) if supported and budget > 0 else None
     writes = supported and budget > 0 and refusal is None
     smallest, judged = (smallest_fit(model, budget if writes else 0, slow_budget, flash_budget,
-                                     peak, input_shape, int8_io, allow_input_overwrite)
+                                     peak, input_shape, int8_io, allow_input_overwrite, stream_input)
                         if supported else (None, None))
     if budget <= 0:
         writes = smallest is not None and smallest["budget_bytes"] is not None
@@ -553,7 +559,8 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
     plan_mem = mem or ((str(ag.mem_budget),) if ag.mem_budget else ())
     if findings.lz4_plan_size_bytes and not (
             supported and not findings.blocking_stages
-            and _lz4_compiles(model, plan_mem, input_shape, int8_io, allow_input_overwrite)):
+            and _lz4_compiles(model, plan_mem, input_shape, int8_io, allow_input_overwrite,
+                              stream_input)):
         findings.lz4_plan_size_bytes = 0
     from tigris.cli.trace import traffic as measure_traffic
     traffic = measure_traffic(ag) if supported and not unwritable else None

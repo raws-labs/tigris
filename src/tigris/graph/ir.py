@@ -291,6 +291,10 @@ class AnalyzedGraph:
     # True when a stage may write its output over inputs nothing reads again,
     # model inputs included. The plan's header flags record it.
     overwrite_inputs: bool = False
+    # True when the application supplies the one model input row by row while
+    # the first stage or chain reads it, so it takes no slow memory. The plan's
+    # header flags record it.
+    stream_input: bool = False
     # Variables kept across invocations: each a model input holding the value
     # from the last invocation and, when this one assigns it, a model output,
     # by position in model_inputs and model_outputs, with its initial value.

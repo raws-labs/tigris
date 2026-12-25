@@ -61,6 +61,8 @@ class ContractCase:
     # Let stages write over inputs nothing reads again, and compare outputs byte for byte and
     # slow memory with the same model compiled without it.
     overwrite_inputs: bool = False
+    # Supply the model input row by row during the run, and compare the same two things.
+    stream_input: bool = False
     # Outputs another interpreter recorded for these inputs, compared in place of ONNX Runtime's.
     recorded_outputs: tuple[Array, ...] = ()
     # Vendor functions every accelerated run of the plan calls, per dispatcher

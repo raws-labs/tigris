@@ -33,6 +33,7 @@ def schema_package() -> dict[str, object]:
             "overwrite_inputs": defs.FLAG_OVERWRITE_INPUTS,
             "quantize_reciprocal": defs.FLAG_QUANTIZE_RECIPROCAL,
             "quantize_ties_even": defs.FLAG_QUANTIZE_TIES_EVEN,
+            "stream_input": defs.FLAG_STREAM_INPUT,
             "xip": defs.FLAG_XIP,
         },
         "op_types": dict(sorted(defs.OP_TYPE_MAP.items())),

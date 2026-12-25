@@ -44,6 +44,8 @@ def _event_row(plan: dict, event: dict, spatial: bool) -> list[str] | None:
     if kind == "move":
         return [kind, _name(plan, event["tensor"]), f"{event['pool']}+{event['src_offset']}", where,
                 fmt_bytes(event["bytes"]), ""]
+    if kind == "input":
+        return [kind, _name(plan, event["tensor"]), "", where, fmt_bytes(event["bytes"]), rows]
     if kind in ("weights", "copy"):
         return [kind, _name(plan, event["tensor"]), "", where, fmt_bytes(event["bytes"]), ""]
     if kind == "op":

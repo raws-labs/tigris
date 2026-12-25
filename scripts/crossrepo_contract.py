@@ -141,11 +141,12 @@ def _compile_plan(
     units: tuple[str, ...] = (),
     int8_io: bool = False,
     overwrite_inputs: bool = False,
+    stream_input: bool = False,
 ) -> dict:
     budgets = (mem_budget,) if slow_budget is None else (mem_budget, slow_budget)
     # Stated units replace the planned ones, so the weights are reserved for those.
     graph = plan_model(model_path, budgets, compress=None if units else compression, int8_io=int8_io,
-                       overwrite_inputs=overwrite_inputs)
+                       overwrite_inputs=overwrite_inputs, stream_input=stream_input)
     if units:
         lay_out(graph, graph.budget.fast, *units)
         if compression:
@@ -1031,6 +1032,7 @@ def _prepare_case(case: ContractCase, work_dir: Path) -> tuple[Path, dict, list[
         units=case.units,
         int8_io=case.int8_io,
         overwrite_inputs=case.overwrite_inputs,
+        stream_input=case.stream_input,
     )
     _assert_plan_mode(case, plan)
     reference_outputs = list(case.recorded_outputs) or _reference_session(
@@ -1264,13 +1266,13 @@ def _run_case(
                    [str(plain["_compiler_scheduled_peak"])], "uncompressed execution")
         if outputs_path.read_bytes() != plain_outputs.read_bytes():
             raise AssertionError(f"{case.name}: outputs differ from the uncompressed plan")
-    if case.overwrite_inputs:
+    if case.overwrite_inputs or case.stream_input:
         apart_path = case_dir / "apart.tgrs"
         apart = _compile_plan(compile_path, apart_path, mem_budget=case.mem_budget,
                               slow_budget=case.slow_budget, compression=case.compression,
                               xip=case.xip, units=case.units, int8_io=case.int8_io)
-        if plan["_compiler_slow_peak"] >= apart["_compiler_slow_peak"]:
-            raise AssertionError(f"{case.name}: writing over inputs saves no slow memory")
+        if 0 < apart["_compiler_slow_peak"] <= plan["_compiler_slow_peak"]:
+            raise AssertionError(f"{case.name}: takes as much slow memory as the plan that keeps its inputs")
         apart_outputs = case_dir / "apart.bin"
         runner.run(case.name, apart, apart_path, inputs_path, apart_outputs,
                    [str(apart["_compiler_scheduled_peak"])], "execution that keeps its inputs")
@@ -1973,6 +1975,16 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
     cases.extend(replace(case, name=case.name + "_overwrite", overwrite_inputs=True, mem_budget="320",
                          slow_budget="64K", units=(), expect_tiled=False, expect_chain=False)
                  for case in cases if case.name == "int8_interface_conv_relu")
+    # Chains with and without line buffers and with compressed weights, then stripes of rank 4
+    # and 3. The bias case fits its budget whole at an alignment of 16 bytes and streams all the same.
+    chain, stripe = {"expect_tiled": True, "expect_chain": True}, {"expect_tiled": True}
+    streaming = {
+        "int8_linebuffer_conv_chain": {"recompute_metric": False}, "int8_strided_pointwise_chain_overwrite": {},
+        "float_chained_normalization_overwrite": chain, "float_normalized_classifier": chain,
+        "int8_banded_maxpool": {}, "float_channel_bias_add_onto_bias": stripe, "float_conv1d": {}}
+    cases.extend([replace(case, name=case.name + "_stream", stream_input=True, exact_untiled=False,
+                          exact_uncompressed=False, exact_slow=False, **streaming[case.name])
+                  for case in cases if case.name in streaming])
     unrouted = set(_ROUTINGS) - {case.name for case in cases} - {"lstm_unrolled"}
     if unrouted:
         raise AssertionError(f"vendor routing stated for cases the gate does not run: {sorted(unrouted)}")
