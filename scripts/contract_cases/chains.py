@@ -405,3 +405,55 @@ def _strided_pointwise_chain_case() -> ContractCase:
         ("Conv",) * 4, mem_budget="6K", expect_tiled=True, expect_chain=True,
         expect_line_buffered=True, exact=True, reference_unoptimized=True,
     )
+
+
+def _leaky_relu_chain_case(*, quantized: bool) -> ContractCase:
+    """LeakyRelus over the band of the Conv before them in a line-buffered chain.
+
+    The second Conv reads rows the first LeakyRelu wrote on the last tile, so
+    those must not be computed again. The Add reads the last Conv beside its
+    LeakyRelu, which therefore takes a band of its own. Unit scales, weights in
+    {-1, 0, 1} and a slope above one half, which rounds once and never on a
+    tie, keep requantization exact.
+    """
+    rng = np.random.default_rng(23)
+    initializers, nodes = _qparams("s", "z", 1.0, 0) if quantized else [], []
+
+    def quantize(name: str, out: str) -> str:
+        if not quantized:
+            return name
+        nodes.extend(_qdq(name, "s", "z", out, f"{name}_q"))
+        return out
+
+    def add(op: str, inputs: list[str], out: str, **attrs) -> str:
+        last = out == "output"
+        name = f"{out}_float" if last and quantized else out
+        nodes.append(helper.make_node(op, inputs, [name], **attrs))
+        return quantize(name, out if last else f"{out}_dq")
+
+    def conv(index: int, source: str, shape: tuple[int, int]) -> str:
+        weight = f"w{index}"
+        initializers.append(numpy_helper.from_array(rng.choice(
+            [-1.0, 0.0, 1.0], p=[0.1, 0.8, 0.1], size=(*shape, 3, 3)).astype(np.float32), weight))
+        return add("Conv", [source, quantize(weight, f"{weight}_dq")], f"conv{index}",
+                   kernel_shape=[3, 3], pads=[1, 1, 1, 1])
+
+    def leaky(index: int, source: str) -> str:
+        return add("LeakyRelu", [source], f"leaky{index}", alpha=409 / 512)
+
+    first = leaky(0, conv(0, quantize("input", "input_dq"), (8, 3)))
+    second = leaky(1, conv(1, first, (8, 8)))
+    pool = add("MaxPool", [second], "pool", kernel_shape=[2, 2], strides=[2, 2])
+    third = conv(2, pool, (4, 8))
+    add("Add", [third, leaky(2, third)], "output")
+    name = f"{'int8' if quantized else 'float'}_leaky_relu_chain"
+    model = _model(name, nodes, [_vi("input", [1, 3, 74, 32])], [_vi("output", [1, 4, 37, 16])],
+                   initializers)
+    return ContractCase(
+        name, model, model,
+        {"input": rng.integers(-3, 4, size=(1, 3, 74, 32)).astype(np.float32)},
+        ("Conv", "LeakyRelu", "Conv", "LeakyRelu", "MaxPool", "Conv", "LeakyRelu", "Add"),
+        mem_budget="12K" if quantized else "40K", units=("0+1+2+3+4+5+6+7",),
+        expect_tiled=True, expect_chain=True, expect_line_buffered=True,
+        recompute_metric=not quantized, exact=quantized, reference_unoptimized=quantized,
+    )

@@ -1901,6 +1901,8 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
         qdq._qdq_convtranspose_per_channel_case(),
         chains._linebuffer_conv_chain_case(),
         chains._qdq_conv_chain_case(),
+        chains._leaky_relu_chain_case(quantized=False),
+        chains._leaky_relu_chain_case(quantized=True),
         chains._strided_pointwise_chain_case(),
         tiling_2d._2d_tiled_conv_case(),
         tiling_2d._qdq_2d_tiled_conv_case(),
