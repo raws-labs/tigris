@@ -1,20 +1,20 @@
 {
-  "release": "v0.16.0",
+  "release": "v0.16.1",
   "artifacts": {
     "macosx_11_0_arm64": {
-      "sha256": "2ea5a2407df539bd590b975191a946fba34cb5aa36643e99d0f36b847037d912"
+      "sha256": "a4edd7aa126b9c1d1eb1e825afb7b3d6603e2c4d8bc2031a91a4c20ce3181ce2"
     },
     "macosx_11_0_x86_64": {
-      "sha256": "fcdd8a981798e1bb9eb06634105efc1dc4ff27ea558264c6afefa0896a7049a5"
+      "sha256": "83f76aaa4f86f1c58373237b527f70b1c5b60233f1e5f1f26a0c5e92726951cd"
     },
     "manylinux_2_28_aarch64": {
-      "sha256": "1c145d9b5e3b87b0bcb3df9977360eccbedc88842b924eaa953bfd4bb4cb5501"
+      "sha256": "b63715807036337de3a92c7638706bff3408a199d39b173a904371052ece19f0"
     },
     "manylinux_2_28_x86_64": {
-      "sha256": "aec057d4f9b3f86371477c5c1f89c5d25f95655bbad518fac907a9f7ac077ff5"
+      "sha256": "04fc53815a4a85428942cad6306b84c05e60caadfa04acad593165e43bfba75b"
     },
     "win_amd64": {
-      "sha256": "25dce959ba2659dbf6222edfdb6311e290b007a9dca7f115c243e8c574f9da89"
+      "sha256": "ab287c58f6a020f274960161b1a894754323ba70a69d5cf6b45dc7b4872b0ab1"
     }
   }
 }
