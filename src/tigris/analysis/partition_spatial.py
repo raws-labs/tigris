@@ -2137,7 +2137,8 @@ def _chain_buffers(
 
     With bump allocation (no mid-chain reset), all buffers accumulate:
       - First stage's input tile (loaded from slow)
-      - All op output tiles across all stages
+      - All op output tiles across all stages, but one for a LeakyRelu and
+        the operator before it where nothing else reads what lies between
 
     Within each stage, forward-computes the intermediate height through
     spatial ops to match the runtime executor's memory calculation.
@@ -2152,13 +2153,27 @@ def _chain_buffers(
 
     for name in chain_stages[0].input_tensors:
         hold(name, heights[0][0])
+    before = None
     for stage, (rows, _) in zip(chain_stages, heights):
         for op_i in stage.op_indices:
             op = ag.ops[op_i]
             rows = _op_band_rows(op, rows, weight_shapes)
-            for name in op.outputs:
-                hold(name, rows)
+            if not _runs_in_place(ag, chain_stages, before, op):
+                for name in op.outputs:
+                    hold(name, rows)
+            before = op
     return buffers
+
+
+def _runs_in_place(ag: AnalyzedGraph, chain_stages: list[Stage], before: OpNode | None, op: OpNode) -> bool:
+    """Whether a chain computes the operator over the output of the one before.
+    Mirrors chain_in_place in the runtime."""
+    if op.op_type != "LeakyRelu" or before is None or before.outputs != op.inputs[:1]:
+        return False
+    name = op.inputs[0]
+    readers = sum(name in ag.ops[i].inputs for stage in chain_stages for i in stage.op_indices)
+    return (readers == 1 and name not in chain_stages[-1].output_tensors
+            and ag.tensors[name].size_bytes == ag.tensors[op.outputs[0]].size_bytes)
 
 
 def _chain_fast_bytes(

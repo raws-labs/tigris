@@ -1295,3 +1295,36 @@ def test_a_chain_covers_the_rows_of_its_last_operator(tmp_path, require_host_lib
             x = np.random.default_rng(3).standard_normal((1, 39, 7, 3)).astype(np.float32)
             outputs.add(b"".join(value.tobytes() for value in session.run({"x": x}).values()))
     assert len(outputs) == 1
+
+
+def _leaky_chain(tmp_path, residual=False, kept=False):
+    """Conv, LeakyRelu, Conv, one operator a stage; `residual` reads the first Conv
+    again, `kept` makes it a model output."""
+    nodes = [helper.make_node("Conv", ["input", "w0"], ["a"], pads=[1] * 4),
+             helper.make_node("LeakyRelu", ["a"], ["b"], alpha=0.1),
+             helper.make_node("Add", ["a", "b"], ["c"]) if residual else
+             helper.make_node("Conv", ["b", "w1"], ["c"], pads=[1] * 4)]
+    weights = [helper.make_tensor(name, TensorProto.FLOAT, [4, 4, 3, 3], np.ones(144, np.float32))
+               for name in ("w0", "w1")]
+    shape = [1, 4, 32, 32]
+    path = save_onnx(tmp_path, "leaky", nodes,
+                     [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
+                     [helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+                      for name in (("c", "a") if kept else ("c",))], weights[:1 if residual else 2])
+    ag = load_model(path)
+    ag.stages = [Stage(stage_id=0, op_indices=[0], input_tensors=["input"], output_tensors=["a"]),
+                 Stage(stage_id=1, op_indices=[1, 2], input_tensors=["a"],
+                       output_tensors=["c", "a"] if kept else ["c"])]
+    return ag
+
+
+@pytest.mark.parametrize("options, bands", [({}, 1), ({"residual": True}, 2), ({"kept": True}, 2)])
+def test_a_leaky_relu_shares_the_band_only_it_reads(tmp_path, options, bands):
+    ag = _leaky_chain(tmp_path, **options)
+    weight_shapes = _ag_weight_shapes(ag)
+    heights = _back_propagate_tile_heights(
+        [_get_stage_spatial_params(ag, s, weight_shapes) for s in ag.stages], 1)
+    row = 32 * 4 * 4
+    middle = heights[1][0]
+    assert _chain_fast_bytes(ag, ag.stages, heights, weight_shapes) == (
+        heights[0][0] + bands * middle + 1) * row
