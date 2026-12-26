@@ -483,9 +483,9 @@ def test_quantized_cmsis_codegen_checks_prepare_and_memory(qdq_conv_path):
 
     source = generate_c(read_binary_plan(emit_binary_bytes(ag)), "cmsis-nn")
 
-    assert "tigris_cmsis_nn_fast_arena_required(&plan)" in source
+    assert "tigris_cmsis_nn_fast_arena_required_with_slow(" in source
     assert "Increase TIGRIS_CMSIS_NN_SCRATCH_BYTES" in source
-    assert "if (tigris_cmsis_nn_prepare(&plan, &mem) != 0)" in source
+    assert "if (tigris_cmsis_nn_prepare_with_slow(&plan, &mem) != 0)" in source
     assert "CMSIS-NN preparation failed" in source
     assert "tigris_mem_error_t merr = tigris_mem_init(" in source
     assert "tigris_error_t ierr = tigris_input_alloc(&plan, &mem, tidx);" in source

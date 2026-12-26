@@ -55,6 +55,12 @@ _STREAM_CHECK = (
     'calls; build with the runtime of the same TiGrIS release as the compiler"\n'
     "#endif\n"
 )
+_SLOW_SCRATCH_CHECK = (
+    "#ifndef TIGRIS_SLOW_UNIT\n"
+    '#error "these runtime headers predate tigris_cmsis_nn_prepare_with_slow(), which this '
+    'generated code calls; build with the runtime of the same TiGrIS release as the compiler"\n'
+    "#endif\n"
+)
 _APP_RUNTIME_INCLUDES = (
     '#include "tigris.h"\n'
     '#include "tigris_iface.h"\n'
@@ -984,7 +990,7 @@ def _generate_cmsis(plan: dict, kernel_backend: str) -> str:
     slow_arguments = "slow_arena, sizeof(slow_arena)" if slow_arena_size else "NULL, 0u"
 
     if kernel_backend == "cmsis-nn":
-        scratch_declaration = f"""\
+        scratch_declaration = _SLOW_SCRATCH_CHECK + f"""
 /* Override at build time for larger plans. The runtime query below validates
  * this allowance against the linked CMSIS-NN library before initialization. */
 #ifndef TIGRIS_CMSIS_NN_SCRATCH_BYTES
@@ -999,8 +1005,10 @@ def _generate_cmsis(plan: dict, kernel_backend: str) -> str:
         )
         prepare_block = """\
 
-    uint32_t cmsis_fast_required =
-        tigris_cmsis_nn_fast_arena_required(&plan);
+    /* Both arenas share one SRAM, so a kernel may take its scratch from slow
+     * memory its stage leaves free. */
+    uint32_t cmsis_fast_required = tigris_cmsis_nn_fast_arena_required_with_slow(
+        &plan, mem.slow_size);
     if (cmsis_fast_required == UINT32_MAX) {
         printf("CMSIS-NN fast arena requirement is invalid or unrepresentable.\\n");
         return 1;
@@ -1012,7 +1020,7 @@ def _generate_cmsis(plan: dict, kernel_backend: str) -> str:
                (unsigned long)sizeof(fast_arena));
         return 1;
     }
-    if (tigris_cmsis_nn_prepare(&plan, &mem) != 0) {
+    if (tigris_cmsis_nn_prepare_with_slow(&plan, &mem) != 0) {
         printf("CMSIS-NN preparation failed\\n");
         return 1;
     }
