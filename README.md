@@ -6,6 +6,8 @@
 
 **Tiled Graph Inference Scheduler.** An ahead-of-time compiler that tiles ML models to fit embedded devices with hard memory budgets.
 
+See it run on a real board, a Raspberry Pi Pico 2 W: [YOLOX-Nano finding objects in photos](https://siliconrig.dev/record/rec_4042a26c8ea31662de6e054d) in 328 KiB of RAM, and the person detector [before](https://siliconrig.dev/record/rec_afd2679daa4c73d3450c1480) and [after](https://siliconrig.dev/record/rec_2f0f4e04135a10c01625caad) `tigris export`.
+
 If you deploy TFLite Micro or ExecuTorch, `tigris export` rewrites your int8 `.tflite` file or Cortex-M `.pte` program in row bands where that lowers the peak, so the runtime you already ship runs it in less RAM with the same outputs. The runtime and its kernel library stay as they are. A trained person detector that stock TFLite Micro cannot allocate on a NUCLEO-H753ZI runs there after export with 372 KiB of its arena in use ([measurements](https://github.com/raws-labs/tigris-bench/tree/main/cortex-m/deployability-hil#trained-person-detection-wake-vision)).
 
 For the smallest working set, `tigris compile` takes a model and a memory budget: ONNX, TFLite, or a PyTorch program saved with `torch.export` (`.pt2`). It partitions the compute graph into stages, tiles spatial operations, and emits a flat binary plan that the [tigris-runtime](https://github.com/raws-labs/tigris-runtime) executes with zero dynamic allocation, spilling to a slower pool such as PSRAM when one is given. The same person detector runs on it in 279 KiB of on-chip SRAM, spill included.
