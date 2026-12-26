@@ -14,7 +14,10 @@ that total.
 """
 
 import functools
+import io
 import itertools
+import zipfile
+import zlib
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -66,8 +69,10 @@ _UNMODELED_SCRATCH = ("CUSTOM", "MIRROR_PAD", "UNIDIRECTIONAL_SEQUENCE_LSTM", "S
 _HOST_TYPES = {19: "INT2", 20: "UINT4", 21: "FLOAT8_E4M3FN", 22: "FLOAT8_E5M2"}
 # Subgraph index fields of the operators TFLite Micro plans other subgraphs through.
 _HOST_CALLS = {"IF": 2, "WHILE": 2, "CALL_ONCE": 1}
-# Metadata that holds no tensor index, so it stays valid when tensors are renumbered.
-_METADATA = (b"min_runtime_version", b"CONVERSION_METADATA", b"keep_stablehlo_constant")
+# Metadata that holds no tensor index, so it stays valid when tensors are renumbered;
+# TFLITE_METADATA describes the model's inputs and outputs by their position.
+_METADATA = (b"min_runtime_version", b"CONVERSION_METADATA", b"keep_stablehlo_constant",
+             b"TFLITE_METADATA")
 # Follows the original text in the description of a rewritten model.
 DESCRIPTION = b"Rewritten by TiGrIS to run in less RAM (https://tigris-ml.dev)"
 
@@ -812,6 +817,28 @@ def _check_references(model: tw.Model) -> None:
     _check_indices("metadata_buffer", "buffer", model.metadata_buffer or (), buffers)
 
 
+def _packed_files(data: bytes) -> list[tuple[zipfile.ZipInfo, bytes]]:
+    """The files in the ZIP archive behind the model, such as the labels its
+    TFLITE_METADATA names."""
+    if not zipfile.is_zipfile(io.BytesIO(data)):
+        return []
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return [(info, archive.read(info)) for info in archive.infolist()]
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
+        raise ValueError(f"the files packed behind the model cannot be read: {exc}") from exc
+
+
+def _pack_files(data: bytes, files: list[tuple[zipfile.ZipInfo, bytes]]) -> bytes:
+    if not files:
+        return data
+    out = io.BytesIO(data)
+    with zipfile.ZipFile(out, "a") as archive:
+        for info, content in files:
+            archive.writestr(info, content)
+    return out.getvalue()
+
+
 def export(data: bytes, target: str = DEFAULT_TARGET) -> Export:
     """The model rewritten for a smaller TFLite Micro arena on `target`, a key
     of TFLM_TARGETS, or the reason there is none."""
@@ -826,6 +853,7 @@ def export(data: bytes, target: str = DEFAULT_TARGET) -> Export:
         _check_operands(model)
         before = _modeled_arena(model)
         _check_references(model)
+        files = _packed_files(data)
     except ValueError as exc:
         return Export(None, reason=str(exc), target=target)
     tail = persistent(model, abi)
@@ -885,7 +913,8 @@ def export(data: bytes, target: str = DEFAULT_TARGET) -> Export:
     if any(d < 1 for t in check.subgraphs[0].tensors if t.name not in names
            for d in t.shape or ()):
         raise RuntimeError("the written model has a tensor with a non-positive dimension")
-    result.arena_after, result.persistent_growth, result.data = head, growth, written
+    result.arena_after, result.persistent_growth = head, growth
+    result.data = _pack_files(written, files)
     result.region, result.bands, result.folded, result.extra_macs = region, bands, folded, macs
     result.operators_after = len(candidate.subgraphs[0].operators)
     return result

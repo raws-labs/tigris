@@ -2,6 +2,7 @@
 on TFLite Micro bit for bit in the arena the planner model predicts."""
 
 import functools
+import io
 import itertools
 import json
 import os
@@ -9,6 +10,7 @@ import re
 import struct
 import subprocess
 import sys
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -358,10 +360,34 @@ def test_a_constant_that_varies_over_rows_keeps_its_operator_out_of_a_region(kin
     assert result.region is None or not result.region[0] <= 1 <= result.region[1]
 
 
+def test_files_packed_behind_the_model_are_kept():
+    files = {"labels.txt": b"cat\ndog\n" * 50, "vocab.txt": b"a"}
+    packed = io.BytesIO(_inverted_residual())
+    with zipfile.ZipFile(packed, "a") as archive:
+        archive.writestr("labels.txt", files["labels.txt"], zipfile.ZIP_DEFLATED)
+        archive.writestr("vocab.txt", files["vocab.txt"])
+    plain, result = export(_inverted_residual()), export(packed.getvalue())
+    assert result.data.startswith(plain.data)
+    assert result.change == plain.change
+    with zipfile.ZipFile(io.BytesIO(result.data)) as archive:
+        assert {name: archive.read(name) for name in archive.namelist()} == files
+        # Readers that take offsets from the start of the file find each entry.
+        assert all(result.data[i.header_offset:][:4] == b"PK\3\4" for i in archive.infolist())
+
+
+def test_packed_files_that_cannot_be_read_are_not_dropped():
+    packed = io.BytesIO(_inverted_residual())
+    with zipfile.ZipFile(packed, "a") as archive:
+        archive.writestr("labels.txt", b"cat dog")
+    result = export(packed.getvalue().replace(b"cat dog", b"cat dot"))
+    assert result.data is None
+    assert result.reason.startswith("the files packed behind the model cannot be read: ")
+
+
 def test_metadata_that_may_hold_tensor_indices_is_not_exported():
     model = tw.read(_inverted_residual())
     kept = {b"min_runtime_version": b"1.14.0\0", b"CONVERSION_METADATA": b"\0" * 16,
-            b"keep_stablehlo_constant": b"true"}
+            b"keep_stablehlo_constant": b"true", b"TFLITE_METADATA": b"\x14\0\0\0M001"}
     model.metadata = [(name, len(model.buffers) + i) for i, name in enumerate(kept)]
     model.buffers += kept.values()
     written = tw.read(export(tw.write(model)).data)
