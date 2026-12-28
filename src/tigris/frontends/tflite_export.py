@@ -448,15 +448,17 @@ def _band_region(model: tw.Model, nodes: list, a: int, b: int, bands: int) -> _R
         joined.append(produced[last][0])
     operators.append(edit.operator("CONCATENATION", joined, last,
                                    {0: ("i", 1), 1: ("b", 0)}))
+    end = len(operators)
     operators += sg.operators[b + 1:]
     macs -= sum(node.macs for node in region)
-    return _Rewrite(edit.model_with(operators), macs)
+    return _Rewrite(_fold_pads(edit.model_with(operators), range(a, end))[0], macs)
 
 
-def _fold_pads(model: tw.Model) -> tuple[tw.Model, list[int]]:
+def _fold_pads(model: tw.Model, within: range | None = None) -> tuple[tw.Model, list[int]]:
     """Each PAD read only by a VALID convolution, with the zero-point fill and
-    exactly that convolution's SAME padding, folded into the convolution. Also
-    the original index of each remaining operator."""
+    exactly that convolution's SAME padding, folded into the convolution;
+    `within` limits it to those operators. Also the original index of each
+    remaining operator."""
     sg = model.subgraphs[0]
     readers = {}
     for k, op in enumerate(sg.operators):
@@ -464,7 +466,8 @@ def _fold_pads(model: tw.Model) -> tuple[tw.Model, list[int]]:
             readers.setdefault(index, []).append(k)
     folded, changed = set(), {}
     for k, op in enumerate(sg.operators):
-        if _kind(model, op) != "PAD" or len(op.inputs) != 2 or op.outputs[0] in sg.outputs:
+        if _kind(model, op) != "PAD" or len(op.inputs) != 2 or op.outputs[0] in sg.outputs \
+                or (within is not None and k not in within):
             continue
         users = readers.get(op.outputs[0], [])
         if len(users) != 1:
