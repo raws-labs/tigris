@@ -8,6 +8,14 @@ from tigris.graph.ir import AnalyzedGraph, OpNode, TensorInfo
 from tigris.loaders.onnx.normalize.common import _fresh_name
 
 
+def _explicit_kernel_shape(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """State the kernel_shape a convolution leaves to its weight."""
+    for op in ag.ops:
+        if op.op_type == "Conv" and not op.attrs.get("kernel_shape") and op.inputs[1] in ag.weight_data:
+            op.attrs = {**op.attrs, "kernel_shape": list(ag.weight_data[op.inputs[1]].shape[2:])}
+    return ag
+
+
 def _explicit_auto_pad(ag: AnalyzedGraph) -> AnalyzedGraph:
     """State a convolution's or pool's auto_pad as the pads it stands for.
 
@@ -30,8 +38,6 @@ def _explicit_auto_pad(ag: AnalyzedGraph) -> AnalyzedGraph:
             continue
         spatial = [int(d) for d in source.shape[2:]]
         kernel = op.attrs.get("kernel_shape")
-        if kernel is None and op.op_type == "Conv" and op.inputs[1] in ag.weight_data:
-            kernel = ag.weight_data[op.inputs[1]].shape[2:]
         if kernel is None or len(kernel) != len(spatial):
             continue
         strides = [int(v) for v in op.attrs.get("strides", [1] * len(spatial))]

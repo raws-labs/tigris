@@ -3,10 +3,10 @@
 from tigris.graph.ir import AnalyzedGraph
 from tigris.loaders.onnx.normalize.adoption import _adopt_compiler_ops, detection_scratch_bytes
 from tigris.loaders.onnx.normalize.attributes import (
-    _ceil_mode_as_padding, _explicit_auto_pad, _extract_resize_scales, _lift_pad_operands,
-    _mark_untileable_broadcasts, _normalize_arg_outputs, _normalize_reduction_axes,
-    _order_broadcast_operands, _resolve_resize_conventions, _strip_metadata_inputs,
-    _validate_transposes
+    _ceil_mode_as_padding, _explicit_auto_pad, _explicit_kernel_shape, _extract_resize_scales,
+    _lift_pad_operands, _mark_untileable_broadcasts, _normalize_arg_outputs,
+    _normalize_reduction_axes, _order_broadcast_operands, _resolve_resize_conventions,
+    _strip_metadata_inputs, _validate_transposes
 )
 from tigris.loaders.onnx.normalize.fusion import (
     _absorb_activations, _fold_bn, _fold_channel_bias_add, _fold_clamp_into_quantized_producer,
@@ -71,6 +71,7 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _fold_channel_bias_add(ag)
     # After the folds that scale a bias or move one onto its product.
     ag = _quantize_float_biases(ag)
+    ag = _explicit_kernel_shape(ag)
     ag = _explicit_auto_pad(ag)
     ag = _ceil_mode_as_padding(ag)
     ag = _fold_pad_into_conv(ag)

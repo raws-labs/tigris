@@ -135,12 +135,23 @@ def classify_op(op_type: str) -> TileCategory:
 def op_category(op: OpNode) -> TileCategory:
     """The tile category of one operator. A Concat is pointwise only along the
     last stored axis, the one every tile holds whole; along any other axis a
-    band would cut the axis being joined."""
+    band would cut the axis being joined. A window that fits into the padding
+    of the height has no band of rows either."""
     if op.op_type == "Concat" and not op.attrs.get("concat_last_axis", True):
         return TileCategory.UNTILEABLE
     if op.attrs.get("broadcast_untileable", False):
         return TileCategory.UNTILEABLE
-    return classify_op(op.op_type)
+    category = classify_op(op.op_type)
+    if category in (TileCategory.CONV, TileCategory.POOL) and _fits_into_padding(op, 0):
+        return TileCategory.UNTILEABLE
+    return category
+
+
+def _fits_into_padding(op: OpNode, axis: int) -> bool:
+    """Whether a window can cover padding alone along ``axis``, 0 the height
+    and 1 the width. A tile of such output positions reads no input."""
+    pads = op.attrs.get("pads") or []
+    return len(pads) > axis and max(pads[axis], pads[len(pads) // 2 + axis]) >= _window(op, axis)[0]
 
 
 # Receptive field computation
@@ -374,6 +385,8 @@ def _stage_2d_eligible(
     # Not asked for a resample: solve_tile_plan bands a stage holding one by height first.
     return all(_op_supports_axis(op, TILE_AXIS_HW)
                and not _has_unequal_binary_operands(ag, op)
+               and not (op_category(op) in (TileCategory.CONV, TileCategory.POOL)
+                        and _fits_into_padding(op, 1))
                for op in stage_ops) and _ops_read_the_running_band(
                    ag, stage, carries_operands=False, columns=True)
 
