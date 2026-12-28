@@ -1,6 +1,7 @@
 """Stages that write their output over inputs nothing reads again."""
 
 import itertools
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -8,7 +9,10 @@ from click.testing import CliRunner
 from onnx import TensorProto, helper, numpy_helper
 
 from conftest import save_onnx
-from tigris.analysis.validation import operator_overwrites, overwrite_lead, plan_gate, slow_pool_usage
+from tigris.analysis.planner import Planner
+from tigris.analysis.validation import (
+    operator_overwrites, overwrite_lead, plan_gate, slow_pool_usage, untiled_stage_spill, whole_stage_overwrite,
+)
 from tigris.cli import cli
 from tigris.emitters.binary.reader import read_binary_plan
 from tigris.emitters.binary.writer import emit_binary_bytes
@@ -124,6 +128,59 @@ def test_the_bytes_an_operator_saves(tmp_path):
     assert operator_overwrites(graph, 2) == {"b": b - 512, "x": x - 512}
     graph.overwrite_inputs = False
     assert not any(operator_overwrites(graph, index) for index in range(3))
+
+
+def _random_reshapes(tmp_path, seed):
+    """Convolutions, sums and reshapes that move no byte, in random order."""
+    rng = np.random.default_rng(seed)
+    shapes = {"x": [1, 1, 32, 32], "u": [32, 32]}
+    nodes, weights = [], [numpy_helper.from_array(np.asarray(shape, np.int64), "s" + "x".join(map(str, shape)))
+                          for shape in ([1, 1, 32, 32], [32, 32], [16, 64])]
+    for step in range(12):
+        source, name = str(rng.choice(list(shapes)[-5:])), f"t{step}"
+        shape = shapes[source]
+        partners = [other for other in shapes if shapes[other] == shape and other != source]
+        kind = rng.choice(["Reshape", "Add", "Conv"])
+        if kind == "Conv" and len(shape) == 4:
+            channels = int(rng.choice([1, 1, 3]))
+            nodes.append(_conv(source, f"w{step}", name))
+            weights.append(_weight(f"w{step}", (channels, shape[1], 3, 3)))
+            shapes[name] = [1, channels, 32, 32]
+        elif kind == "Add" and partners:
+            nodes.append(helper.make_node("Add", [source, str(rng.choice(partners))], [name]))
+            shapes[name] = shape
+        elif np.prod(shape) == 1024:
+            target = [[1, 1, 32, 32], [32, 32], [16, 64]][rng.integers(3)]
+            nodes.append(helper.make_node("Reshape", [source, "s" + "x".join(map(str, target))], [name]))
+            shapes[name] = target
+        else:
+            nodes.append(helper.make_node("Relu", [source], [name]))
+            shapes[name] = shape
+    read = {name for node in nodes for name in node.input}
+    return save_onnx(tmp_path, f"reshapes{seed}", nodes,
+                     [_value(name, shapes[name]) for name in "xu" if name in read],
+                     [_value(node.output[0], shapes[node.output[0]]) for node in nodes
+                      if node.output[0] not in read], weights)
+
+
+def test_the_planner_counts_the_slow_memory_of_whole_stages(tmp_path):
+    """It sums sizes as a stage grows; stage by stage gives the same bytes."""
+    spills = 0
+    for seed in range(60):
+        graph = plan_model(_random_reshapes(tmp_path, seed), overwrite_inputs=bool(seed % 3))
+        planner = Planner(graph, 1 << 20, 1 << 23)
+        for first in planner.ops:
+            for held, unit in planner.whole(first):
+                last = unit.end
+                stage = replace(planner.stage(first, last), peak_bytes=held)
+                in_place = first == 0 and last == planner.ops[-1] and planner._runs_in_place()
+                slow = spilled = untiled_stage_spill(graph, stage, held, outputs_in_fast=in_place)
+                if not in_place:
+                    slow += planner.held(first, last) - whole_stage_overwrite(
+                        graph, stage, planner.death, spilled)
+                assert unit.slow_bytes == slow, (seed, first, last, held)
+                spills += spilled > 0
+    assert spills
 
 
 @pytest.mark.parametrize("build", [_convs, _skip, _two_inputs])

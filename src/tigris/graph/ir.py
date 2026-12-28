@@ -1,5 +1,6 @@
 """Core dataclasses for the tigris graph IR."""
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -124,7 +125,7 @@ class TensorInfo:
     def num_elements(self) -> int:
         if not self.shape:
             return 1
-        return int(np.prod(self.shape))
+        return int(math.prod(self.shape))
 
     @property
     def size_bytes(self) -> int:
