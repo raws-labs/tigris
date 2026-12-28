@@ -94,6 +94,8 @@ class Planner:
         self.kernel = [not (op.op_type in RESHAPE_OPS and op.outputs[0] in self.alias) for op in ag.ops]
         self.spatial = [op_category(op) in (TileCategory.CONV, TileCategory.POOL) for op in ag.ops]
         self.size = {name: ag.tensors[name].size_bytes for name in self.birth}
+        self.spans = np.array([(birth, self.death[name], align_up(self.size[name]))
+                               for name, birth in self.birth.items()], np.int64).reshape(-1, 3).T
         # Operators before each position whose rows a stage keeps state for.
         self.rows_before = [0, *accumulate(op.op_type in _HEIGHT_SPATIAL_OPS for op in ag.ops)]
         # Operators before each position that stride past rows they do not read.
@@ -126,12 +128,8 @@ class Planner:
     def _held(self, first: int, last: int) -> int:
         """Slow bytes held while the span runs as one unit: every tensor alive in it that
         something outside it writes or reads."""
-        total = 0
-        for name, birth in self.birth.items():
-            death = self.death[name]
-            if birth > last or death < first or (birth >= first and death <= last):
-                continue
-            total += align_up(self.size[name])
+        birth, death, size = self.spans
+        total = int(size[(birth <= last) & (death >= first) & ((birth < first) | (death > last))].sum())
         if first in self.control:       # writes every result there, read later or not
             total += sum(align_up(self.size[name]) for name in self.ag.ops[first].outputs
                          if self.death.get(name) == first)
@@ -144,6 +142,7 @@ class Planner:
     def _whole(self, first: int) -> list[tuple[int, _Unit]]:
         """The stages from `first` that some budget runs whole, by the fast bytes they need."""
         ag, cost, found = self.ag, _StageCost(self.ag, first, self.overwrites), []
+        shared = _SharedCost(self, first) if self.slow and self.alias else None
         loaded: set[str] = set()
         stored: dict[str, int] = {}
         ending: dict[int, list[str]] = {}
@@ -158,6 +157,7 @@ class Planner:
                 if tight > self.total:
                     break
             calls += self.kernel[last]
+            needed = shared.extend(last) if shared else 0
             for name in op.inputs:
                 if self.birth.get(name, first) < first and name not in loaded:
                     loaded.add(name)
@@ -174,7 +174,7 @@ class Planner:
             in_place = first == 0 and last == self.ops[-1] and not self.body and self._runs_in_place()
             for held in dict.fromkeys((peak, tight)):
                 if held <= self.total:
-                    slow = self._whole_slow(first, last, held, in_place) if self.slow else 0
+                    slow = self._whole_slow(first, last, held, in_place, needed) if self.slow else 0
                     # An operator that writes over its input takes a call for a row at the most.
                     bands = sum(_rows(ag.tensors[ag.ops[step].outputs[0]]) for step in cost.above(held))
                     found.append((held, _Unit(
@@ -185,17 +185,23 @@ class Planner:
                 break
         return found
 
-    def _whole_slow(self, first: int, last: int, peak: int, in_place: bool) -> int:
-        """Slow bytes held while a stage runs whole."""
+    def _whole_slow(self, first: int, last: int, peak: int, in_place: bool, needed: int) -> int:
+        """Slow bytes held while a stage runs whole. Only a reshape's shared buffer
+        makes a stage hold more than its peak counts, which `needed` tells."""
         spilled = 0
-        # Only a reshape's shared buffer makes a stage hold more than its peak counts.
-        if any(name in self.alias for op in self.ag.ops[first:last + 1] for name in (*op.inputs, *op.outputs)):
+        if needed > peak:
             stage = replace(self.stage(first, last), peak_bytes=peak)
-            spilled = untiled_stage_spill(self.ag, stage, peak, outputs_in_fast=in_place)
+            spilled = untiled_stage_spill(self.ag, stage, peak, outputs_in_fast=in_place,
+                                          overwrites=self.overwrites)
         if in_place:
             return spilled
-        return self.held(first, last) + spilled - whole_stage_overwrite(
-            self.ag, self.stage(first, last), self.death, spilled)
+        slow = self.held(first, last) + spilled
+        if self.ag.overwrite_inputs:      # whole_stage_overwrite over the span
+            birth, death, size = self.spans
+            ended = size[(birth < first) & (death >= first) & (death <= last)].sum()
+            stored = size[(birth >= first) & (birth <= last) & (death > last)].sum()
+            slow -= min(int(ended), int(stored) + spilled)
+        return slow
 
     def _runs_in_place(self) -> bool:
         """Whether one stage over the graph keeps the model inputs and outputs in fast memory."""
@@ -215,7 +221,7 @@ class Planner:
         if pair is not None:
             slow -= align_up(self.size[pair[1]])
         elif whole and self.slow:
-            spilled = untiled_stage_spill(ag, tiled, budget)
+            spilled = untiled_stage_spill(ag, tiled, budget, overwrites=self.overwrites)
             slow += spilled - whole_stage_overwrite(ag, tiled, self.death, spilled)
         elif runs and self.slow:
             slow -= self._saved([tiled], budget)
@@ -571,6 +577,7 @@ class _StageCost:
         self._saving: dict[int, dict[str, int]] = {}
         self._start = start
         self._bytes_at = np.zeros(len(ag.ops) - start, np.int64)
+        self._saved_at = np.zeros_like(self._bytes_at)
         self._produced_open = 0
         self._dying: dict[int, int] = {}
         self._input_covered: dict[str, int] = {}
@@ -622,7 +629,7 @@ class _StageCost:
                 continue
             covered = self._input_covered.get(name)
             if covered is not None and covered < step:
-                self._saving.get(covered, {}).pop(name, None)     # read again, so it did not end there
+                self._save(covered, name, 0)     # read again, so it did not end there
             first = self._start if covered is None else covered + 1
             if first <= step:
                 self._charge(first, step, size)
@@ -632,22 +639,68 @@ class _StageCost:
             name = self._storage.get(name, name)
             lt = self._ag.lifetimes.get(name)
             if lt is not None and (lt.birth_step < self._start or lt.death_step == step):
-                self._saving.setdefault(step, {})[name] = saved
+                self._save(step, name, saved)
         return self.peak
+
+    def _save(self, step: int, name: str, saved: int) -> None:
+        by_name = self._saving.setdefault(step, {})
+        by_name[name] = saved
+        self._saved_at[step - self._start] = max(by_name.values())
 
     def overwritten_peak(self) -> int:
         """The peak when every operator writes over an input that ends with it."""
-        if not self._saving:
-            return self.peak
-        steps = self._bytes_at.copy()
-        for step, saved in self._saving.items():
-            steps[step - self._start] -= max(saved.values(), default=0)
-        return int(steps.max())
+        return int((self._bytes_at - self._saved_at).max())
 
     def above(self, held: int) -> list[int]:
         """The operators that hold more than `held` bytes beside their inputs."""
         return [] if held >= self.peak else [
             self._start + int(at) for at in np.flatnonzero(self._bytes_at > held)]
+
+
+class _SharedCost:
+    """The most a stage that runs whole holds when nothing spills and operators
+    write over inputs that end with them, counted as untiled_stage_spill does: a
+    reshape that moves no byte shares its source's buffer. Grown one operator at a time."""
+
+    def __init__(self, planner: Planner, start: int) -> None:
+        self._planner, self._start = planner, start
+        self._bytes_at = np.zeros(len(planner.ops) - start, np.int64)
+        self._saved_at = np.zeros_like(self._bytes_at)
+        self._savings: dict[int, dict[str, int]] = {}
+        self._until: dict[str, int] = {}   # buffer -> first position it no longer holds
+
+    def _hold(self, name: str, begin: int, end: int) -> None:
+        begin = max(begin, self._until.get(name, 0))
+        if begin < end:
+            self._bytes_at[begin:end] += align_up(self._planner.size[name])
+            self._until[name] = end
+            if name in self._savings.get(begin - 1, ()):    # held on, so it did not end there
+                self._save(begin - 1, name, 0)
+
+    def _save(self, at: int, name: str, saved: int) -> None:
+        by_name = self._savings.setdefault(at, {})
+        by_name[name] = saved
+        self._saved_at[at] = max(by_name.values())
+
+    def extend(self, step: int) -> int:
+        planner, at = self._planner, step - self._start
+        op = planner.ag.ops[step]
+        for name in (*op.inputs, *op.outputs):
+            if name not in planner.birth:
+                continue
+            root, end = planner.alias.get(name, name), at + 1
+            if planner.birth[name] >= self._start:
+                end = planner.death[name] - self._start + 1
+            elif root != name:
+                self._hold(name, 0, len(self._bytes_at))    # loaded on its own, held to the end
+                if root not in self._until:
+                    continue
+            self._hold(root, max(planner.birth[root] - self._start, 0), end)
+        for name, saved in planner.overwrites[step].items():
+            root = planner.alias.get(name, name)
+            if self._until.get(root) == at + 1:
+                self._save(at, root, saved)
+        return int((self._bytes_at - self._saved_at)[:at + 1].max())
 
 
 def _build_stage(

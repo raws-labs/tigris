@@ -895,7 +895,8 @@ def io_in_fast(ag: AnalyzedGraph) -> bool:
 
 
 def untiled_stage_spill(
-    ag: AnalyzedGraph, stage: Stage, fast_total: int, *, outputs_in_fast: bool = False
+    ag: AnalyzedGraph, stage: Stage, fast_total: int, *, outputs_in_fast: bool = False,
+    overwrites: list[dict[str, int]] | None = None
 ) -> int:
     """Bytes a stage run in one pass pushes into slow memory on its own.
 
@@ -911,7 +912,8 @@ def untiled_stage_spill(
     This walks the stage the way the executor does, holding live bytes rather
     than a bump pointer because compaction is what makes those equivalent.
     With ``outputs_in_fast`` the stage outputs are not otherwise counted in
-    slow memory, so one that lands there counts too.
+    slow memory, so one that lands there counts too. ``overwrites`` holds
+    operator_overwrites of every operator, for callers that ask often.
     """
     alias = pure_reinterpretations(ag)
 
@@ -964,7 +966,9 @@ def untiled_stage_spill(
             size = sized(name)
             over = sum(live.values()) + size - capacity
             if over > 0:
-                over -= max((saved for source, saved in operator_overwrites(ag, stage.op_indices[position]).items()
+                index = stage.op_indices[position]
+                savings = operator_overwrites(ag, index) if overwrites is None else overwrites[index]
+                over -= max((saved for source, saved in savings.items()
                              if group_last[group := alias.get(source, source)] == position
                              and group in live and group not in kept), default=0)
             if over <= 0:
