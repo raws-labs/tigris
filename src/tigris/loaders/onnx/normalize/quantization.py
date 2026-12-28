@@ -277,6 +277,7 @@ def _fold_qdq(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
         ag.ops = [replacements.get(idx, op) for idx, op in enumerate(ag.ops)
                   if idx not in fold.removed or idx in replacements]
         ag.is_quantized = True
+        _encode_unread_split_outputs(ag)
 
     # A scale or zero point another operator also reads stays for it.
     still_read = {n for op in ag.ops for n in op.inputs} | set(ag.model_outputs)
@@ -285,6 +286,19 @@ def _fold_qdq(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
         ag.tensors.pop(name, None)
 
     return ag
+
+
+def _encode_unread_split_outputs(ag: AnalyzedGraph) -> None:
+    """Give an output of an int8 Split that nothing reads its input's encoding:
+    an exporter writes no QuantizeLinear after it."""
+    used = {name for op in ag.ops for name in op.inputs} | set(ag.model_outputs)
+    for op in ag.ops:
+        source = ag.tensors.get(op.inputs[0]) if op.op_type == "Split" else None
+        if source is None or source.dtype != 3 or source.quant is None:
+            continue
+        for name in op.outputs:
+            if name in ag.tensors and name not in used:
+                ag.tensors[name].dtype, ag.tensors[name].quant = 3, source.quant
 
 
 def _refuse_unread_encodings(ag: AnalyzedGraph) -> None:

@@ -14,6 +14,7 @@ from tigris.loaders.onnx.normalize.quantization import _fold_qdq
 from tigris.graph.ir import QuantParam
 from tigris.analysis.lifetime import compute_lifetimes
 from tigris.analysis.memory import compute_memory_timeline
+from tigris.analysis.validation import plan_gate
 from tigris.emitters.binary.writer import emit_binary_bytes
 from tigris.emitters.binary.reader import read_binary_plan
 from tigris.emitters.binary.defs import FLAG_QUANTIZE_TIES_EVEN, NO_QUANT_PARAM
@@ -1167,20 +1168,23 @@ def test_an_input_only_removed_operators_read_stays_int8(tmp_path):
         (TensorProto.INT8, pytest.approx([0.05]))] * 2
 
 
-def test_an_output_nothing_reads_keeps_the_quantization_its_pair_states(tmp_path):
-    """The Split stays for the half the model returns, and the half nothing
-    reads is int8 at the scale its QuantizeLinear states."""
+@pytest.mark.parametrize("paired", [True, False])
+def test_a_split_output_nothing_reads_is_int8(tmp_path, paired):
+    """The Split stays for the half the model returns. The half nothing reads is int8 at
+    the scale its QuantizeLinear states or, without one, at the input's."""
     nodes = (_qdq("x", "x", "xd")
              + [helper.make_node("Split", ["xd", "halves"], ["top", "bottom"], axis=2, name="split")]
              + _qdq("top", "top", "td") + [helper.make_node("Relu", ["td"], ["r"], name="relu")]
-             + _qdq("r", "r", "y") + _qdq("bottom", "bottom", "unread"))
+             + _qdq("r", "r", "y") + (_qdq("bottom", "bottom", "unread") if paired else []))
     halves = numpy_helper.from_array(np.array([8, 8], np.int64), "halves")
-    ag = load_model(save_onnx(tmp_path, "split_half", nodes, [_float("x", [1, 8, 16, 16])],
-                              [_float("y", [1, 8, 8, 16])], _QDQ_SCALE + [halves]))
+    path = save_onnx(tmp_path, "split_half", nodes, [_float("x", [1, 8, 16, 16])],
+                     [_float("y", [1, 8, 8, 16])], _QDQ_SCALE + [halves])
+    ag = load_model(path)
 
     assert [op.op_type for op in ag.ops] == ["Split", "Relu"]
     bottom = ag.tensors[ag.ops[0].outputs[1]]
     assert (bottom.dtype, bottom.quant.scale) == (TensorProto.INT8, pytest.approx([0.05]))
+    assert plan_gate(plan_model(path, ("16K",))).passes
 
 
 @pytest.mark.usefixtures("require_host_library")
