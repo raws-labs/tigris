@@ -9,6 +9,9 @@ from tigris.graph.ir import AnalyzedGraph, Layout, OpNode, QuantParam, TensorInf
 from tigris.loaders.onnx.normalize.attributes import _reduction_axes
 from tigris.loaders.onnx.normalize.common import _forget_unread, _fresh_name, _own_constant, _Uses
 
+# A plan states a kernel extent in one byte.
+_LONGEST_KERNEL = 255
+
 
 def _lower_legacy_softmax(ag: AnalyzedGraph) -> AnalyzedGraph:
     """Restate a Softmax from before opset 13 in the later operator's terms.
@@ -418,6 +421,92 @@ def _split_grouped_convs(ag: AnalyzedGraph) -> AnalyzedGraph:
                                 outputs=[op.outputs[0]], attrs={"axis": 1}))
     ag.ops = rewritten
     return ag
+
+
+def _split_long_kernels(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Run a float convolution with a kernel longer than a plan can hold as the
+    sum of convolutions with a part of the kernel each.
+
+    A plan states a kernel extent in one byte. A part that starts ``start`` taps
+    into the kernel reads the input shifted by that many taps: with less padding
+    ahead of it, or a Slice of the input once no padding is left. Audio front
+    ends write a Fourier transform as such a convolution.
+    """
+    rewritten: list[OpNode] = []
+    for op in ag.ops:
+        parts = _kernel_parts(ag, op) if op.op_type in {"Conv", "DepthwiseConv"} else []
+        if not parts:
+            rewritten.append(op)
+            continue
+        axis = parts[0][0]
+        source, weight, result = ag.tensors[op.inputs[0]], ag.weight_data[op.inputs[1]], ag.tensors[op.outputs[0]]
+        dims = weight.ndim - 2
+        total = ""
+        for k, (_, taps, pads) in enumerate(parts):
+            data = op.inputs[0]
+            rows = (max(0, -pads[0]), source.shape[axis] - max(0, -pads[1]))
+            if rows != (0, source.shape[axis]):
+                data = _fresh_name(ag, f"{op.inputs[0]}_part{k}")
+                shape = (*source.shape[:axis], rows[1] - rows[0], *source.shape[axis + 1:])
+                ag.tensors[data] = replace(source, name=data, shape=shape)
+                limits = [_fresh_name(ag, f"{data}_{role}") for role in ("start", "end", "axis")]
+                for name, value in zip(limits, (*rows, axis)):
+                    ag.weight_data[name] = np.asarray([value], np.int64)
+                    ag.tensors[name] = TensorInfo(name=name, shape=(1,), dtype=7, is_constant=True)
+                rewritten.append(OpNode(name=f"{op.name}_slice{k}", op_type="Slice",
+                                        inputs=[op.inputs[0], *limits], outputs=[data]))
+            kernel = _fresh_name(ag, f"{op.inputs[1]}_part{k}")
+            values = np.ascontiguousarray(np.take(weight, taps, axis=axis))
+            ag.weight_data[kernel] = values
+            ag.tensors[kernel] = replace(ag.tensors[op.inputs[1]], name=kernel, shape=values.shape)
+            out = _fresh_name(ag, f"{op.outputs[0]}_part{k}")
+            ag.tensors[out] = replace(result, name=out)
+            all_pads = list(op.attrs.get("pads") or [0] * 2 * dims)
+            all_pads[axis - 2], all_pads[dims + axis - 2] = (max(0, p) for p in pads)
+            # The first part alone adds the bias.
+            rewritten.append(OpNode(
+                name=f"{op.name}_part{k}", op_type=op.op_type,
+                inputs=[data, kernel, *(op.inputs[2:] if k == 0 else [])], outputs=[out],
+                attrs={**op.attrs, "pads": all_pads, "kernel_shape": list(values.shape[2:])}))
+            if k:
+                last = k == len(parts) - 1
+                following = op.outputs[0] if last else _fresh_name(ag, f"{op.outputs[0]}_sum{k}")
+                ag.tensors[following] = replace(result, name=following)
+                rewritten.append(OpNode(name=op.name if last else f"{op.name}_sum{k}", op_type="Add",
+                                        inputs=[total, out], outputs=[following]))
+                out = following
+            total = out
+    ag.ops = rewritten
+    return ag
+
+
+def _kernel_parts(ag: AnalyzedGraph, op: OpNode) -> list[tuple[int, range, tuple[int, int]]]:
+    """The (axis, taps, padding) of each part of a float convolution whose
+    kernel is too long, where negative padding cuts the input; none otherwise."""
+    weight = ag.weight_data.get(op.inputs[1]) if len(op.inputs) > 1 else None
+    source, result = (ag.tensors.get(names[0]) if names else None for names in (op.inputs, op.outputs))
+    if (weight is None or weight.dtype != np.float32 or source is None or source.dtype != 1
+            or result is None or len(source.shape) != weight.ndim):
+        return []
+    dims = weight.ndim - 2
+    axis = next((a for a in range(2, weight.ndim) if weight.shape[a] > _LONGEST_KERNEL), 0)
+    if not axis:
+        return []
+    taps, length = weight.shape[axis], source.shape[axis]
+    pad = (op.attrs.get("pads") or [0] * 2 * dims)[axis - 2]
+    stride = (op.attrs.get("strides") or [1] * dims)[axis - 2]
+    dilation = (op.attrs.get("dilations") or [1] * dims)[axis - 2]
+    count = -(-taps // _LONGEST_KERNEL)
+    parts = []
+    for k in range(count):
+        part = range(taps * k // count, taps * (k + 1) // count)
+        before = pad - part.start * dilation
+        # What the last output row reads beyond the input, padded or not.
+        after = stride * (result.shape[axis] - 1) + dilation * (len(part) - 1) + 1 - length - before
+        if min(before, 0) + min(after, 0) + length <= 0:
+            return []
+        parts.append((axis, part, (before, after)))
+    return parts
 
 
 def _relabel_conv1d(ag: AnalyzedGraph) -> AnalyzedGraph:

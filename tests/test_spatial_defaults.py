@@ -75,3 +75,16 @@ def test_a_plan_with_more_padding_than_kernel_runs(tmp_path, shape, kernel, pads
     # Bands of output rows that read padding alone have no input row to load.
     result = _compile_and_compare(tmp_path, shape, kernel, [fast, "256K"], pads=pads)
     assert result.exit_code == 0 or "does not fit" in result.output
+
+
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("shape,kernel,fast,attrs", [
+    ((1, 1, 640), (4, 1, 256), "5K", dict(strides=[128])),
+    ((1, 2, 700), (3, 2, 600), "6K", dict(pads=[199, 199])),
+    ((1, 3, 900), (3, 1, 300), "6K", dict(group=3, strides=[64], dilations=[2], pads=[10, 0])),
+    ((1, 2, 6, 400), (3, 2, 3, 257), "12K", dict(pads=[1, 128, 1, 128], strides=[1, 2])),
+], ids=["spectrogram", "three_parts", "depthwise_dilated", "width"])
+def test_a_float_kernel_past_its_plan_field_runs_in_parts(tmp_path, shape, kernel, fast, attrs):
+    for budgets in (["256K"], [fast, "256K"]):
+        result = _compile_and_compare(tmp_path, shape, kernel, budgets, **attrs)
+        assert result.exit_code == 0, result.output

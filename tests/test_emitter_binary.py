@@ -765,11 +765,10 @@ def test_a_window_attribute_past_its_plan_field_is_refused(attribute, label, cou
 
 def test_analyze_and_compile_refuse_a_kernel_past_its_plan_field(tmp_path):
     path = save_onnx(
-        tmp_path, "wide", [helper.make_node("Conv", ["x", "w"], ["y"], name="conv")],
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 512])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1, 257])],
-        [numpy_helper.from_array(np.ones((1, 1, 256), np.float32), "w")])
-    reason = ("operator 'conv' (Conv1D): kernel 256 is outside 0 to 255, "
+        tmp_path, "wide", [helper.make_node("MaxPool", ["x"], ["y"], name="pool", kernel_shape=[1, 256])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 1, 512])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1, 1, 257])], [])
+    reason = ("operator 'pool' (MaxPool): kernel 256 is outside 0 to 255, "
               "the range a plan can hold")
     plan = tmp_path / "wide.tgrs"
 
