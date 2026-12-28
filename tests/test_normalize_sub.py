@@ -113,3 +113,18 @@ def test_floor_mod_requires_sign_correction(tmp_path):
                      [numpy_helper.from_array(np.array(0, np.float32), "zero")])
     assert "FloorMod" not in [op.op_type for op in ag.ops]
     assert not validate_operator_support(ag).supported
+
+
+@pytest.mark.parametrize("exponent, kind", [
+    (np.float32(2), "Square"), (np.array([2], np.int64), "Square"),
+    (np.full((1, 4), 2, np.float32), "Square"), (np.float32(3), "Pow"),
+    (np.array([[2, 2, 2, 3]], np.float32), "Pow"), (np.full((2, 4), 2, np.float32), "Pow")])
+def test_a_float_power_of_two_is_a_square(tmp_path, exponent, kind):
+    """The exponent counts by value; one that broadcasts the base stays a Pow."""
+    shape = list(np.broadcast_shapes((1, 4), np.shape(exponent)))
+    ag = _normalized(
+        tmp_path, [helper.make_node("Pow", ["x", "e"], ["y"], name="pow1")],
+        [vi("x", [1, 4])], [vi("y", shape)], [numpy_helper.from_array(np.asarray(exponent), "e")])
+
+    assert [op.op_type for op in ag.ops] == [kind]
+    assert validate_operator_support(ag).supported == (kind == "Square")
