@@ -759,13 +759,13 @@ def test_the_installed_package_allocates_head_and_tail_as_modeled(name, installe
 def test_the_target_sets_the_persistent_growth(tmp_path):
     data = (FIXTURES / "vww_96_int8.tflite").read_bytes()
     growth = {target: export(data, target).persistent_growth for target in TFLM_TARGETS}
-    assert growth == {"arm-none-eabi": 2368, "ilp32": 2368, "lp64": 3248}
+    assert growth == {"arm-none-eabi": 2256, "ilp32": 2240, "lp64": 3072}
     out = tmp_path / "vww.tflite"
     result = CliRunner().invoke(cli, ["export", str(FIXTURES / "vww_96_int8.tflite"), "-o",
                                       str(out), "--target", "lp64"])
     assert result.exit_code == 0, result.output
     assert "TFLite Micro arena, reference kernels on lp64" in result.output.splitlines()
-    assert "  persistent      +3.17 KiB" in result.output.splitlines()
+    assert "  persistent      +3.00 KiB" in result.output.splitlines()
 
 
 def test_a_kind_without_a_persistent_model_is_not_exported():
@@ -784,6 +784,12 @@ def test_a_model_with_scratch_buffers_the_arena_model_does_not_size_is_not_expor
     assert result.reason == "TFLite Micro's scratch buffers for MIRROR_PAD are not modeled"
     # A head without those scratch buffers would understate it.
     assert result.arena_before is None
+
+
+def test_the_bands_leave_no_pad_that_a_convolution_can_hold():
+    written = export((FIXTURES / "vww_96_int8.tflite").read_bytes())
+    assert written.region is not None
+    assert tflite_export._fold_pads(tw.read(written.data))[1] == list(range(written.operators_after))
 
 
 def test_a_pad_equal_to_same_padding_is_folded(tflite_micro, tmp_path):
@@ -1149,7 +1155,7 @@ def test_analyze_reports_the_tflite_micro_arena_after_export():
     result = CliRunner().invoke(cli, ["analyze", str(FIXTURES / "vww_96_int8.tflite"), "-m", "64K"])
     assert result.exit_code == 0, result.output
     row = next(line for line in result.output.splitlines() if "TFLite Micro export" in line)
-    assert row.rstrip().endswith("head 72.00 KiB -> 45.00 KiB, persistent +2.31 KiB, +0.25% MACs, "
+    assert row.rstrip().endswith("head 72.00 KiB -> 45.00 KiB, persistent +2.20 KiB, +0.25% MACs, "
                                  "reference kernels on arm-none-eabi")
     declined = CliRunner().invoke(cli, ["analyze", str(FIXTURES / "kws_ref_model.tflite"), "-m", "64K"])
     assert ("TFLite Micro export        none   no smaller arena found, reference kernels on "
@@ -1226,7 +1232,7 @@ def _export_json(model) -> dict:
 def test_analyze_json_reports_the_written_export():
     assert _export_json(FIXTURES / "vww_96_int8.tflite") == {
         "arena_head_before_bytes": 73728, "arena_head_after_bytes": 46080,
-        "persistent_growth_bytes": 2368, "change_bytes": -25280,
+        "persistent_growth_bytes": 2256, "change_bytes": -25392,
         "region": [2, 3], "bands": 4, "pads_folded": 0,
         "macs": 7489664, "extra_macs": 18432, "target": "arm-none-eabi", "reason": None}
 
