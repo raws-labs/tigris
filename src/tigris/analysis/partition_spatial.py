@@ -1740,6 +1740,10 @@ def _stage_tile_axis(
         # runs untiled via exec_stage_normal, matching _stage_2d_eligible.
         if _has_post_spatial_binary(stage_ops):
             return TILE_AXIS_NONE
+        # The runtime's stripe holds one window or resize per standalone stage.
+        if sum(op_category(op) in (TileCategory.CONV, TileCategory.POOL, TileCategory.UPSAMPLE)
+               for op in stage_ops) > 1:
+            return TILE_AXIS_NONE
         return TILE_AXIS_HEIGHT_OR_LENGTH
     if ranks == {3} and stage_ops:
         op_types = [op.op_type for op in stage_ops]

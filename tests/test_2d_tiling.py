@@ -296,6 +296,19 @@ def test_stage_tile_axis_rejects_post_spatial_external_skip():
     assert _stage_tile_axis(ag, ag.stages[0], ag.ops) == TILE_AXIS_NONE
 
 
+@pytest.mark.parametrize("ops", [("Conv", "Conv"), ("Conv", "MaxPool"), ("Conv", "Relu")])
+def test_a_stripe_holds_one_window(ops):
+    # The loader refuses a tiled stage with two windows.
+    full = (1, 4, 32, 32)
+    second = _conv("mid", "output") if ops[1] == "Conv" else OpNode(
+        name="second", op_type=ops[1], inputs=["mid"], outputs=["output"],
+        attrs={"kernel_shape": [3, 3], "pads": [1, 1, 1, 1]} if ops[1] == "MaxPool" else {})
+    ag = single_stage([_conv("input", "mid"), second], {"input": full, "mid": full, "output": full},
+                      ["input"], 4, 32, 32, 8 * 1024)
+    expected = TILE_AXIS_HEIGHT_OR_LENGTH if ops[1] == "Relu" else TILE_AXIS_NONE
+    assert _stage_tile_axis(ag, ag.stages[0], ag.ops) == expected
+
+
 def test_stage_tile_axis_admits_pre_spatial_add_skip():
     # A pre-spatial Add(input, skip) -> Conv is co-tileable and loaded correctly
     # at the input resolution, so the 1D-height axis stays admitted.
