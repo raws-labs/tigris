@@ -99,6 +99,27 @@ def test_outputs_match_the_plan_that_keeps_its_inputs(tmp_path, require_host_lib
     assert saved
 
 
+def test_a_split_with_an_unread_output_fits_the_stated_slow_memory(tmp_path, require_host_library):
+    """The input and the read output fit in fast memory together, and the runtime still runs
+    the Split in bands, which keep the input until the output is complete."""
+    from tigris.runtime import Session
+
+    path = save_onnx(tmp_path, "split", [
+        helper.make_node("Split", ["x", "sizes"], ["unread", "part"], axis=2),
+        _conv("part", "w", "y")],
+        [_value("x", [1, 3, 64, 64])], [_value("y", [1, 3, 14, 64])],
+        [numpy_helper.from_array(np.array([50, 14], np.int64), "sizes"), _weight("w", (3, 3, 3, 3))])
+    graph = plan_model(path, ("64K", "8M"), overwrite_inputs=True)
+    assert graph.stages[0].tile_plan.tileable
+    slow = slow_pool_usage(graph).slow_peak_bytes
+    assert slow == sum(graph.tensors[name].size_bytes for name in ("x", "part"))
+    plan = tmp_path / "split.tgrs"
+    plan.write_bytes(emit_binary_bytes(graph))
+    with Session(plan, slow_capacity=slow) as session:
+        session.run({"x": np.zeros(session.inputs[0]["shape"], np.float32)})
+        assert session.memory["slow_peak_bytes"] == slow
+
+
 def test_a_plan_with_a_subgraph_keeps_its_inputs(tmp_path):
     """A subgraph can run more than once, so its plan takes the same slow memory either way."""
     branch = [helper.make_graph([helper.make_node(kind, ["x"], [name])], name, [],

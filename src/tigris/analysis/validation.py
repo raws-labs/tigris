@@ -21,7 +21,7 @@ from tigris.analysis.partition_spatial import (
     _window,
     op_category,
 )
-from tigris.emitters.binary.defs import TILE_BAND_KIND_LEADING, TILE_BAND_KIND_STRIPE
+from tigris.emitters.binary.defs import TILE_BAND_KIND_LEADING, TILE_BAND_KIND_RESHAPE, TILE_BAND_KIND_STRIPE
 from tigris.analysis.broadcast import COMPARISONS, DENSE, LOGICAL_BINARY, PERIODIC, is_constant, stored_operands
 from tigris.capabilities import effective_operators
 from tigris.operator_contract import (
@@ -857,13 +857,17 @@ def runs_whole(ag: AnalyzedGraph, stage: Stage, fast_total: int) -> bool:
 
     A stage reaches the tiled path only when it carries a usable tile plan and
     its own boundary tensors do not fit together in the fast memory it may
-    use: the pool, or the plan's tiled peak when that is smaller.
+    use: the pool, or the plan's tiled peak when that is smaller. A Reshape and
+    a band along a leading axis take it whatever fits. Mirrors route_stage in
+    the runtime.
     """
     if stage.chain_len >= 2:
         return False
     plan = stage.tile_plan
     if plan is None or not plan.tileable:
         return True
+    if plan.band_kind in (TILE_BAND_KIND_RESHAPE, TILE_BAND_KIND_LEADING):
+        return False
     names = dict.fromkeys([*stage.input_tensors, *stage.output_tensors])
     total_io = sum(align_up(ag.tensors[n].size_bytes) for n in names if n in ag.tensors)
     return total_io <= min(plan.tiled_peak_bytes or fast_total, fast_total)
