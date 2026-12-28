@@ -296,6 +296,11 @@ def _fold_elementwise_patterns(ag: AnalyzedGraph) -> AnalyzedGraph:
         if op.op_type == "LpNormalization" and int(op.attrs.get("p", 2)) == 2:
             op.op_type = "L2Normalization"
             op.attrs = {"axis": int(op.attrs.get("axis", -1)), "epsilon": 0.0}
+        if op.op_type == "Pow" and len(op.inputs) == 2:
+            base, exponent = ag.tensors.get(op.inputs[0]), ag.weight_data.get(op.inputs[1])
+            if (base is not None and base.dtype == 1 and exponent is not None and np.all(exponent == 2)
+                    and ag.tensors[op.outputs[0]].shape == base.shape):
+                op.op_type, op.inputs = "Mul", [op.inputs[0]] * 2
         if op.op_type == "Sqrt" and len(op.inputs) == 1:
             pool = match(op.inputs[0], "AveragePool", 1)
             square = match(pool.inputs[0], "Mul", 2) if pool is not None else None
