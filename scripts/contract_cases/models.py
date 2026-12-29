@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+from dataclasses import replace
 
 import numpy as np
 import onnx
@@ -300,6 +301,21 @@ def _onnx_lstm_case(name: str, *, layout: int = 0, batch: int = 2, steps: int = 
                         # model order, and a Reshape drops ONNX's direction axis per result.
                         expected_operators=("Transpose", "Lstm",
                                             *("Reshape", "Transpose") * len(outputs)))
+
+
+def _states_as_inputs(case: ContractCase, *names: str) -> ContractCase:
+    """The time-major recurrent `case` with its initial states as model inputs,
+    as a streaming model takes them."""
+    model = onnx.ModelProto()
+    model.CopyFrom(case.compile_model)
+    inputs = dict(case.inputs)
+    for state in [i for i in model.graph.initializer if i.name in names]:
+        inputs[state.name] = numpy_helper.to_array(state).copy()
+        model.graph.input.append(helper.make_tensor_value_info(state.name, state.data_type, state.dims))
+        model.graph.initializer.remove(state)
+    return replace(case, compile_model=model, reference_model=model, inputs=inputs,
+                   expected_operators=("Transpose", *("Transpose", "Reshape") * len(names),
+                                       *case.expected_operators[1:]))
 
 
 def _int8_onnx_lstm_case(name: str, *, encoded: bool) -> ContractCase:

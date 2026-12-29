@@ -1605,7 +1605,8 @@ def _assert_runtime_rejects_incompatible_plan(
 
 def _gru_cases() -> list[ContractCase]:
     """Float GRUs of both reset orders, hidden wider and narrower than the
-    features, with and without bias and initial state, sequence or batch first."""
+    features, with and without bias and initial state, sequence or batch first,
+    and one whose initial state is an input."""
     return [
         models._gru_case("gru", linear_before_reset=1),
         models._gru_case("gru_reset_first", linear_before_reset=0, steps=3, features=6, hidden=4,
@@ -1614,13 +1615,16 @@ def _gru_cases() -> list[ContractCase]:
                          sequence=False),
         models._gru_case("gru_batch_first_reset_first", linear_before_reset=0, layout=1, steps=3,
                          features=7, hidden=3),
+        models._states_as_inputs(
+            models._gru_case("gru_state_input", linear_before_reset=1, hidden=3), "initial_h"),
     ]
 
 
 def _onnx_lstm_cases() -> list[ContractCase]:
     """Float ONNX LSTMs with and without initial states, hidden wider and
     narrower than the features, sequence or batch first, reading each result,
-    and an ONNX LSTM in an int8 model on a float32 or an encoded input."""
+    one whose initial states are inputs, and an ONNX LSTM in an int8 model on a
+    float32 or an encoded input."""
     return [
         models._onnx_lstm_case("onnx_lstm"),
         models._onnx_lstm_case("onnx_lstm_from_zero", steps=3, features=6, hidden=4,
@@ -1628,6 +1632,8 @@ def _onnx_lstm_cases() -> list[ContractCase]:
         # One batch row of each operand fits the 256 B band budget.
         models._onnx_lstm_case("onnx_lstm_batch_first", layout=1, steps=3, features=6,
                                results=("y", "y_c")),
+        models._states_as_inputs(
+            models._onnx_lstm_case("onnx_lstm_state_inputs", steps=3, hidden=3), "h0", "c0"),
         models._int8_onnx_lstm_case("int8_onnx_lstm_float_input", encoded=False),
         models._int8_onnx_lstm_case("int8_onnx_lstm_encoded", encoded=True),
     ]

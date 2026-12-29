@@ -174,7 +174,7 @@ OPERATOR_CONTRACT: dict[str, OperatorContract] = {
     'Quantize': OperatorContract(90, 'TIGRIS_OP_QUANTIZE', (1, 1), (1, 1), DTypeSignature((250, 250, 250), (0,)), 'none', 'none', (), (), frozenset(('axis_unary', 'row', 'height')), frozenset(('reference', 's8_ref')), False, 'validate_contract_quantize'),
     'Dequantize': OperatorContract(91, 'TIGRIS_OP_DEQUANTIZE', (1, 1), (1, 1), DTypeSignature((0, 0, 0), (1,)), 'none', 'none', (), (), frozenset(('axis_unary', 'row', 'height')), frozenset(('reference', 's8_ref')), False, 'validate_contract_quantize'),
     'Gelu': OperatorContract(92, 'TIGRIS_OP_GELU', (1, 1), (1, 1), DTypeSignature((0, 0, 0), (0,)), 'none', 'none', (19,), (), frozenset(('axis_unary', 'row', 'height')), frozenset(('reference', 's8_ref')), False, 'validate_contract_gelu'),
-    'Gru': OperatorContract(93, 'TIGRIS_OP_GRU', (1, 1), (2, 3), DTypeSignature((0, 0, 0), (0,)), 'specific', 'specific', (14, 21), (), frozenset(()), frozenset(('reference',)), False, 'validate_contract_gru'),
+    'Gru': OperatorContract(93, 'TIGRIS_OP_GRU', (1, 2), (2, 3), DTypeSignature((0, 0, 0), (0,)), 'specific', 'specific', (14, 21), (), frozenset(()), frozenset(('reference',)), False, 'validate_contract_gru'),
     'HardSigmoid': OperatorContract(94, 'TIGRIS_OP_HARD_SIGMOID', (1, 1), (1, 1), DTypeSignature((0, 0, 0), (0,)), 'none', 'none', (22,), (22,), frozenset(('axis_unary', 'row', 'height')), frozenset(('reference', 's8_ref')), False, 'validate_contract_hard_sigmoid'),
 }
 

@@ -1130,7 +1130,7 @@
     },
     {
       "constraints": [
-        "hidden and cell state kept between runs, or for a forward ONNX LSTM started each run from constant initial states; every gate, no peepholes, projection or layer normalization; tanh cell activation; int8 with an int16 cell state, the ONNX form float32 only; bands along the batch"
+        "hidden and cell state kept between runs, or for a forward ONNX LSTM started each run from constant or computed initial states; every gate, no peepholes, projection or layer normalization; tanh cell activation; int8 with an int16 cell state, the ONNX form float32 only; bands along the batch"
       ],
       "opcode": 86,
       "operator": "Lstm",
@@ -1218,7 +1218,7 @@
     },
     {
       "constraints": [
-        "forward GRU with Sigmoid and Tanh gates, linear_before_reset 0 or 1, sequence first or batch first; constant weights, biases and initial hidden state; full-length sequences; float32; bands along the batch"
+        "forward GRU with Sigmoid and Tanh gates, linear_before_reset 0 or 1, sequence first or batch first; constant weights and biases; constant or computed initial hidden state; full-length sequences; float32; bands along the batch"
       ],
       "opcode": 93,
       "operator": "Gru",

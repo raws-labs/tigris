@@ -110,6 +110,41 @@ def test_an_lstm_matches_onnx_runtime(tmp_path, layout, initial, budget):
         np.testing.assert_array_equal(again[name], actual[name])
 
 
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("layout", [0, 1])
+@pytest.mark.parametrize("budget", [("-m", "64K"), ("-m", "320", "-m", "64K")],
+                         ids=["whole", "bands"])
+def test_an_lstm_starts_from_states_the_caller_passes(tmp_path, layout, budget):
+    """A streaming model takes its states as inputs and gives them back; the
+    second run starts from the results of the first."""
+    operands = ["x", "W", "R", "B", "", "h0", "c0"]
+    model, steps_first = (_lstm_model(operands=operands, layout=k) for k in (layout, 0))
+    for m, shape in ((model, (1, BATCH, HIDDEN) if layout == 0 else (BATCH, 1, HIDDEN)),
+                     (steps_first, (1, BATCH, HIDDEN))):
+        m.graph.input.extend(helper.make_tensor_value_info(n, TensorProto.FLOAT, shape)
+                             for n in ("h0", "c0"))
+    result, plan = _compile(tmp_path, model, *budget)
+    assert result.exit_code == 0, result.output
+    reference = ort.InferenceSession(steps_first.SerializeToString(), providers=["CPUExecutionProvider"])
+    rng = np.random.default_rng(17)
+    states = rng.uniform(-1, 1, (2, 1, BATCH, HIDDEN)).astype(np.float32)
+    # ONNX Runtime runs the time-major layout only.
+    swap = (lambda v: v) if layout == 0 else (lambda v: np.swapaxes(v, 0, 1))
+    with Session(plan) as session:
+        for _ in range(2):
+            x = rng.uniform(-2, 2, (STEPS, BATCH, FEATURES)).astype(np.float32)
+            y, *results = reference.run(None, {"x": x, "h0": states[0], "c0": states[1]})
+            actual = session.run({n: np.moveaxis(swap(v), 1, -1).copy()
+                                  for n, v in (("x", x), ("h0", states[0]), ("c0", states[1]))})
+            for name, wanted in zip(("y_h", "y_c"), results):
+                np.testing.assert_allclose(np.moveaxis(actual[name], -1, 1), swap(wanted),
+                                           rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(np.moveaxis(actual["y"], -1, 1),
+                                       y if layout == 0 else y.transpose(2, 0, 1, 3),
+                                       rtol=1e-5, atol=1e-5)
+            states = results
+
+
 def test_the_gates_reach_lstm_in_its_order(tmp_path):
     """ONNX's i, o, f, c blocks become Lstm's i, f, c, o constants, each
     bias the sum of the input and the recurrent one."""
@@ -179,15 +214,14 @@ def test_an_lstm_outside_the_lstm_operator_is_refused_by_name(tmp_path, attrs, o
     assert f"LSTM_0 (LSTM: {reason})" in " ".join(result.output.split())
 
 
-@pytest.mark.parametrize("position,reason", [
-    (5, "LSTM initial_h must be absent or constant"),
-    (6, "LSTM initial_c must be absent or constant"),
-    (7, "LSTM peepholes are not supported"),
+@pytest.mark.parametrize("position,shape,reason", [
+    (5, [1, BATCH, HIDDEN], "LSTM initial_h and initial_c must both be computed or both be constant"),
+    (6, [1, BATCH, HIDDEN], "LSTM initial_h and initial_c must both be computed or both be constant"),
+    (7, [1, 3 * HIDDEN], "LSTM peepholes are not supported"),
 ], ids=["initial_h", "initial_c", "peepholes"])
-def test_a_computed_operand_is_refused(tmp_path, position, reason):
+def test_one_computed_operand_is_refused(tmp_path, position, shape, reason):
     operands = ["x", "W", "R", "B", "", "", "", ""][:position] + ["computed"]
     model = _lstm_model(operands=operands)
-    shape = [1, 3 * HIDDEN] if position == 7 else [1, BATCH, HIDDEN]
     model.graph.input.append(helper.make_tensor_value_info("computed", TensorProto.FLOAT, shape))
     result, _ = _compile(tmp_path, model)
     assert f"LSTM_0 (LSTM: {reason})" in " ".join(result.output.split())
