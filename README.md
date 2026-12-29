@@ -86,7 +86,7 @@ Three steps take a model from ONNX to a C file you can drop into your firmware p
 tigris analyze model.onnx -m 256K -f 16M
 
 # 2. Compile to a binary plan (weights read-in-place from flash)
-tigris compile model.onnx -m 256K -f 16M --xip -o model.tgrs
+tigris compile model.onnx -m 256K -f 16M -o model.tgrs
 
 # 3. Generate a backend-specific C harness for your target
 tigris codegen model.tgrs --backend esp-nn -o model.c

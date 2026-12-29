@@ -19,7 +19,7 @@ from tigris.capabilities import (
 )
 from tigris.dtypes import check_dtype_signatures
 from tigris.emitters.binary.defs import (
-    FLAG_XIP, NO_QUANT_PARAM, NO_WEIGHT, OP_ATTR_CONSTANT_OPERAND, OP_C_NAMES,
+    NO_QUANT_PARAM, NO_WEIGHT, OP_ATTR_CONSTANT_OPERAND, OP_C_NAMES,
     OP_TYPE_MAP, TENSOR_FLAG_CONSTANT, TENSOR_FLAG_STATE,
 )
 from tigris.analysis.memory import TENSOR_ALIGN, align_up
@@ -167,7 +167,6 @@ def generate_c(
 
     if not plan["stages"]:
         raise ValueError("Plan has no executable stages; compile it with a memory budget")
-    xip = bool(plan["flags"] & FLAG_XIP)
     dtype = _plan_dtype(plan)
     kernel_backend = resolve_kernel_backend(backend, dtype)
     supported = effective_operators(kernel_backend)
@@ -191,7 +190,7 @@ def generate_c(
             + ", ".join(unsupported)
         )
 
-    header_comment = _header_comment(plan, backend, xip, dtype)
+    header_comment = _header_comment(plan, backend, dtype)
 
     if output_format == "core":
         return header_comment + _generate_core(
@@ -597,7 +596,7 @@ tigris_exec_error_t {core_name}_run_with_state(
 
 
 def _header_comment(
-    plan: dict, backend: str, xip: bool, dtype: DTypeMode
+    plan: dict, backend: str, dtype: DTypeMode
 ) -> str:
     route = describe_codegen_route(backend, dtype)
     return f"""\
@@ -609,7 +608,6 @@ def _header_comment(
  * Stages:  {plan['num_stages']}
  * Weights: {plan['num_weights']}
  * Budget:  {plan['budget']} bytes
- * XIP:     {'yes' if xip else 'no'}
  * Dtype:   {dtype}
  * Kernels: {route}
  */

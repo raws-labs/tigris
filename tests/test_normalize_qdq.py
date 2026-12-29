@@ -237,9 +237,9 @@ def test_bias_after_quantization_preserves_product_clipping(tmp_path):
     expected = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"]).run(
         None, {"input": values}
     )[0]
-    for compress, xip in ((None, False), ("lz4", False), (None, True)):
+    for compress in (None, "lz4"):
         ag = plan_model(str(path), ("16K",), compress=compress)
-        binary.write_bytes(emit_binary_bytes(ag, compress=compress, xip=xip))
+        binary.write_bytes(emit_binary_bytes(ag, compress=compress))
         with Session(binary) as session:
             actual = session.run({"input": values})["output"]
         np.testing.assert_array_equal(actual, expected)

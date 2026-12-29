@@ -1,4 +1,4 @@
-"""Tests for C harness generation and XIP plan metadata."""
+"""Tests for C harness generation."""
 
 from pathlib import Path
 from unittest.mock import patch
@@ -16,7 +16,6 @@ from tigris.analysis.plan_graph import (
 from tigris.analysis.validation import OperatorSupportValidation
 from tigris.cli import cli
 from tigris.emitters.binary.defs import (
-    FLAG_XIP,
     SEC_TENSORS,
 )
 from tigris.emitters.binary.reader import read_binary_plan
@@ -118,7 +117,7 @@ def unsupported_operator_plan(tmp_path):
     return plan_path
 
 
-def test_cli_exposes_codegen_and_xip():
+def test_cli_exposes_codegen():
     runner = CliRunner()
 
     top = runner.invoke(cli, ["--help"])
@@ -131,25 +130,13 @@ def test_cli_exposes_codegen_and_xip():
     assert "--header" in codegen_help.output
     assert "--name" in codegen_help.output
 
-    compile_help = runner.invoke(cli, ["compile", "--help"])
-    assert compile_help.exit_code == 0
-    assert "--xip" in compile_help.output
 
-
-def test_xip_sets_plan_flag(linear_3op_path):
+def test_codegen_loads_plan_at_runtime(linear_3op_path):
     ag = plan_model(linear_3op_path, (4096,))
-    plan = read_binary_plan(emit_binary_bytes(ag, xip=True))
-
-    assert plan["flags"] & FLAG_XIP
-
-
-def test_codegen_reports_xip_and_loads_plan_at_runtime(linear_3op_path):
-    ag = plan_model(linear_3op_path, (4096,))
-    data = emit_binary_bytes(ag, xip=True)
+    data = emit_binary_bytes(ag)
 
     source = generate_c(read_binary_plan(data), "reference")
 
-    assert "XIP:     yes" in source
     assert "static uint8_t *load_file" in source
     assert "tigris_plan_load(plan_buf, plan_len, &plan)" in source
     assert "tigris_mem_error_t merr = tigris_mem_init(" in source

@@ -32,7 +32,6 @@ class ContractCase:
     mem_budget: str = "4K"
     slow_budget: str | None = None
     compression: str | None = None
-    xip: bool = False
     expect_tiled: bool = False
     expect_chain: bool = False
     expect_line_buffered: bool = False

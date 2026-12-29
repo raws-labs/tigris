@@ -8,7 +8,7 @@ from tigris import TILE_AXIS_HW
 from tigris.cli import cli, text
 from tigris.analysis.plan_graph import fast_activation_bytes
 from tigris.cli.analyze import ram_total_row
-from tigris.emitters.binary.defs import FLAG_XIP, STAGE_FLAG_LINE_BUFFERED
+from tigris.emitters.binary.defs import STAGE_FLAG_LINE_BUFFERED
 from tigris.inspection import inspect_file
 from tigris.utils import fmt_bytes, plural
 
@@ -296,8 +296,7 @@ def _plan_summary(plan, needs):
               if plan["weight_blocks_compression"] != 1 else plan["weights"])
     weights = sum(weight["size_bytes"] for weight in stored)
     text.section("operators", _cost_rows(_plan_kinds(plan), weights, None, with_macs=False), "<>>>")
-    compression = "LZ4" if plan["weight_blocks_compression"] == 1 else "uncompressed"
-    storage = "read in place (XIP)" if plan["flags"] & FLAG_XIP else "loaded by stage"
+    storage = "loaded by stage, LZ4" if plan["weight_blocks_compression"] == 1 else "read in place, uncompressed"
     arena_note = ""
     if needs["decompression_bytes"]:
         arena_note = (f"{fmt_bytes(fast_activation_bytes(plan))} activations, "
@@ -307,7 +306,7 @@ def _plan_summary(plan, needs):
         rows += [["slow arena", fmt_bytes(needs["slow_arena_bytes"]), ""],
                  ram_total_row(needs["fast_arena_bytes"], needs["slow_arena_bytes"], plan["peak"])]
     rows += [["unscheduled", fmt_bytes(plan["peak"]), ""],
-            ["weights", fmt_bytes(weights), text.dim(f"{storage}, {compression}")]]
+            ["weights", fmt_bytes(weights), text.dim(storage)]]
     if needs["state_bytes"]:
         rows.append(["state", fmt_bytes(needs["state_bytes"]), text.dim("kept between runs")])
     text.section("memory", rows, "<>")
