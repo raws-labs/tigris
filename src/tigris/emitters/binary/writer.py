@@ -51,7 +51,6 @@ from .defs import (
     FLAG_STREAM_INPUT,
     FLAG_QUANTIZE_RECIPROCAL,
     FLAG_QUANTIZE_TIES_EVEN,
-    FLAG_XIP,
     HEADER_SIZE,
     HEADER_STRUCT,
     MEMORY_STRUCT,
@@ -1641,17 +1640,16 @@ def _build_quant_params(
 
 def emit_binary(
     ag: AnalyzedGraph, path: Path, compress: str | None = None,
-    xip: bool = False, names: bool = False,
+    names: bool = False,
 ) -> None:
     """Write an execution plan as a binary file to *path*."""
-    data = emit_binary_bytes(ag, compress=compress, xip=xip, names=names)
+    data = emit_binary_bytes(ag, compress=compress, names=names)
     with open(path, "wb") as f:
         f.write(data)
 
 
 def emit_binary_bytes(
-    ag: AnalyzedGraph, compress: str | None = None, xip: bool = False,
-    names: bool = False,
+    ag: AnalyzedGraph, compress: str | None = None, names: bool = False,
 ) -> bytes:
     """Build the complete binary plan and return as bytes. Each subgraph a
     control-flow operator runs is validated as a graph of its own, then
@@ -1662,19 +1660,19 @@ def emit_binary_bytes(
     if compress not in (None, "lz4"):
         raise ValueError(f"unknown weight compression {compress!r}: expected None or 'lz4'")
     if not ag.subgraphs:
-        return _emit(ag, compress, xip, names=names)
+        return _emit(ag, compress, names=names)
     from tigris.analysis.validation import scheduled_fast_peak
     from tigris.graph.subgraphs import all_graphs, flatten_subgraphs
 
     for graph in all_graphs(ag):
-        _emit(graph, compress, xip, serialize=False)
+        _emit(graph, compress, serialize=False)
     merged, ranges = flatten_subgraphs(ag)
-    return _emit(merged, compress, xip, ranges=ranges, validate=False, names=names,
+    return _emit(merged, compress, ranges=ranges, validate=False, names=names,
                  scheduled_peak=scheduled_fast_peak(ag))
 
 
 def _emit(
-    ag: AnalyzedGraph, compress: str | None = None, xip: bool = False,
+    ag: AnalyzedGraph, compress: str | None = None,
     *, serialize: bool = True, validate: bool = True, ranges=None, names: bool = False,
     scheduled_peak: int | None = None,
 ) -> bytes:
@@ -1683,7 +1681,6 @@ def _emit(
     Args:
         ag: Analyzed graph to serialize.
         compress: Weight compression method. ``None`` or ``"lz4"``.
-        xip: If True, set FLAG_XIP in the header (weights read from flash).
         scheduled_peak: The plan's scheduled fast peak, for a graph merged
             from subgraphs; otherwise computed from ``ag``.
     """
@@ -1889,8 +1886,6 @@ def _emit(
         if reason := unstreamed(ag, first_unit(ag), last_reads(ag), ag.budget.fast + ag.budget.fast_reserve):
             raise ValueError(reason)
         header_flags |= FLAG_STREAM_INPUT
-    if xip:
-        header_flags |= FLAG_XIP
     header = HEADER_STRUCT.pack(
         MAGIC,
         SCHEMA_VERSION,

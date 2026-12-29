@@ -52,7 +52,6 @@ from tigris.analysis.validation import io_in_fast, slow_pool_usage, validate_mem
 from tigris.capabilities import KERNEL_CAPABILITIES
 from tigris.emitters.binary.defs import (
     COMPRESS_LZ4,
-    FLAG_XIP,
     STAGE_FLAG_LINE_BUFFERED,
     TENSOR_FLAG_CONSTANT,
     TENSOR_FLAG_LINEAR,
@@ -137,7 +136,6 @@ def _compile_plan(
     mem_budget: str,
     slow_budget: str | None,
     compression: str | None,
-    xip: bool,
     units: tuple[str, ...] = (),
     int8_io: bool = False,
     overwrite_inputs: bool = False,
@@ -155,7 +153,7 @@ def _compile_plan(
     if not validation.feasible:
         details = "; ".join(issue.describe() for issue in validation.issues)
         raise AssertionError(f"compiler produced an infeasible graph: {details}")
-    emit_binary(graph, plan_path, compress=compression, xip=xip)
+    emit_binary(graph, plan_path, compress=compression)
     plan_bytes = plan_path.read_bytes()
     plan = read_binary_plan(plan_bytes)
     plan["_compiler_scheduled_peak"] = validation.scheduled_peak_bytes
@@ -439,7 +437,7 @@ def _run_peak_fixtures(runners: tuple[_ContractRunner, ...], work_dir: Path) -> 
                 plan_path = case_dir / "model.tgrs"
                 plan = _compile_plan(
                     model_path, plan_path, mem_budget=str(budget),
-                    slow_budget=None, compression=None, xip=False,
+                    slow_budget=None, compression=None,
                 )
                 input_path = case_dir / "inputs.bin"
                 output_path = case_dir / "outputs.bin"
@@ -1051,7 +1049,6 @@ def _prepare_case(case: ContractCase, work_dir: Path) -> tuple[Path, dict, list[
         mem_budget=case.mem_budget,
         slow_budget=case.slow_budget,
         compression=case.compression,
-        xip=case.xip,
         units=case.units,
         int8_io=case.int8_io,
         overwrite_inputs=case.overwrite_inputs,
@@ -1167,7 +1164,7 @@ def _section_reference_outputs(
     onnx.save(variant, variant_path)
     variant_plan = _compile_plan(
         variant_path, variant_plan_path, mem_budget=case.mem_budget,
-        slow_budget=case.slow_budget, compression=case.compression, xip=case.xip,
+        slow_budget=case.slow_budget, compression=case.compression,
         int8_io=case.int8_io,
     )
     oracle = onnx.shape_inference.infer_shapes(case.reference_model)
@@ -1272,7 +1269,7 @@ def _run_case(
             plan["tile_plans"][stage["tile_plan_idx"]]["num_tiles"] > 1 for stage in banded_stages)
         untiled_path = case_dir / "untiled.tgrs"
         untiled = _compile_plan(compile_path, untiled_path, mem_budget="64K", slow_budget="16K",
-                                compression=None, xip=False, int8_io=case.int8_io)
+                                compression=None, int8_io=case.int8_io)
         assert not any(tile["tileable"] for tile in untiled["tile_plans"])
         assert untiled["version"] == SCHEMA_VERSION
         untiled_outputs = case_dir / "untiled.bin"
@@ -1282,7 +1279,7 @@ def _run_case(
     if case.exact_uncompressed:
         plain_path = case_dir / "uncompressed.tgrs"
         plain = _compile_plan(compile_path, plain_path, mem_budget=case.mem_budget,
-                              slow_budget=case.slow_budget, compression=None, xip=case.xip,
+                              slow_budget=case.slow_budget, compression=None,
                               units=case.units, int8_io=case.int8_io)
         plain_outputs = case_dir / "uncompressed.bin"
         runner.run(case.name, plain, plain_path, inputs_path, plain_outputs,
@@ -1293,7 +1290,7 @@ def _run_case(
         apart_path = case_dir / "apart.tgrs"
         apart = _compile_plan(compile_path, apart_path, mem_budget=case.mem_budget,
                               slow_budget=case.slow_budget, compression=case.compression,
-                              xip=case.xip, units=case.units, int8_io=case.int8_io)
+                              units=case.units, int8_io=case.int8_io)
         if 0 < apart["_compiler_slow_peak"] <= plan["_compiler_slow_peak"]:
             raise AssertionError(f"{case.name}: takes as much slow memory as the plan that keeps its inputs")
         apart_outputs = case_dir / "apart.bin"
@@ -1492,9 +1489,6 @@ def _assert_plan_mode(case: ContractCase, plan: dict) -> None:
             raise AssertionError(f"{case.name}: expected LZ4 weight blocks")
     elif plan["weight_blocks"]:
         raise AssertionError(f"{case.name}: unexpected compressed weight blocks")
-    has_xip = bool(plan["flags"] & FLAG_XIP)
-    if has_xip != case.xip:
-        raise AssertionError(f"{case.name}: XIP flag={has_xip}, expected {case.xip}")
 
 
 def _assert_compile_rejected(work_dir: Path) -> None:
@@ -1568,7 +1562,6 @@ def _assert_compile_rejected(work_dir: Path) -> None:
                 mem_budget="4K",
                 slow_budget=None,
                 compression=None,
-                xip=False,
             )
         except ValueError as exc:
             if reason not in str(exc):
@@ -1875,7 +1868,7 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
         reduction._tiled_global_reduction_case(),
         reduction._qdq_tiled_global_reduction_case(),
         chains._tiled_chain_case(compression="lz4"),
-        chains._tiled_chain_case(xip=True),
+        chains._tiled_chain_case(),
         qdq._qdq_case("Conv"),
         qdq._qdq_case("AveragePool"),
         qdq._qdq_add_relu_case(),

@@ -124,7 +124,7 @@ COMPRESS_NONE = 0
 COMPRESS_LZ4 = 1
 
 # Header flags
-FLAG_XIP = 0x01  # weights are execute-in-place from flash
+FLAG_XIP = 0x01  # written by earlier compilers; selects nothing
 # Schema 12+: float32 quantizes to int8 with ties to even (ONNX QuantizeLinear);
 # clear, ties go away from zero (TFLite QUANTIZE). Both divide in float32.
 FLAG_QUANTIZE_TIES_EVEN = 0x02

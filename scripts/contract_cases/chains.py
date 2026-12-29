@@ -318,18 +318,18 @@ def _three_conv_chain(graph_name: str, height: int, **conv) -> onnx.ModelProto:
                   [_vi("output", [1, 8, height, 64])], weights)
 
 
-def _tiled_chain_case(*, compression: str | None = None, xip: bool = False) -> ContractCase:
+def _tiled_chain_case(*, compression: str | None = None) -> ContractCase:
     """Three padded Conv stages force the streamable-chain executor.
 
     The convolutions take their 3x3 kernel from the weights, so the chain
     recomputes a halo and runs line-buffered.
     """
     model = _three_conv_chain("tiled_chain", 64)
-    suffix = "lz4" if compression else "xip"
+    suffix = "lz4" if compression else "uncompressed"
     return ContractCase(
         f"float_tiled_chain_{suffix}", model, model,
         {"input": np.linspace(-1.0, 1.0, 12288, dtype=np.float32).reshape(1, 3, 64, 64)},
-        ("Conv", "Conv", "Conv"), mem_budget="32K", compression=compression, xip=xip,
+        ("Conv", "Conv", "Conv"), mem_budget="32K", compression=compression,
         expect_tiled=True, expect_chain=True, expect_line_buffered=True,
     )
 

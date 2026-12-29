@@ -327,7 +327,7 @@ def test_chain_mode_and_fused_activation(conv_relu_chain_path, tmp_path):
 
     graph = plan_model(str(conv_relu_chain_path), ("16K",))
     path = tmp_path / "chain.tgrs"
-    path.write_bytes(emit_binary_bytes(graph, xip=True))
+    path.write_bytes(emit_binary_bytes(graph))
     report = inspect_file(path)
     heads = [(index, stage) for index, stage in enumerate(graph.stages)
              if stage.chain_id == index and stage.chain_len >= 2]
@@ -340,6 +340,20 @@ def test_chain_mode_and_fused_activation(conv_relu_chain_path, tmp_path):
         assert ("line buffered" if head.line_buffered else "tile buffered") in result.output
     assert any(op["fused_activation"] == "Relu" for op in report["plan"]["ops"])
     assert "Activation clamp" not in result.output
+
+
+@pytest.mark.parametrize("compress, storage", [
+    (None, "read in place, uncompressed"), ("lz4", "loaded by stage, LZ4")])
+def test_inspect_states_how_the_weights_are_read(conv_relu_chain_path, tmp_path, compress, storage):
+    from tigris.pipeline import plan_model
+    from tigris.emitters.binary.writer import emit_binary_bytes
+
+    path = tmp_path / "chain.tgrs"
+    graph = plan_model(str(conv_relu_chain_path), ("16K",), compress=compress)
+    path.write_bytes(emit_binary_bytes(graph, compress=compress))
+    result = CliRunner().invoke(cli, ["inspect", str(path)], env={"NO_COLOR": "1"})
+    assert result.exit_code == 0, result.output
+    assert re.search(rf"^  weights .*  {storage}$", result.output, re.M), result.output
 
 
 def test_nonfinite_attributes_produce_standard_json(tmp_path):

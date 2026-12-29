@@ -139,7 +139,7 @@ def _measure_plan(ag: AnalyzedGraph, **options) -> bytes:
         return b""
 
 
-def compute_findings(ag: AnalyzedGraph, *, compress: str | None = None, xip: bool = False,
+def compute_findings(ag: AnalyzedGraph, *, compress: str | None = None,
                      names: bool = False) -> Findings:
     """Analyze the graph and produce structured findings. The plan is sized as
     compile writes it, with `names` as --keep-names; the int8 and LZ4 sizes
@@ -232,7 +232,7 @@ def compute_findings(ag: AnalyzedGraph, *, compress: str | None = None, xip: boo
     sizes, int8_sizes, lz4_weight_bytes = _weight_sizes(whole)
     f.total_weight_bytes = sum(sizes)
     current_blob = _aligned_weight_blob_size(sizes, PLAN_SECTION_ALIGNMENT)
-    plan = f.plan = _measure_plan(ag, compress=compress, xip=xip, names=names)
+    plan = f.plan = _measure_plan(ag, compress=compress, names=names)
     f.plan_size_bytes = len(plan)
     if plan:
         from tigris.inspection import _plan, _plan_requirements

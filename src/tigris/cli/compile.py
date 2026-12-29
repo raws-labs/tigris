@@ -23,7 +23,7 @@ class NoPlan(click.ClickException):
 
 
 def plan_to_write(ag, gate, measured: bytes = b"", *, compress: str | None = None,
-                  xip: bool = False, names: bool = False) -> bytes:
+                  names: bool = False) -> bytes:
     """The plan compile writes for a planned graph: the gate passes, the
     writer serializes the plan, it fits the flash budget, and the host
     runtime loads it. `measured` is the plan as findings serialized it with
@@ -37,7 +37,7 @@ def plan_to_write(ag, gate, measured: bytes = b"", *, compress: str | None = Non
     plan_data = measured
     if not plan_data:
         try:
-            plan_data = emit_binary_bytes(ag, compress=compress, xip=xip, names=names)
+            plan_data = emit_binary_bytes(ag, compress=compress, names=names)
         except ValueError as exc:
             raise NoPlan("writer", str(exc)) from exc
     if ag.budget.flash > 0 and len(plan_data) > ag.budget.flash:
@@ -59,8 +59,6 @@ def plan_to_write(ag, gate, measured: bytes = b"", *, compress: str | None = Non
               help="Flash size budget; no plan is written when the plan is larger (e.g. 4M)")
 @click.option("--compress", "-c", type=click.Choice(["none", "lz4"]), default="none",
               help="Weight compression (default: none)")
-@click.option("--xip", is_flag=True, default=False,
-              help="Execute-in-place: weights read directly from flash at runtime")
 @click.option("--input-shape", "input_shape", multiple=True,
               callback=_parse_input_shape,
               help="Shape to compile an input for (e.g. --input-shape input:1x3x224x224)")
@@ -70,7 +68,7 @@ def plan_to_write(ag, gate, measured: bytes = b"", *, compress: str | None = Non
 @overwrite_option
 @_stream_input_option
 def compile(model: str, mem: tuple[str, ...], output: str | None, flash: str | None,
-            compress: str, xip: bool, input_shape: dict[str, tuple[int, ...]], keep_names: bool,
+            compress: str, input_shape: dict[str, tuple[int, ...]], keep_names: bool,
             int8_io: bool, allow_input_overwrite: bool, stream_input: bool):
     """Compile a model into an execution plan."""
     compress_arg = compress if compress != "none" else None
@@ -89,10 +87,10 @@ def compile(model: str, mem: tuple[str, ...], output: str | None, flash: str | N
     # The same summary analyze prints: what was decided, and why not when it
     # was not. A plan is written only when everything holds.
     data = Path(model).read_bytes()
-    findings = compute_findings(ag, compress=compress_arg, xip=xip, names=keep_names)
+    findings = compute_findings(ag, compress=compress_arg, names=keep_names)
     refusal = None
     try:
-        plan_data = plan_to_write(ag, findings.gate, findings.plan, compress=compress_arg, xip=xip,
+        plan_data = plan_to_write(ag, findings.gate, findings.plan, compress=compress_arg,
                                   names=keep_names)
     except NoPlan as exc:
         refusal = exc

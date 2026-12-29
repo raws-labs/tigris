@@ -204,18 +204,17 @@ def test_plan_within_budget_compiles(conv_relu_chain_path, tmp_path, budget):
     assert output.exists()
 
 
-@pytest.mark.parametrize("flags, xip, names", [
-    ([], False, False),
-    (["--keep-names"], False, True),
-    (["--xip"], True, False),
-], ids=["plain", "names", "xip"])
-def test_compile_writes_the_writer_bytes_for_its_flags(conv_relu_chain_path, tmp_path, flags, xip, names):
+@pytest.mark.parametrize("flags, names", [
+    ([], False),
+    (["--keep-names"], True),
+], ids=["plain", "names"])
+def test_compile_writes_the_writer_bytes_for_its_flags(conv_relu_chain_path, tmp_path, flags, names):
     output = tmp_path / "out.tgrs"
     result = CliRunner().invoke(
         cli, ["compile", str(conv_relu_chain_path), "-m", "16K", *flags, "-o", str(output)])
     assert result.exit_code == 0, result.output
     graph = plan_model(str(conv_relu_chain_path), ("16K",))
-    assert output.read_bytes() == emit_binary_bytes(graph, xip=xip, names=names)
+    assert output.read_bytes() == emit_binary_bytes(graph, names=names)
 
 
 def test_a_graph_without_activations_is_gated_like_any_other(tmp_path):
@@ -874,8 +873,8 @@ def test_a_plan_over_the_flash_budget_does_not_read_a_plain_fit(conv_relu_chain_
     assert _json(path, "-m", "64K")["fast"]["plan_error"] is None
 
 
-@pytest.mark.parametrize("options", [[], ["-c", "lz4"], ["--xip"], ["-c", "lz4", "--keep-names"]],
-                         ids=["plain", "lz4", "xip", "lz4_names"])
+@pytest.mark.parametrize("options", [[], ["-c", "lz4"], ["-c", "lz4", "--keep-names"]],
+                         ids=["plain", "lz4", "lz4_names"])
 def test_the_flash_rows_are_of_the_plan_compile_writes(tmp_path, conv_relu_chain_path, options):
     out = tmp_path / "m.tgrs"
 
