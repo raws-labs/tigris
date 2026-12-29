@@ -48,34 +48,35 @@ pip install tigris-ml
 # Rewrite a TFLite Micro model in row bands; writes model_export.tflite
 tigris export model.tflite
 
-# Will this model fit in 256KB SRAM + 16MB flash?
-tigris analyze mobilenetv2.onnx -m 256K -f 16M
+# Will this model fit in 512 KB of RAM and 4 MB of flash?
+tigris analyze mobilenetv2-int8.onnx -m 512K -f 4M
 ```
 
 ```text
 warning: input axis 0 (batch_size) is unset; using 1 (--input-shape overrides)
-mobilenetv2.onnx   float32, 65 operators
-  input    input    1x3x224x224 float32
+mobilenetv2-int8.onnx   int8, 67 operators
+  input    input    1x3x224x224 float32, stored as int8 at scale 0.0186584, zero point -14
   output   output   1x1000 float32
-fits 256.00 KiB fast memory, 58 stages, 53 tiled
+fits 512.00 KiB, 21 stages, 19 tiled
+1 operator runs in float32: Add 1
 
 memory
-  unscheduled         5.74 MiB
-  largest tensor      4.59 MiB   1x96x112x112
-  this plan         250.00 KiB   6.00 KiB headroom
-  slow memory         5.17 MiB
-  slow traffic       20.25 MiB   per inference: 7.21 MiB written, 13.04 MiB read
-  smallest budget    37.50 KiB   37.47 KiB does not fit
+  unscheduled         1.44 MiB
+  largest tensor      1.15 MiB   1x96x112x112
+  this plan         496.12 KiB   15.88 KiB headroom, without the runtime's own data
+  fast arena        275.62 KiB
+  slow arena        220.50 KiB
+  slow traffic      833.19 KiB   per inference: 248.91 KiB written, 584.28 KiB read
+  smallest budget   299.03 KiB
 
 flash
-  plan           13.31 MiB   weights 13.30 MiB, overhead 8.32 KiB
-  as int8         3.33 MiB   estimate
-  flash budget   16.00 MiB   fits
+  plan           3.39 MiB   weights 3.38 MiB, overhead 9.00 KiB
+  flash budget   4.00 MiB   fits
 ```
 
-Unscheduled, the model peaks at 5.74 MiB. TiGrIS schedules it into 256 KiB through temporal partitioning and spatial tiling. `analyze` runs on your laptop; no hardware required.
+Unscheduled, the model peaks at 1.44 MiB. TiGrIS schedules it into 512 KiB through temporal partitioning and spatial tiling. For a board with a slower memory beside the SRAM, give both sizes: `-m 256K+8M`. `analyze` runs on your laptop; no hardware required.
 
-That model is a stock export with a free batch dimension. TiGrIS binds a dimension the model leaves open to 1 and says so; pass `--input-shape input:4x3x224x224` to compile for a different one.
+That model has a free batch dimension. TiGrIS binds a dimension the model leaves open to 1 and says so; pass `--input-shape input:4x3x224x224` to compile for a different one.
 
 ## From ONNX to embedded
 

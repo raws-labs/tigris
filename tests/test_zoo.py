@@ -65,6 +65,8 @@ def test_filters_precede_recency_and_do_not_require_runtime():
     assert select([older], fast=1023) == []
     assert select([older], fast=1024, slow=0, flash=4) == [older]
     assert select([older], flash=3) == []
+    older["memory"]["slow_bytes"] = 512
+    assert select([older], ram=1535) == [] and select([older], ram=1536) == [older]
 
 
 def test_single_supported_release_is_a_valid_range(tmp_path):
@@ -245,6 +247,9 @@ def test_cli_filtering_and_download(tmp_path):
     result = runner.invoke(cli, prefix + ["list", "--runtime", "0.9.1", "-m", "1K+1K", "--json"])
     assert result.exit_code == 0, result.output
     assert [item["id"] for item in json.loads(result.output)] == ["example-a"]
+    for size, count in (("1K", 1), ("1023", 0)):
+        result = runner.invoke(cli, prefix + ["list", "-m", size, "--json"])
+        assert len(json.loads(result.output)) == count
     output = tmp_path / "download"
     result = runner.invoke(cli, prefix + ["fetch", "--artifact", "example-b", "-o", str(output)])
     assert result.exit_code == 0, result.output

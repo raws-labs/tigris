@@ -300,7 +300,7 @@ def test_compile_refuses_a_plan_the_runtime_loader_refuses(tmp_path, monkeypatch
     monkeypatch.setattr(writer, "_contract_violations", lambda *args: [])
     monkeypatch.setattr(validation, "operand_count_reasons", lambda *args: [])
     plan = tmp_path / "contract.tgrs"
-    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "64K", "-o", str(plan)])
+    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "64K+8M", "-o", str(plan)])
     assert result.exit_code == 1, result.output
     assert result.output.endswith("Error: no plan written: the runtime loader refuses the plan: "
                                   "operator contract is not executable\n")
@@ -559,7 +559,7 @@ def test_inspect_fast_arena_matches_the_runtime(conv_relu_chain_path, tmp_path, 
 
 
 def test_analyze_trace_runs_the_plan_and_matches_the_counters(conv_relu_chain_path):
-    result = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", "8K", "--trace", "-v"])
+    result = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", "8K+8M", "--trace", "-v"])
     assert result.exit_code == 0, result.output
     assert "traced on runtime" in result.output
     assert "their bytes equal the runtime's own counters" in result.output
@@ -568,15 +568,15 @@ def test_analyze_trace_runs_the_plan_and_matches_the_counters(conv_relu_chain_pa
 
 
 def test_analyze_reports_measured_slow_traffic(conv_relu_chain_path):
-    result = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", "8K", "--trace"])
+    result = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", "8K+8M", "--trace"])
     moved = next(line for line in result.output.splitlines() if line.strip().startswith("moved"))
-    result = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", "8K"])
+    result = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", "8K+8M"])
     assert result.exit_code == 0, result.output
     row = next(line for line in result.output.splitlines() if "slow traffic" in line)
     written, read = moved.split(None, 1)[1].replace(" written", "").replace(" read", "").split(", ")
     assert f"per inference: {written} written, {read} read" in row
     report = json.loads(CliRunner().invoke(
-        cli, ["analyze", str(conv_relu_chain_path), "-m", "8K", "--json"]).output)
+        cli, ["analyze", str(conv_relu_chain_path), "-m", "8K+8M", "--json"]).output)
     assert report["slow"]["traffic"]["written"] > 0 and report["slow"]["traffic"]["read"] > 0
 
 
@@ -612,12 +612,12 @@ def test_analyze_names_why_the_host_runtime_cannot_run_the_plan(tmp_path):
                                               helper.make_node("Relu", ["h"], ["y"])],
                           [helper.make_tensor_value_info("x", TensorProto.FLOAT, shape)],
                           [helper.make_tensor_value_info("y", TensorProto.FLOAT, shape)]))
-    result = CliRunner().invoke(cli, ["analyze", model, "-m", "1M"], env={"NO_COLOR": "1"})
+    result = CliRunner().invoke(cli, ["analyze", model, "-m", "1M+4096M"], env={"NO_COLOR": "1"})
     assert result.exit_code == 0, result.output
     row = next(line for line in result.output.splitlines() if "slow traffic" in line)
     assert row.split() == ["slow", "traffic", "not", "measured:", "Host", "slow", "capacity", "exceeds",
                            "the", "runtime", "limit"]
-    report = json.loads(CliRunner().invoke(cli, ["analyze", model, "-m", "1M", "--json"]).output)
+    report = json.loads(CliRunner().invoke(cli, ["analyze", model, "-m", "1M+4096M", "--json"]).output)
     assert report["slow"]["traffic"] is None
 
 
@@ -1115,7 +1115,7 @@ def _check_fold_case(tmp_path, kind, without_copy=False):
                        [helper.make_tensor_value_info(n, *(s if isinstance(s, tuple) else (TensorProto.FLOAT, s)))
                         for n, s in outputs.items()], params, opset=17, ir_version=8)
     plan = tmp_path / f"{kind}.tgrs"
-    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "64K", "-o", str(plan)])
+    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "64K+8M", "-o", str(plan)])
     assert result.exit_code == 0, result.output
     feed = {n: rng.uniform(-1, 1, s).astype(np.float32) for n, s in inputs.items()}
     expected = dict(zip(outputs, ort.InferenceSession(str(source), providers=["CPUExecutionProvider"])

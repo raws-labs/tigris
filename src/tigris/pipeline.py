@@ -5,6 +5,7 @@ budget, and with ``compress="lz4"`` reserves fast memory for the stages'
 decompressed weights. Errors are raised as ``ValueError``.
 """
 
+import copy
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -97,12 +98,17 @@ def _declare_int8_interface(ag) -> None:
             "is already declared int8")
 
 
-def plan(ag, mem: Budgets = (), *, chains: bool = True):
+def plan(ag, mem: Budgets = (), *, compress: str | None = None, chains: bool = True):
     """Cut a loaded graph into stages for the fast budget ``mem[0]`` and the
-    slow budget ``mem[1]``. Without a fast budget the graph stays as it is.
-    ``chains=False`` leaves out the chains, so tiled stages stay apart."""
+    slow budget ``mem[1]``, unbounded when not given. Without a fast budget the
+    graph stays as it is. ``chains=False`` leaves out the chains, so tiled stages
+    stay apart; ``compress`` is as for ``plan_model``."""
     total, slow = _pools(mem)
     planner = _planner(ag, total, slow, chains)
+    if compress and total > 0:
+        solution, reserve = _solve_compressed(planner, total)
+        planner.apply(solution, total - reserve)
+        return _with_pools(ag, slow, _weight_reserve(ag))
     if total > 0:
         planner.apply(planner.solve(total), total)
     return _with_pools(ag, slow, 0)
@@ -123,13 +129,100 @@ def _planner(ag, total: int, slow: int, chains: bool):
     return Planner(ag, total, slow, chains=chains)
 
 
-def _with_pools(ag, slow: int, reserve: int):
-    """Record the slow budget and the fast memory held for weights in every graph."""
+def _with_pools(ag, slow: int, reserve: int, shared: int = 0):
+    """Record the slow budget, the fast memory held for weights and the RAM both arenas
+    share in every graph."""
     from tigris.graph.subgraphs import all_graphs
 
     for graph in all_graphs(ag):
-        graph.budget = replace(graph.budget, slow=slow, fast_reserve=reserve)
+        graph.budget = replace(graph.budget, slow=slow, fast_reserve=reserve, shared=shared)
     return ag
+
+
+class SharedRam:
+    """Plans of a loaded graph whose fast and slow arena share one RAM.
+
+    `solve` takes any split of up to `total` bytes, or of the unscheduled peak when
+    that is more; every graph planned by `plan` starts from a copy of `ag`.
+    """
+
+    # Splits a plan is chosen from. Against 128 splits of 14 models, the best of 16 costs
+    # up to 1.1 % of the model's multiply-accumulates more, and 0.06 % on average.
+    SPLITS = 16
+
+    def __init__(self, ag, total: int = 0, *, compress: str | None = None, chains: bool = True):
+        from tigris.analysis.memory import TENSOR_ALIGN, align_up
+        from tigris.graph.subgraphs import all_graphs
+
+        self.ag, self.compress, self.align = ag, compress, TENSOR_ALIGN
+        planner = _planner(ag, total, 1, chains)
+        peak = max(align_up(graph.peak_memory_bytes) for graph in all_graphs(ag))
+        self.planner = planner if total >= peak else _planner(ag, peak, 1, chains)
+        self.peak = max(peak, TENSOR_ALIGN)
+
+    def _solve(self, fast: int, slow: int):
+        """The best plan for this split and the fast bytes its decompressed weights take;
+        None when some operator or the weights do not fit."""
+        self.planner.limit_slow(max(slow, 1))
+        try:
+            solution, reserve = (_solve_compressed(self.planner, fast) if self.compress
+                                 else (self.planner.solve(fast), 0))
+        except ValueError:
+            return None
+        return None if solution.value[0] else (solution, reserve)
+
+    def _slow_needed(self, fast: int) -> int | None:
+        """The least slow memory a plan needs beside `fast`."""
+        solved = self._solve(fast, 1)
+        return None if solved is None else solved[0].value[1] and solved[0].value[1] + 1
+
+    def smallest(self) -> tuple[int, int] | None:
+        """The fast and slow bytes of the smallest total found. More fast memory is taken
+        to need no more slow memory, which rules out most splits unsolved."""
+        top = self.peak // self.align
+        best, ranges = None, [(1, top, self._slow_needed(top * self.align))]
+        while ranges:
+            low, high, slow = ranges.pop()
+            if slow is None:
+                continue
+            if best is None or high * self.align + slow < sum(best):
+                best = high * self.align, slow
+            if low < high and low * self.align + slow < sum(best):
+                middle = (low + high) // 2
+                ranges += [(middle + 1, high, slow), (low, middle, self._slow_needed(middle * self.align))]
+        return best
+
+    def plan(self, total: int, *, fallback: bool = True):
+        """A copy of the graph planned for `total` bytes: of the splits that fit, the one
+        that runs in the least estimated time. When none does, the smallest plan found, or
+        None without `fallback`."""
+        top = total // self.align * self.align
+        needed = self._slow_needed(top) if top else None
+        splits = {top}
+        if (needed != 0 or self.compress
+                or self._solve(top, 1)[0].value[2] > self._solve(self.peak, 1)[0].value[2]):
+            room = top - (needed or 0)
+            splits |= {room * i // self.SPLITS // self.align * self.align for i in range(1, self.SPLITS + 1)}
+        fitting = [(solved[0].value, fast) for fast in splits
+                   if fast > 0 and (solved := self._solve(fast, total - fast)) and not solved[0].value[1]]
+        if fitting:
+            fast = min(fitting)[1]
+            slow = total - fast
+        elif not fallback:
+            return None
+        elif (least := self.smallest()) is not None:
+            fast, slow = least
+            slow = max(slow, total - fast)
+        else:
+            fast, slow = max(top, self.align), 0
+        return self._planned(fast, slow, total)
+
+    def _planned(self, fast: int, slow: int, total: int):
+        ag = copy.deepcopy(self.ag)
+        planner = _planner(ag, fast, max(slow, 1), self.planner.with_chains)
+        solution, reserve = _solve_compressed(planner, fast) if self.compress else (planner.solve(fast), 0)
+        planner.apply(solution, fast - reserve)
+        return _with_pools(ag, slow, _weight_reserve(ag) if self.compress else 0, total)
 
 
 def _solve_compressed(planner, total: int):
@@ -194,9 +287,10 @@ def plan_model(
     overwrite_inputs: bool = False,
     stream_input: bool = False,
 ):
-    """Load and plan a model the way ``tigris compile`` does.
+    """Load and plan a model the way ``tigris compile`` does for a fast and a slow pool.
 
-    ``mem`` holds the fast pool, then optionally the slow pool; ``int8_io``,
+    ``mem`` holds the fast pool, then optionally the slow pool, unbounded when not
+    given; ``SharedRam`` plans for one RAM that holds both. ``int8_io``,
     ``overwrite_inputs`` and ``stream_input`` are as for ``load``. With ``compress="lz4"`` each
     stage's weights are decompressed into fast memory, beside the activations of the stage that
     reads them, and the graph's ``fast_memory_reserve_bytes`` is what they take.
@@ -205,13 +299,7 @@ def plan_model(
         raise ValueError(f"unknown weight compression {compress!r}: expected None or 'lz4'")
     ag = load(model, input_shapes, int8_io=int8_io, overwrite_inputs=overwrite_inputs,
               stream_input=stream_input)
-    total, slow = _pools(mem)
-    if compress is None or total <= 0:
-        return plan(ag, mem, chains=chains)
-    planner = _planner(ag, total, slow, chains)
-    solution, reserve = _solve_compressed(planner, total)
-    planner.apply(solution, total - reserve)
-    return _with_pools(ag, slow, _weight_reserve(ag))
+    return plan(ag, mem, compress=compress, chains=chains)
 
 
 def reserve_weights(ag) -> None:

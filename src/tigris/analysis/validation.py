@@ -1326,14 +1326,22 @@ def slow_pool_usage(ag: AnalyzedGraph, *, body: bool = False) -> SlowMemoryUsage
 class BudgetValidation:
     fast: MemoryPlanValidation
     slow: SlowMemoryUsage
+    total_bytes: int            # both arenas, a decompression buffer included
+    shared_budget: int = 0      # the one RAM that holds both; 0 when each has its own
+
+    @property
+    def shared_fits(self) -> bool:
+        return not self.shared_budget or self.total_bytes <= self.shared_budget
 
     @property
     def feasible(self) -> bool:
-        return self.fast.feasible and self.slow.fits
+        return self.fast.feasible and self.slow.fits and self.shared_fits
 
 
 def validate_budget(ag: AnalyzedGraph) -> BudgetValidation:
-    return BudgetValidation(fast=validate_memory_plan(ag), slow=slow_pool_usage(ag))
+    fast, slow = validate_memory_plan(ag), slow_pool_usage(ag)
+    total = fast.scheduled_peak_bytes + ag.budget.fast_reserve + slow.slow_peak_bytes
+    return BudgetValidation(fast, slow, total, ag.budget.shared)
 
 
 @dataclass(frozen=True)

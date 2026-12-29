@@ -220,7 +220,7 @@ def test_a_transformer_encoder_layer_runs_tiled(tmp_path):
     program = tmp_path / "encoder.pt2"
     torch.export.save(torch.export.export(layer, (x,)), program)
     plan = tmp_path / "encoder.tgrs"
-    result = CliRunner().invoke(cli, ["compile", str(program), "-m", "2K", "-o", str(plan)])
+    result = CliRunner().invoke(cli, ["compile", str(program), "-m", "2K+8M", "-o", str(plan)])
     assert result.exit_code == 0, result.output
     assert read_binary_plan(plan.read_bytes())["tile_plans"]
     with Session(plan) as session:

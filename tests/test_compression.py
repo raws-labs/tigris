@@ -266,7 +266,7 @@ def test_the_reservation_holds_the_weights_of_the_stages_control_flow_runs(name,
     _compile(model, "none", tmp_path)
     output = tmp_path / "lz4.tgrs"
     result = CliRunner().invoke(
-        cli, ["compile", str(model), "-m", "256K", "-c", "lz4", "-o", str(output)])
+        cli, ["compile", str(model), "-m", "256K+8M", "-c", "lz4", "-o", str(output)])
     assert result.exit_code == 0, result.output
     reserve = plan_decompression_reserve(read_binary_plan(output.read_bytes()))
     assert reserve > 0
@@ -400,7 +400,7 @@ def test_decompressed_weights_that_take_the_whole_budget_leave_no_plan(tmp_path)
 
     output = tmp_path / "conv_bias.tgrs"
     result = CliRunner().invoke(
-        cli, ["compile", str(model), "-m", "256", "-c", "lz4", "-o", str(output)])
+        cli, ["compile", str(model), "-m", "256+8M", "-c", "lz4", "-o", str(output)])
     assert result.exit_code == 1
     assert result.output.splitlines()[-1] == (
         "Error: no plan written: decompressed weights need all 256 B of fast memory, "
@@ -420,7 +420,7 @@ def test_compile_compressed_uses_total_arena_budget(
     result = CliRunner().invoke(
         cli,
         [
-            "compile", str(conv_relu_chain_path), "-m", "32K", "-c", "lz4",
+            "compile", str(conv_relu_chain_path), "-m", "32K+8M", "-c", "lz4",
             "-o", str(output),
         ],
     )

@@ -238,7 +238,7 @@ def _assert_matches_onnx_runtime(tmp_path, model, budget):
 
 
 @pytest.mark.usefixtures("require_host_library")
-@pytest.mark.parametrize("budget", ["64K", "1M"])
+@pytest.mark.parametrize("budget", ["64K+8M", "1M"])
 @pytest.mark.parametrize("softmax", [False, True])
 def test_products_sharing_a_weight_transpose_it_once(tmp_path, softmax, budget):
     weight = np.random.default_rng(1).standard_normal((128, 128)) * 0.05

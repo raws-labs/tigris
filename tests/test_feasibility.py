@@ -100,7 +100,7 @@ def test_a_resample_compiles_at_a_budget_below_its_output(tmp_path):
 
     result = CliRunner().invoke(
         cli,
-        ["compile", str(model_path), "-m", "4K", "-o", str(plan)],
+        ["compile", str(model_path), "-m", "4K+8M", "-o", str(plan)],
     )
 
     assert result.exit_code == 0, result.output
@@ -140,7 +140,7 @@ def test_compile_refuses_infeasible_plan_without_creating_output(
         cli,
         # 300 bytes stays below the 1x1 2D core too; see
         # test_minimum_tile_that_exceeds_budget_is_infeasible.
-        ["compile", str(conv_relu_chain_path), "-m", "300", "-o", str(output)],
+        ["compile", str(conv_relu_chain_path), "-m", "300+8M", "-o", str(output)],
     )
 
     assert result.exit_code != 0
@@ -211,9 +211,9 @@ def test_plan_within_budget_compiles(conv_relu_chain_path, tmp_path, budget):
 def test_compile_writes_the_writer_bytes_for_its_flags(conv_relu_chain_path, tmp_path, flags, names):
     output = tmp_path / "out.tgrs"
     result = CliRunner().invoke(
-        cli, ["compile", str(conv_relu_chain_path), "-m", "16K", *flags, "-o", str(output)])
+        cli, ["compile", str(conv_relu_chain_path), "-m", "16K+8M", *flags, "-o", str(output)])
     assert result.exit_code == 0, result.output
-    graph = plan_model(str(conv_relu_chain_path), ("16K",))
+    graph = plan_model(str(conv_relu_chain_path), ("16K", "8M"))
     assert output.read_bytes() == emit_binary_bytes(graph, names=names)
 
 
@@ -251,7 +251,7 @@ def test_compile_reports_the_writer_refusal_of_a_plan_the_gate_passes(
     monkeypatch.setattr(tigris.emitters.binary.writer, "emit_binary_bytes", refuse)
     output = tmp_path / "should-not-exist.tgrs"
     result = CliRunner().invoke(
-        cli, ["compile", str(conv_relu_chain_path), "-m", "16K", "-o", str(output)])
+        cli, ["compile", str(conv_relu_chain_path), "-m", "16K+8M", "-o", str(output)])
     assert result.exit_code == 1
     assert "Error: no plan written: refused" in result.output
     assert not output.exists()
@@ -260,7 +260,7 @@ def test_compile_reports_the_writer_refusal_of_a_plan_the_gate_passes(
 def test_analyze_displays_failing_verdict(conv_relu_chain_path):
     result = CliRunner().invoke(
         cli,
-        ["analyze", str(conv_relu_chain_path), "-m", "300"],
+        ["analyze", str(conv_relu_chain_path), "-m", "300+8M"],
     )
 
     assert result.exit_code == 1
@@ -285,8 +285,8 @@ def test_analyze_prints_the_trace(conv_relu_chain_path):
     ("4K", ["0 0 40.12 KiB 1 1 16 tiles of 9 x 9, halo 2", "1 1 52.62 KiB 1 1 20 tiles of 6 x 8, halo 2"]),
 ])
 def test_analyze_verbose_lists_the_stages(conv_relu_chain_path, budget, rows):
-    plain = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", budget])
-    result = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", budget, "-v"])
+    plain = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", f"{budget}+8M"])
+    result = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", f"{budget}+8M", "-v"])
     assert plain.exit_code == 0 and result.exit_code == 0, result.output
     assert result.output.startswith(plain.output)
     table = [" ".join(line.split()) for line in result.output[len(plain.output):].splitlines() if line.strip()]
@@ -406,7 +406,7 @@ def test_int8_global_pool_refuses_an_overflowing_sum(tmp_path, budget):
 
 def test_analyze_lists_five_blocking_stages_then_counts_the_rest():
     model = Path(__file__).parent / "fixtures" / "tflite" / "vww_96_int8.tflite"
-    result = CliRunner().invoke(cli, ["analyze", str(model), "-m", "1K"])
+    result = CliRunner().invoke(cli, ["analyze", str(model), "-m", "1K+8M"])
     assert result.exit_code == 1
     assert "  and 2 more; --json lists all" in result.output
 
@@ -573,20 +573,20 @@ def test_the_smallest_budget_is_where_the_plan_fits_the_flash_budget(tmp_path, c
 
     def plan_size(fast):
         output = tmp_path / f"{fast}.tgrs"
-        CliRunner().invoke(cli, ["compile", path, "-m", str(fast), "-o", str(output)])
+        CliRunner().invoke(cli, ["compile", path, "-m", f"{fast}+8M", "-o", str(output)])
         return output.stat().st_size
 
-    memory_fit = smallest([])["budget_bytes"]
+    memory_fit = smallest(["-m", "64K+8M"])["budget_bytes"]
     large, small = plan_size(memory_fit), plan_size(64 * 1024)
     assert large > small
     flash = ["-f", str(large - 1)]
-    fit = smallest(["-m", "64K", *flash])
-    assert fit["budget_bytes"] > memory_fit and fit == smallest(flash)
-    assert _compile_writes(tmp_path, path, ["-m", str(fit["budget_bytes"]), *flash])
-    assert not _compile_writes(tmp_path, path, ["-m", str(fit["below_bytes"]), *flash])
+    fit = smallest(["-m", "64K+8M", *flash])
+    assert fit["budget_bytes"] > memory_fit
+    assert _compile_writes(tmp_path, path, ["-m", f"{fit['budget_bytes']}+8M", *flash])
+    assert not _compile_writes(tmp_path, path, ["-m", f"{fit['below_bytes']}+8M", *flash])
     # The budget below fits memory: only the flash budget refuses it.
-    assert _compile_writes(tmp_path, path, ["-m", str(fit["below_bytes"])])
-    result = CliRunner().invoke(cli, ["analyze", path, "-m", str(memory_fit), *flash])
+    assert _compile_writes(tmp_path, path, ["-m", f"{fit['below_bytes']}+8M"])
+    result = CliRunner().invoke(cli, ["analyze", path, "-m", f"{memory_fit}+8M", *flash])
     assert result.exit_code == 1
 
 
@@ -595,19 +595,18 @@ def _row(output, label):
 
 
 @pytest.mark.parametrize("model, pools, rest", [
-    ("chain", ["64K"], []),
-    ("chain", ["300"], []),
+    ("chain", ["64K", "8M"], []),
+    ("chain", ["300", "8M"], []),
     ("chain", ["16K", "8K"], []),
-    ("chain", [], []),
-    ("chain", ["1000"], []),
-    ("wide_if", ["64"], []),
-    ("qdq", ["100"], ["--int8-io"]),
+    ("chain", ["1000", "8M"], []),
+    ("wide_if", ["64", "8M"], []),
+    ("qdq", ["100", "8M"], ["--int8-io"]),
     ("relu", ["8K", "4K"], ["--input-shape", "input:16x64"]),
-], ids=["fits", "fast_too_small", "slow_too_small", "no_budget", "unaligned", "wide_branch",
+], ids=["fits", "fast_too_small", "slow_too_small", "unaligned", "wide_branch",
         "int8_io", "input_shape"])
 def test_analyze_reports_the_smallest_budget_and_compiles_both_ends(
         tmp_path, conv_relu_chain_path, qdq_conv_path, model, pools, rest):
-    """The smallest budget fits and the one 32 bytes below does not, with the
+    """With two memories the smallest fast budget fits and the one 32 bytes below does not, with the
     slow pool and the other options given; both are compiled to check it."""
     import json
 
@@ -621,17 +620,15 @@ def test_analyze_reports_the_smallest_budget_and_compiles_both_ends(
     assert report["version"] == 2 and "budgets_tried" not in report
     fit = report["smallest_fit"]
     smallest, below, slow = fit["budget_bytes"], fit["below_bytes"], fit["slow_budget_bytes"]
-    assert slow == (parse_size(pools[1]) if len(pools) > 1 else None)
+    assert slow == parse_size(pools[1])
     assert smallest % TENSOR_ALIGN == 0 and below == smallest - TENSOR_ALIGN
-    pool = ["-m", str(slow)] if slow else []
     for fast, writes in ((smallest, True), (below, False)):
         output = tmp_path / f"{fast}.tgrs"
-        CliRunner().invoke(cli, ["compile", path, "-m", str(fast), *pool, *rest, "-o", str(output)])
+        CliRunner().invoke(cli, ["compile", path, "-m", str(fast), "-m", str(slow), *rest, "-o", str(output)])
         assert output.exists() == writes
     result = CliRunner().invoke(cli, ["analyze", path, *options], env={"NO_COLOR": "1"})
-    clause = f"with {fmt_bytes(slow)} slow memory; " if slow else ""
     assert _row(result.output, "smallest budget") == (
-        f"smallest budget {fmt_bytes(smallest)} {clause}{fmt_bytes(below)} does not fit")
+        f"smallest budget {fmt_bytes(smallest)} with {fmt_bytes(slow)} slow memory; {fmt_bytes(below)} does not fit")
     assert "fits at" not in result.output
 
 
@@ -773,15 +770,15 @@ def test_fast_plus_slow_is_the_ram_of_one_sram(conv_relu_chain_path):
 
     path = str(conv_relu_chain_path)
     for budget, saves in (("8K", True), ("2K", False)):
-        report = json.loads(CliRunner().invoke(cli, ["analyze", path, "-m", budget, "--json"]).output)
+        report = json.loads(CliRunner().invoke(cli, ["analyze", path, "-m", f"{budget}+8M", "--json"]).output)
         total = report["fast"]["scheduled_peak_bytes"] + report["slow"]["peak_bytes"]
         unscheduled = plan_model(path, (budget,)).peak_memory_bytes
         assert (total < unscheduled) is saves
         note = ("RAM when one SRAM holds both arenas" if saves else
                 f"{fmt_bytes(total - unscheduled)} above unscheduled: on one SRAM this plan saves no RAM")
-        output = CliRunner().invoke(cli, ["analyze", path, "-m", budget]).output
+        output = CliRunner().invoke(cli, ["analyze", path, "-m", f"{budget}+8M"]).output
         assert re.search(rf"fast \+ slow +{re.escape(fmt_bytes(total))} +{re.escape(note)}$", output, re.M)
-    assert "fast + slow" not in CliRunner().invoke(cli, ["analyze", path, "-m", "64K"]).output
+    assert "fast + slow" not in CliRunner().invoke(cli, ["analyze", path, "-m", "64K+8M"]).output
 
 
 def _json(*args):
@@ -803,8 +800,7 @@ def test_analyze_without_a_budget_describes_the_plan_at_the_smallest_budget(conv
         assert report[key] == at_smallest[key], key
     result = CliRunner().invoke(cli, ["analyze", path], env={"NO_COLOR": "1"})
     assert _verdict(result.output) == (
-        "no budget given; figures for the plan at "
-        f"{fmt_bytes(report['smallest_fit']['budget_bytes'])} fast memory")
+        "no budget given; figures for the smallest plan found")
 
 
 def test_analyze_without_a_budget_judges_flash_on_the_plan_compile_writes(conv_relu_chain_path):

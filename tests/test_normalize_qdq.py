@@ -1204,7 +1204,7 @@ def test_a_pair_nothing_reads_keeps_the_operator_that_defines_its_scale(tmp_path
     assert [op.op_type for op in ag.ops] == ["Relu"]
     defined = set(ag.model_inputs) | ag.weight_data.keys() | {name for op in ag.ops for name in op.outputs}
     assert {name for op in ag.ops for name in op.inputs if name} <= defined
-    result = CliRunner().invoke(cli, ["compile", str(path), "-m", "16K", "-o", str(tmp_path / "plan.tgrs")])
+    result = CliRunner().invoke(cli, ["compile", str(path), "-m", "16K+8M", "-o", str(tmp_path / "plan.tgrs")])
     assert result.exit_code == 0, result.output
 
 

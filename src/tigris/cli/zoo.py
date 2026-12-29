@@ -16,7 +16,7 @@ def _filters(function):
         click.option("--category"), click.option("--runtime", help="Compatible runtime release, e.g. 0.9.1."),
         click.option("--backend"), click.option("--quantization", "--quant"),
         click.option("-m", "--mem", multiple=True, callback=_memory_sizes,
-                     help="Maximum fast arena; repeat for slow arena. Omitted pools are unconstrained."),
+                     help="Maximum RAM, e.g. 256K; 256K+8M for a fast and a slow memory."),
         click.option("-f", "--flash", callback=_memory_sizes, help="Maximum compiled plan size, e.g. 4M."),
     ]
     for option in reversed(options):
@@ -29,8 +29,8 @@ def _matches(config, *, mem, flash, **filters):
         version(filters["runtime"])
     pools = [parse_size(value) for value in mem]
     zoo = Zoo(**config)
-    return zoo, select(zoo.artifacts, fast=pools[0] if pools else None,
-                       slow=pools[1] if len(pools) > 1 else None,
+    sizes = dict(zip(("fast", "slow"), pools)) if len(pools) > 1 else {"ram": pools[0]} if pools else {}
+    return zoo, select(zoo.artifacts, **sizes,
                        flash=parse_size(flash) if flash is not None else None, **filters)
 
 
