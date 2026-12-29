@@ -10,7 +10,8 @@ from tigris.pipeline import parse_size
 def _memory_sizes(ctx, param, value):
     """Check the sizes of ``-m`` and ``-f``, which stay text.
 
-    ``-m 256K+4M`` is sugar for repeated ``-m`` and expands into separate pools.
+    One size is the RAM a plan may use. ``-m 256K+4M`` names a fast and a slow
+    memory; it is sugar for repeated ``-m`` and expands into separate pools.
     """
     if value is None:
         return None
@@ -87,25 +88,22 @@ def _planned(model: str, mem: tuple[str, ...], *, compress: str | None = None,
              input_shapes: dict[str, tuple[int, ...]] | None = None,
              report_bindings: bool = True, int8_io: bool = False, overwrite_inputs: bool = False,
              stream_input: bool = False):
-    """Plan a model as ``pipeline.plan_model`` does, for a command: dimensions
-    the compiler bound are reported once, an error is a ClickException."""
+    """Plan a model for a command: one size is the RAM both arenas share, two are the
+    fast and the slow pool. Dimensions the compiler bound are reported once, an error
+    is a ClickException."""
     from tigris import pipeline
 
     try:
-        if compress is None:
-            ag = pipeline.load(model, input_shapes, int8_io=int8_io, overwrite_inputs=overwrite_inputs,
-                               stream_input=stream_input)
-            if report_bindings:
-                _report_shape_bindings(ag)
-            return pipeline.plan(ag, mem)
-        ag = pipeline.plan_model(model, mem, compress=compress, input_shapes=input_shapes,
-                                 int8_io=int8_io, overwrite_inputs=overwrite_inputs,
-                                 stream_input=stream_input)
+        ag = pipeline.load(model, input_shapes, int8_io=int8_io, overwrite_inputs=overwrite_inputs,
+                           stream_input=stream_input)
+        if report_bindings:
+            _report_shape_bindings(ag)
+        if len(mem) == 1:
+            total = parse_size(mem[0])
+            return pipeline.SharedRam(ag, total, compress=compress).plan(total)
+        return pipeline.plan(ag, mem, compress=compress)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
-    if report_bindings:
-        _report_shape_bindings(ag)
-    return ag
 
 
 def write_file(path, data: bytes | str, *, exclusive: bool = False) -> None:

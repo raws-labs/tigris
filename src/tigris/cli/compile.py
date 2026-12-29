@@ -53,7 +53,7 @@ def plan_to_write(ag, gate, measured: bytes = b"", *, compress: str | None = Non
 @cli.command()
 @click.argument("model", type=click.Path(exists=True))
 @click.option("--mem", "-m", multiple=True, required=True, callback=_memory_sizes,
-              help="Memory pool size, fast to slow (e.g. -m 256K or -m 256K+4M)")
+              help="RAM for the model, e.g. -m 256K; -m 256K+8M for a fast and a slow memory")
 @click.option("--output", "-o", default=None, help="Output path (default: <model>.tgrs)")
 @click.option("--flash", "-f", default=None, callback=_memory_sizes,
               help="Flash size budget; no plan is written when the plan is larger (e.g. 4M)")
@@ -105,6 +105,7 @@ def compile(model: str, mem: tuple[str, ...], output: str | None, flash: str | N
     text.echo()
     note = ""
     if compress_arg:
-        note = (f", LZ4, {fmt_bytes(ag.fast_memory_reserve_bytes)} of the {fmt_bytes(budget)} "
-                "fast memory holds decompressed weights")
+        note = (f", LZ4, {fmt_bytes(ag.fast_memory_reserve_bytes)} of the "
+                + ("fast arena holds" if ag.budget.shared else f"{fmt_bytes(budget)} fast memory holds")
+                + " decompressed weights")
     text.echo(f"wrote {out}   {fmt_bytes(len(plan_data))}{note}")

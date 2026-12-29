@@ -112,12 +112,18 @@ class Planner:
         self.row_work = cache(self._row_work)
         self.chain_cost = cache(self._chain_cost)
         self.weights = cache(self._weights)
-        self.subgraphs = []
-        runs_in = {ag.ops[i].attrs[key]: i for i in self.control for key in CONTROL_FLOW[ag.ops[i].op_type]}
-        for index, sub in enumerate(ag.subgraphs):
+        self.reserves = cache(self._reserves)
+        self.subgraphs = [Planner(sub, total, slow, chains=chains, body=True) for sub in ag.subgraphs]
+        self.limit_slow(slow)
+
+    def limit_slow(self, slow: int) -> None:
+        """Solve for another slow budget; one of 0 cannot follow another, nor the reverse."""
+        self.slow = slow
+        runs_in = {self.ag.ops[i].attrs[key]: i for i in self.control
+                   for key in CONTROL_FLOW[self.ag.ops[i].op_type]}
+        for index, sub in enumerate(self.subgraphs):
             # A body shares the slow pool with the tensors its operator holds.
-            left = max(slow - self.held(runs_in[index], runs_in[index]), 1) if slow else 0
-            self.subgraphs.append(Planner(sub, total, left, chains=chains, body=True))
+            sub.limit_slow(max(slow - self.held(runs_in[index], runs_in[index]), 1) if slow else 0)
 
     # Stages
 
@@ -396,7 +402,7 @@ class Planner:
         blocks = [self._block(span) for span in stages]
         return None if None in blocks else sum(blocks)
 
-    def reserves(self) -> set[int]:
+    def _reserves(self) -> set[int]:
         """The sizes the decompressed weights of a unit can take in a plan."""
         alone = [self._block((i, i)) or 0 for i in self.ops]
         least = max(alone, default=0)

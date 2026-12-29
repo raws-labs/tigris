@@ -552,15 +552,15 @@ def test_an_arg_max_into_a_gather_compiles_to_a_plan_the_loader_takes(tmp_path):
     from tigris.runtime import check_plan
 
     path = str(Path(__file__).parent / "fixtures" / "tflite" / "ops" / "float_arg_max_gather.tflite")
-    report = json.loads(CliRunner().invoke(cli, ["analyze", path, "-m", "96", "--json"]).output)
+    report = json.loads(CliRunner().invoke(cli, ["analyze", path, "-m", "96+8M", "--json"]).output)
     assert report["fast"]["blocking_stages"] == [
         {"stage": 0, "required_bytes": 128, "reason": "runs untiled: ArgMax_0"}]
     assert report["smallest_fit"]["budget_bytes"] == 128
     output = tmp_path / "arg_max_gather.tgrs"
-    result = CliRunner().invoke(cli, ["compile", path, "-m", "96", "-o", str(output)])
+    result = CliRunner().invoke(cli, ["compile", path, "-m", "96+8M", "-o", str(output)])
     assert result.exit_code == 1 and result.output.endswith("Error: no plan written\n")
     assert not output.exists()
-    result = CliRunner().invoke(cli, ["compile", path, "-m", "128", "-o", str(output)])
+    result = CliRunner().invoke(cli, ["compile", path, "-m", "128+8M", "-o", str(output)])
     assert result.exit_code == 0, result.output
     check_plan(output.read_bytes())
 

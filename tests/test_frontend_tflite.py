@@ -98,7 +98,7 @@ def test_plan_reproduces_tflite_micro_outputs(tmp_path):
 
 
 @pytest.mark.parametrize("name", ["vww_96_int8", "pretrainedResnet_quant"])
-@pytest.mark.parametrize("budget,tiled", [("256K", False), ("16K", True)])
+@pytest.mark.parametrize("budget,tiled", [("256K", False), ("16K+8M", True)])
 @pytest.mark.usefixtures("require_host_library")
 def test_reference_model_matches_tflite_micro(name, budget, tiled, tmp_path):
     """Whole MLPerf Tiny models, in one stage and at a budget that tiles
@@ -276,7 +276,7 @@ def test_single_operator_at_a_tight_budget(model, tmp_path, request):
     each fixture tiles, fits untiled or is refused is recorded above, so a
     change in either direction fails."""
     name = model.stem
-    budget, limit = "256", 256
+    budget, limit = "256+8M", 256
     expected = {blocker for blocker, names in REFUSED.items() if name in names}
     if expected:
         result = CliRunner().invoke(cli, ["compile", str(model), "-m", budget,
@@ -286,7 +286,7 @@ def test_single_operator_at_a_tight_budget(model, tmp_path, request):
         assert _blockers(result.output) == expected, result.output
         if name not in TILES_AT_1K:
             return
-        budget, limit = "1K", 1024
+        budget, limit = "1K+8M", 1024
     request.getfixturevalue("require_host_library")
     _assert_matches_tflite_micro(model, _golden(model), budget, tmp_path)
     plan = read_binary_plan((tmp_path / "model.tgrs").read_bytes())
@@ -318,7 +318,7 @@ def test_independent_axis_and_reshape_fit_tight_budget(name, kind, tmp_path):
                  if any(graph.ops[i].op_type == kind for i in stage.op_indices))
     assert stage.tile_plan.tileable and stage.tile_plan.num_tiles > 1
     assert stage.tile_plan.tiled_peak_bytes <= 256
-    _assert_matches_tflite_micro(model, np.load(model.with_suffix(".npz")), "256", tmp_path)
+    _assert_matches_tflite_micro(model, np.load(model.with_suffix(".npz")), "256+8M", tmp_path)
     reshapes = [stage for stage in graph.stages if stage.peak_bytes > 256
                 and any(graph.ops[i].op_type == "Reshape" for i in stage.op_indices)]
     assert reshapes and all(s.tile_plan.tileable and s.tile_plan.num_tiles > 1 for s in reshapes)
@@ -328,7 +328,7 @@ def test_independent_axis_and_reshape_fit_tight_budget(name, kind, tmp_path):
 @pytest.mark.usefixtures("require_host_library")
 def test_reshape_rank_boundary_fits_tight_budget(name, tmp_path):
     model = FIXTURES / "ops" / (name + ".tflite")
-    _assert_matches_tflite_micro(model, np.load(model.with_suffix(".npz")), "256", tmp_path)
+    _assert_matches_tflite_micro(model, np.load(model.with_suffix(".npz")), "256+8M", tmp_path)
 
 
 @pytest.mark.parametrize("name,kind,count", [
@@ -352,7 +352,7 @@ def test_contiguous_reshape_and_leading_operator_fit_tight_budget(name, kind, co
     assert len(stage.op_indices) == 1 and stage.chain_len == 0
     assert stage.tile_plan.original_height == 36 and stage.tile_plan.num_tiles > 1
     assert stage.tile_plan.tiled_peak_bytes <= 256
-    _assert_matches_tflite_micro(model, np.load(model.with_suffix(".npz")), "256", tmp_path)
+    _assert_matches_tflite_micro(model, np.load(model.with_suffix(".npz")), "256+8M", tmp_path)
     assert read_binary_plan((tmp_path / "model.tgrs").read_bytes())["version"] == SCHEMA_VERSION
 
 

@@ -112,10 +112,10 @@ def test_analyze_says_when_traffic_is_not_measured(conv_relu_chain_path, monkeyp
         raise tigris.runtime.RuntimeError("Bundled host runtime is unavailable")
 
     monkeypatch.setattr(tigris.runtime, "runtime_info", unavailable)
-    result = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", "8K"])
+    result = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", "8K+8M"])
     assert result.exit_code == 0, result.output
     assert "not measured: no host runtime in this install" in result.output
-    result = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", "8K", "--json"])
+    result = CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", "8K+8M", "--json"])
     assert json.loads(result.output)["slow"]["traffic"] is None
 
 

@@ -81,7 +81,7 @@ def _conv_model(path, branched=False):
 
 
 def _tiling_counts(path, budget):
-    report = json.loads(CliRunner().invoke(cli, ["analyze", str(path), "-m", budget, "--json"]).output)
+    report = json.loads(CliRunner().invoke(cli, ["analyze", str(path), "-m", f"{budget}+8M", "--json"]).output)
     return tuple(report["fast"][key] for key in
                  ("stages_needing_tiling", "stages_tileable", "stages_untileable"))
 

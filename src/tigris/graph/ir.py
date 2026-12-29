@@ -233,6 +233,7 @@ class MemoryBudget:
     ``fast`` is the activation arena represented in the binary plan (the total
     fast pool minus ``fast_reserve``); the total fast pool the caller supplied
     is ``fast + fast_reserve``. ``slow`` and ``flash`` are 0 when unconstrained.
+    ``shared`` is the one RAM that holds both arenas, 0 when each has its own.
     """
 
     fast: int = 0
@@ -244,6 +245,7 @@ class MemoryBudget:
     # blocks; it also makes an explicit target scratch reservation possible
     # without making activation feasibility ambiguous.
     fast_reserve: int = 0
+    shared: int = 0
 
 
 @dataclass

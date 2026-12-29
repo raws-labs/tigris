@@ -1226,7 +1226,7 @@ def test_analyze_reports_each_graphs_unchained_runs(tmp_path):
     from tigris.cli.analyze import unchained_row
 
     path = str(_mbconv(tmp_path))
-    report = json.loads(CliRunner().invoke(cli, ["analyze", path, "-m", "256K", "--json"]).output)
+    report = json.loads(CliRunner().invoke(cli, ["analyze", path, "-m", "256K+8M", "--json"]).output)
     assert report["unchained"] == [{"subgraph": 0, "stages": [0, 1, 2], "slow_bytes": 1505280,
                                     "smallest_chain_bytes": 331520}]
     runs = plan_model(path, (256 * 1024,)).unchained

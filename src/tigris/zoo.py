@@ -151,8 +151,8 @@ def validate_catalog(data: dict) -> list[dict]:
 
 
 def select(artifacts: list[dict], *, model=None, category=None, runtime=None,
-           backend=None, quantization=None, fast=None, slow=None, flash=None,
-           artifact_id=None) -> list[dict]:
+           backend=None, quantization=None, ram=None, fast=None, slow=None,
+           flash=None, artifact_id=None) -> list[dict]:
     requested = version(runtime) if runtime is not None else None
     matches = []
     for item in artifacts:
@@ -165,6 +165,8 @@ def select(artifacts: list[dict], *, model=None, category=None, runtime=None,
         if requested is not None and not runtime_matches(item["runtime"], requested):
             continue
         if backend is not None and backend not in item["backends"]:
+            continue
+        if ram is not None and item["memory"]["fast_bytes"] + item["memory"]["slow_bytes"] > ram:
             continue
         if any(limit is not None and item["memory"][field] > limit for field, limit in (
             ("fast_bytes", fast), ("slow_bytes", slow), ("flash_bytes", flash),

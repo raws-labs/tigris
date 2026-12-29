@@ -471,8 +471,8 @@ def test_a_plan_states_its_slow_arena_and_the_one_sram_total(conv_relu_chain_pat
     from tigris.utils import fmt_bytes
 
     path = tmp_path / "plan.tgrs"
-    assert CliRunner().invoke(cli, ["compile", str(conv_relu_chain_path), "-m", "8K", "-o", str(path)]).exit_code == 0
-    analyzed = json.loads(CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", "8K", "--json"]).output)
+    assert CliRunner().invoke(cli, ["compile", str(conv_relu_chain_path), "-m", "8K+8M", "-o", str(path)]).exit_code == 0
+    analyzed = json.loads(CliRunner().invoke(cli, ["analyze", str(conv_relu_chain_path), "-m", "8K+8M", "--json"]).output)
     needs = inspect_file(path)["requirements"]
     assert needs["slow_arena_bytes"] == analyzed["slow"]["peak_bytes"] > 0
     output = CliRunner().invoke(cli, ["inspect", str(path)]).output
@@ -489,7 +489,7 @@ def test_a_compressed_plan_counts_its_decompression_buffer_in_both_commands(conv
     from tigris.utils import fmt_bytes
 
     path = tmp_path / "plan.tgrs"
-    compiled = CliRunner().invoke(cli, ["compile", str(conv_relu_chain_path), "-m", "24K", "-c", "lz4",
+    compiled = CliRunner().invoke(cli, ["compile", str(conv_relu_chain_path), "-m", "24K+8M", "-c", "lz4",
                                         "-o", str(path)])
     assert compiled.exit_code == 0, compiled.output
     needs = inspect_file(path)["requirements"]

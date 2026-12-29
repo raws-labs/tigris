@@ -279,7 +279,7 @@ def test_tigris_compile_writes_a_model_with_an_operator_nothing_reads_at_a_tight
     """At 16K every stage is tiled, and the runtime loader accepts the plan."""
     source = DEAD_OPERATORS[case][0](tmp_path, case)
     plan = tmp_path / f"{case}.tgrs"
-    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "16K", "-o", str(plan)])
+    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "16K+8M", "-o", str(plan)])
     assert result.exit_code == 0, result.output
     assert read_binary_plan(plan.read_bytes())["tile_plans"]
 
@@ -410,7 +410,7 @@ def test_a_subgraph_with_an_operator_nothing_reads_compiles_and_runs_at_a_tight_
 
     source = DEAD_IN_SUBGRAPHS[case][0](tmp_path, case)
     cli_plan, library_plan = tmp_path / "cli.tgrs", tmp_path / "library.tgrs"
-    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "16K", "-o", str(cli_plan)])
+    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "16K+8M", "-o", str(cli_plan)])
     assert result.exit_code == 0, result.output
     library_plan.write_bytes(emit_binary_bytes(plan_model(str(source), ("16K",))))
     image = np.random.default_rng(0).standard_normal((1, 8, 64, 64)).astype(np.float32)
