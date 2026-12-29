@@ -84,13 +84,12 @@ _stream_input_option = click.option(
     help="Take the model input row by row during the run instead of whole before it")
 
 
-def _planned(model: str, mem: tuple[str, ...], *, compress: str | None = None,
-             input_shapes: dict[str, tuple[int, ...]] | None = None,
-             report_bindings: bool = True, int8_io: bool = False, overwrite_inputs: bool = False,
-             stream_input: bool = False):
-    """Plan a model for a command: one size is the RAM both arenas share, two are the
-    fast and the slow pool. Dimensions the compiler bound are reported once, an error
-    is a ClickException."""
+def _plans(model: str, mem: tuple[str, ...], *, input_shapes: dict[str, tuple[int, ...]] | None = None,
+           report_bindings: bool = True, int8_io: bool = False, overwrite_inputs: bool = False,
+           stream_input: bool = False):
+    """Load a model for a command that plans it, for no more fast memory than `mem` gives
+    where it is given. Dimensions the compiler bound are reported once, an error is a
+    ClickException."""
     from tigris import pipeline
 
     try:
@@ -98,10 +97,15 @@ def _planned(model: str, mem: tuple[str, ...], *, compress: str | None = None,
                            stream_input=stream_input)
         if report_bindings:
             _report_shape_bindings(ag)
-        if len(mem) == 1:
-            total = parse_size(mem[0])
-            return pipeline.SharedRam(ag, total, compress=compress).plan(total)
-        return pipeline.plan(ag, mem, compress=compress)
+        return pipeline.Plans(ag, parse_size(mem[0]) if mem else 0)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _planned(plans, mem: tuple[str, ...], compress: str | None = None):
+    """The graph planned for `mem`; an error is a ClickException."""
+    try:
+        return plans.plan(mem, compress=compress)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
 

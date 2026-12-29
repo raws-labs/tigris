@@ -17,7 +17,7 @@ class RuntimeError(ValueError):
 
 
 # The host library interface this package speaks; the bundled manifest records it.
-HOST_ABI = 3
+HOST_ABI = 4
 
 # Events the first trace buffer holds.
 _TRACE_EVENTS = 1 << 14
@@ -96,6 +96,7 @@ def _library():
         "state_bytes": (ct.c_uint32, [ct.c_void_p]),
         "save_state": (ct.c_char_p, [ct.c_void_p, ct.c_void_p, ct.c_uint32]),
         "restore_state": (ct.c_char_p, [ct.c_void_p, ct.c_void_p, ct.c_uint32]),
+        "skip_kernels": (None, [ct.c_void_p, ct.c_int]),
         "trace_buffer": (None, [ct.c_void_p, ct.c_void_p, ct.c_uint32]),
         "trace_count": (ct.c_uint32, [ct.c_void_p]),
     }
@@ -294,6 +295,18 @@ class Session:
                     item[name] = None if value < 0 else value
                 events.append(item)
             return outputs, events, self.counters
+
+    def traffic(self) -> dict[str, int]:
+        """The counters of a run on zeros. A plan without control flow moves its tensors
+        without computing them. Every variable a stateful plan keeps starts anew."""
+        with self._lock:
+            self._lib.tigris_host_skip_kernels(self._handle, 1)
+            try:
+                self.run({info["name"]: np.zeros(info["shape"], dtype=info["dtype"]) for info in self.inputs})
+            finally:
+                self._lib.tigris_host_skip_kernels(self._handle, 0)
+                self._check(self._lib.tigris_host_reset_state(self._handle))
+            return self.counters
 
     @property
     def counters(self) -> dict[str, int]:

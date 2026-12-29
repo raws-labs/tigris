@@ -5,7 +5,10 @@ overlap), and solves for the tile dimensions. A chain is a run of consecutive
 stages whose intermediate tensors stay in fast memory as tiles.
 """
 
+from bisect import bisect_right
+from collections.abc import Mapping
 from dataclasses import replace
+from functools import cached_property
 import math
 from enum import Enum
 
@@ -151,7 +154,8 @@ def _fits_into_padding(op: OpNode, axis: int) -> bool:
     """Whether a window can cover padding alone along ``axis``, 0 the height
     and 1 the width. A tile of such output positions reads no input."""
     pads = op.attrs.get("pads") or []
-    return len(pads) > axis and max(pads[axis], pads[len(pads) // 2 + axis]) >= _window(op, axis)[0]
+    most = max(pads[axis], pads[len(pads) // 2 + axis]) if len(pads) > axis else 0
+    return most > 0 and most >= _window(op, axis)[0]
 
 
 # Receptive field computation
@@ -260,9 +264,25 @@ def _window(
     return dilation * (_per_axis(kernel, axis) - 1) + 1, _per_axis(op.attrs.get("strides"), axis)
 
 
-def _ag_weight_shapes(ag: AnalyzedGraph) -> dict[str, tuple[int, ...]]:
+class _WeightShapes(Mapping):
+    """The shape of each constant weight tensor by name, read when asked for."""
+
+    def __init__(self, weights: Mapping[str, np.ndarray]):
+        self._weights = weights
+
+    def __getitem__(self, name: str) -> tuple[int, ...]:
+        return tuple(self._weights[name].shape)
+
+    def __iter__(self):
+        return iter(self._weights)
+
+    def __len__(self) -> int:
+        return len(self._weights)
+
+
+def _ag_weight_shapes(ag: AnalyzedGraph) -> Mapping[str, tuple[int, ...]]:
     """Constant weight tensor shapes keyed by name, for kernel_shape inference."""
-    return {name: tuple(arr.shape) for name, arr in ag.weight_data.items()}
+    return _WeightShapes(ag.weight_data)
 
 
 # Tile solver
@@ -1315,11 +1335,11 @@ def _solve_convtranspose_2d(
             ],
         )
 
-    def input_tile(th: int, tw: int) -> tuple[int, int]:
+    def input_tile(th, tw):
         # A ConvTranspose input tile inverts to a smaller fixed-halo rectangle.
         return (
-            min((th + eff_kh + stride_h - 1) // stride_h + 2, full_in_h),
-            min((tw + eff_kw + stride_w - 1) // stride_w + 2, full_in_w),
+            np.minimum((th + eff_kh + stride_h - 1) // stride_h + 2, full_in_h),
+            np.minimum((tw + eff_kw + stride_w - 1) // stride_w + 2, full_in_w),
         )
 
     return _solve_output_tile_2d(
@@ -1347,13 +1367,13 @@ def _solve_output_tile_2d(
     The runtime executes a (tile_height, tile_width) grid over the stage
     OUTPUT and checks each tile with stage_2d_fast_bytes (tigris_executor.c):
     one packed input tile per stage input plus every op's packed output tile,
-    all resident at once. ``input_tile`` maps an output tile to the input
+    all resident at once. ``input_tile`` maps output tiles, as arrays, to the input
     rectangle the spatial op reads, as the runtime computes it. Sizing the
     tile any other way, for example by a proportional share of the stage peak
     over the input extent, emits tiles the runtime rejects.
     """
 
-    def working_set(th: int, tw: int) -> int:
+    def working_set(th, tw):
         in_tile_h, in_tile_w = input_tile(th, tw)
         total = 0
         for info in in_infos:
@@ -1379,26 +1399,23 @@ def _solve_output_tile_2d(
                 cur_h, cur_w = th, tw
         return total
 
-    if working_set(1, 1) > budget:
+    # The working set of every tile, by height and width.
+    sizes = working_set(np.arange(1, out_h + 1)[:, None], np.arange(1, out_w + 1)[None, :])
+    if sizes[0, 0] > budget:
         return TilePlan(
             tileable=False,
-            min_tile_bytes=working_set(1, 1),
+            min_tile_bytes=int(sizes[0, 0]),
             warnings=[
                 f"Stage {stage.stage_id} minimum 2D {what} still exceeds "
                 f"budget ({budget:,} bytes)"
             ],
         )
 
-    # Maximize tile area (fewest tiles). working_set is monotonic
-    # non-decreasing in both th and tw, so per th the largest feasible tw is a
-    # binary search, and once th overflows at tw == 1 no larger th fits.
-    best_th, best_tw, best_area = 1, 1, 1
-    for th in range(1, out_h + 1):
-        if working_set(th, 1) > budget:
-            break
-        tw_for_th = _largest_fitting(lambda n: working_set(th, n) <= budget, out_w, 1)
-        if th * tw_for_th > best_area:
-            best_area, best_th, best_tw = th * tw_for_th, th, tw_for_th
+    # Maximize tile area (fewest tiles), the lowest such tile. A working set never
+    # shrinks as a tile grows, so the widths that fit a height are the first ones.
+    widths = (sizes <= budget).sum(axis=1)
+    row = int((widths * np.arange(1, out_h + 1)).argmax())
+    best_th, best_tw = row + 1, int(widths[row])
 
     return TilePlan(
         tileable=True,
@@ -1409,7 +1426,7 @@ def _solve_output_tile_2d(
         halo=receptive_field - 1,
         receptive_field=receptive_field,
         original_height=out_h,
-        tiled_peak_bytes=working_set(best_th, best_tw),
+        tiled_peak_bytes=int(sizes[row, best_tw - 1]),
         overhead_bytes=0,
         warnings=[],
         band_axis=1,
@@ -1439,16 +1456,16 @@ def _solve_forward_2d(
     full_in_h = int(in_infos[0].shape[2])
     full_in_w = int(in_infos[0].shape[3])
     if spatial is None:
-        def input_tile(th: int, tw: int) -> tuple[int, int]:
-            return min(th, full_in_h), min(tw, full_in_w)
+        def input_tile(th, tw):
+            return np.minimum(th, full_in_h), np.minimum(tw, full_in_w)
     else:
         eff_kh, stride_h = _window(spatial, 0, weight_shapes)
         eff_kw, stride_w = _window(spatial, 1, weight_shapes)
 
-        def input_tile(th: int, tw: int) -> tuple[int, int]:
+        def input_tile(th, tw):
             return (
-                min((th - 1) * stride_h + eff_kh, full_in_h),
-                min((tw - 1) * stride_w + eff_kw, full_in_w),
+                np.minimum((th - 1) * stride_h + eff_kh, full_in_h),
+                np.minimum((tw - 1) * stride_w + eff_kw, full_in_w),
             )
 
     return _solve_output_tile_2d(
@@ -2223,10 +2240,16 @@ class ChainTiles:
         last_op = ag.ops[chain_stages[-1].op_indices[-1]]
         self.output_height = int(ag.tensors[last_op.outputs[0]].shape[2])
 
+    @cached_property
+    def _bytes(self) -> list[int]:
+        """The fast memory of a tile by its output rows, from one."""
+        more = np.arange(self.output_height)[:, None] * self._more
+        return align_up(self._first + more).sum(axis=1).tolist()
+
     def fast_bytes(self, rows: int) -> int:
         """The fast memory a tile of `rows` output rows needs."""
-        return int(align_up(self._first + (rows - 1) * self._more).sum())
+        return self._bytes[rows - 1]
 
     def largest(self, budget: int) -> int:
         """The most output rows a tile fits in `budget` bytes; 0 when one row does not fit."""
-        return _largest_fitting(lambda rows: self.fast_bytes(rows) <= budget, self.output_height, 0)
+        return bisect_right(self._bytes, budget)

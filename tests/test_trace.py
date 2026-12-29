@@ -136,7 +136,7 @@ def test_trace_refuses_a_plan_compile_refuses_for_slow_overflow(conv_relu_chain_
     result = CliRunner().invoke(cli, ["analyze", model, "-m", "16K", "-m", "64K"])
     assert result.exit_code == 0, result.output
     assert "slow traffic" in result.output
-    monkeypatch.setattr(tigris.cli.trace, "_run", never)
+    monkeypatch.setattr(tigris.cli.trace, "_session", never)
     result = CliRunner().invoke(cli, ["analyze", model, "-m", "16K", "-m", "1K", "--trace"])
     assert result.exit_code == 1, result.output
     assert "no plan to trace" in result.output
@@ -227,7 +227,7 @@ def test_analyze_does_not_run_an_input_dependent_loop_on_zeros(monkeypatch):
     def never(*args, **kwargs):
         raise AssertionError("the plan ran")
 
-    monkeypatch.setattr(tigris.cli.trace, "_run", never)
+    monkeypatch.setattr(tigris.cli.trace, "_session", never)
     model = str(OPS / "float_while_two_variables.tflite")
     reason = "the number of While iterations depends on the input values"
     result = CliRunner().invoke(cli, ["analyze", model, "-m", "64K"])
