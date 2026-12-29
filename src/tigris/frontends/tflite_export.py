@@ -465,9 +465,9 @@ def _fold_pads(model: tw.Model, within: range | None = None) -> tuple[tw.Model, 
         for index in op.inputs:
             readers.setdefault(index, []).append(k)
     folded, changed = set(), {}
-    for k, op in enumerate(sg.operators):
-        if _kind(model, op) != "PAD" or len(op.inputs) != 2 or op.outputs[0] in sg.outputs \
-                or (within is not None and k not in within):
+    for k in within or range(len(sg.operators)):
+        op = sg.operators[k]
+        if _kind(model, op) != "PAD" or len(op.inputs) != 2 or op.outputs[0] in sg.outputs:
             continue
         users = readers.get(op.outputs[0], [])
         if len(users) != 1:

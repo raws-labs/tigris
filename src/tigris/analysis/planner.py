@@ -9,9 +9,10 @@ as missed, so there is always a plan to report on, and a unit that holds more sl
 memory than the slow budget counts its excess.
 """
 
+from copy import copy
 from dataclasses import dataclass, field, replace
-from functools import cache
-from itertools import accumulate
+from functools import cache, partial
+from itertools import accumulate, repeat
 import math
 from typing import NamedTuple
 
@@ -106,11 +107,17 @@ class Planner:
         self.whole = cache(self._whole)
         self.streams = cache(self._streams)
         self.held = cache(self._held)
+        self.held_from = cache(self._held_from)
         self.chains = cache(self._chains)
         self.tiles = cache(self._tiles)
         self.work = cache(self._work)
         self.row_work = cache(self._row_work)
         self.chain_cost = cache(self._chain_cost)
+        self.chain_units = cache(self._chain_units)
+        self.tiled = cache(self._tiled)
+        self.whole_blocks = cache(lambda first: [self.block(unit.stages) for _, unit in self.whole(first)])
+        self.chain_blocks = cache(lambda first: [self.block(stages) for stages in self.chains(first)])
+        self.block = cache(self._block)
         self.weights = cache(self._weights)
         self.reserves = cache(self._reserves)
         self.subgraphs = [Planner(sub, total, slow, chains=chains, body=True) for sub in ag.subgraphs]
@@ -134,8 +141,7 @@ class Planner:
     def _held(self, first: int, last: int) -> int:
         """Slow bytes held while the span runs as one unit: every tensor alive in it that
         something outside it writes or reads."""
-        birth, death, size = self.spans
-        total = int(size[(birth <= last) & (death >= first) & ((birth < first) | (death > last))].sum())
+        total = self.held_from(first)[last - first]
         if first in self.control:       # writes every result there, read later or not
             total += sum(align_up(self.size[name]) for name in self.ag.ops[first].outputs
                          if self.death.get(name) == first)
@@ -144,6 +150,18 @@ class Planner:
             total += sum(align_up(self.size[name]) for name in self.ag.model_inputs
                          if name in self.birth and name not in read)
         return total
+
+    def _held_from(self, first: int) -> list[int]:
+        """By the last operator of a span from `first`, the bytes of the tensors alive in the
+        span and outside it."""
+        birth, death, size = self.spans
+        count = len(self.ops) - first
+        inside = (birth >= first) & (death > birth) & (birth < len(self.ops))
+        # A tensor written in the span counts until the span holds its last read.
+        change = np.bincount(birth[inside] - first, size[inside], count + 1)[:count]
+        change -= np.bincount(np.minimum(death[inside] - first, count), size[inside], count + 1)[:count]
+        entering = int(size[(birth < first) & (death >= first)].sum())
+        return (entering + np.cumsum(change).astype(np.int64)).tolist()
 
     def _whole(self, first: int) -> list[tuple[int, _Unit]]:
         """The stages from `first` that some budget runs whole, by the fast bytes they need."""
@@ -391,32 +409,31 @@ class Planner:
                 table[i] = held + (size if i == by[0] else 0), min(low, by[0]), max(high, by[-1])
         return table
 
-    def _block(self, span: _Span) -> int | None:
-        """The bytes of a stage's decompressed weights; None when another stage reads one too."""
-        table = self.weights()[span[0]:span[1] + 1]
-        if min(low for _, low, _ in table) < span[0] or max(high for _, _, high in table) > span[1]:
-            return None
-        return align_up(sum(held for held, _, _ in table))
-
-    def _blocks(self, stages: tuple[_Span, ...]) -> int | None:
-        blocks = [self._block(span) for span in stages]
-        return None if None in blocks else sum(blocks)
+    def _block(self, stages: tuple[_Span, ...]) -> float:
+        """The bytes of the decompressed weights of a unit's stages; no size when a stage
+        reads one that another reads too."""
+        total = 0
+        for first, last in stages:
+            table = self.weights()[first:last + 1]
+            if min(low for _, low, _ in table) < first or max(high for _, _, high in table) > last:
+                return math.inf
+            total += align_up(sum(held for held, _, _ in table))
+        return total
 
     def _reserves(self) -> set[int]:
         """The sizes the decompressed weights of a unit can take in a plan."""
-        alone = [self._block((i, i)) or 0 for i in self.ops]
-        least = max(alone, default=0)
+        least = max((size for i in self.ops if (size := self.block(((i, i),))) < math.inf), default=0)
         sizes = {least}
         for first in self.ops:
-            sizes.update(self._blocks(unit.stages) or 0 for peak, unit in self.whole(first)
+            sizes.update(self.block(unit.stages) for peak, unit in self.whole(first)
                          if peak <= self.total - least)
             if self.with_chains:
-                sizes.update(self._blocks(stages) or 0 for stages in self.chains(first))
+                sizes.update(map(self.block, self.chains(first)))
         for sub in self.subgraphs:
             needed = sub.reserves()
             sizes |= needed
             least = max(least, min(needed))
-        return {size for size in sizes if size >= least}
+        return {size for size in sizes if least <= size < math.inf}
 
     # The shortest path
 
@@ -440,7 +457,7 @@ class Planner:
         """The edges that start at `first`; those that stream the model input, where it is
         to be streamed and any does."""
         if first == 0 and self.ag.stream_input and not self.body:
-            streaming = [unit for unit in self._edges(first, budget, reserve, banded=True)
+            streaming = [(unit, exact) for unit, exact in self._edges(first, budget, reserve, banded=True)
                          if self._streams_input(unit, budget)]
             if streaming:
                 return streaming
@@ -448,32 +465,43 @@ class Planner:
 
     def _edges(self, first: int, budget: int, reserve: int | None, *, banded: bool = False):
         """The edges that start at `first`, without the stages that run whole if `banded`;
-        with `reserve`, those whose weights fit in it."""
-        def fits_reserve(stages):
-            return reserve is None or ((size := self._blocks(stages)) is not None and size <= reserve)
-
-        whole = [] if banded else [
-            unit for peak, unit in self.whole(first)
-            if peak <= budget and (fits_reserve(unit.stages) or unit.end == first)]
-        yield from whole
-        if not whole:
-            yield (self._tiled(first, self._below_whole(first, budget), whole_rows=True) if banded
-                   else self._tiled(first, budget))
-        # A chain does no less than a stage that runs whole, unless a stride skips rows.
-        covered = {unit.end: unit.slow_bytes for unit in whole}
-        for stages in self.chains(first) if self.with_chains else ():
+        with `reserve`, those whose weights fit in it. Each is a unit and None, or a unit that
+        costs and holds no more than any unit of the function beside it returns."""
+        whole = {}      # the slow bytes of the stages that run whole, by their last operator
+        if not banded:
+            for (peak, unit), block in zip(self.whole(first), self.whole_blocks(first) if reserve is not None
+                                           else repeat(0)):
+                if peak <= budget and (reserve is None or block <= reserve or unit.end == first):
+                    whole[unit.end] = unit.slow_bytes
+                    yield unit, None
+        chains = self.chains(first) if self.with_chains else ()
+        for stages, block in zip(chains, self.chain_blocks(first) if reserve is not None else repeat(0)):
+            if reserve is not None and block > reserve or not (rows := self.tiles(stages).largest(budget)):
+                continue
             end = stages[-1][1]
             slow = (self.held(first, end) - self._saved([self.stage(*span) for span in stages], budget)
                     if self.slow else 0)
-            if (covered.get(end, slow + 1) <= slow and not self._skips_rows(first, end)
-                    or not fits_reserve(stages)):
-                continue
-            rows = self.tiles(stages).largest(budget)
-            if not rows:
-                continue
-            # Shorter tiles only help where a stride skips rows: those between two tiles stay uncomputed.
-            for rows in range(rows, 0, -1 if self._skips_rows(first, end) else -rows):
-                yield _Unit(end, stages, self.chain_cost(stages, rows), slow, chain_rows=rows)
+            # A chain does no less than a stage that runs whole, unless a stride skips rows.
+            if whole.get(end, slow + 1) > slow or self._skips_rows(first, end):
+                # Tiles read, compute and call no less than one of the whole height.
+                height = self.tiles(stages).output_height
+                yield (_Unit(end, stages, self.chain_cost(stages, height) + (-(-height // rows) - 1) * _CALL,
+                             slow), partial(self.chain_units, stages, rows, slow))
+        if banded:
+            yield self.tiled(first, self._below_whole(first, budget), whole_rows=True), None
+        elif not whole:
+            stage = self.stage(first, first)
+            sizes = [self.size[name] for name in (*stage.input_tensors, *stage.output_tensors)]
+            slow = max(self.held(first, first) - sum(map(align_up, sizes)), 0) if self.slow else 0
+            yield (_Unit(first, ((first, first),), self.kernel[first] * _CALL + sum(sizes) * _BYTE, slow),
+                   lambda: (self.tiled(first, budget),))
+
+    def _chain_units(self, stages: tuple[_Span, ...], rows: int, slow: int) -> list[_Unit]:
+        """A chain in tiles of up to `rows` output rows, at each height worth trying."""
+        # Shorter tiles only help where a stride skips rows: those between two tiles stay uncomputed.
+        first, end = stages[0][0], stages[-1][1]
+        return [_Unit(end, stages, self.chain_cost(stages, each), slow, chain_rows=each)
+                for each in range(rows, 0, -1 if self._skips_rows(first, end) else -rows)]
 
     def solve(self, budget: int, reserve: int | None = None) -> Solution:
         """The shortest path with `budget` fast bytes for activations and, with compressed
@@ -484,16 +512,23 @@ class Planner:
         choice: list[_Unit | None] = [None] * count
         for first in reversed(self.ops):
             value = None
-            for unit in self._units(first, budget, reserve):
-                if first in self.control:
-                    op = self.ag.ops[first]
-                    unit = unit._replace(slow_bytes=unit.slow_bytes + max(
-                        subgraphs[op.attrs[key]].slow_peak for key in CONTROL_FLOW[op.op_type]))
+            op = self.ag.ops[first]
+            inner = max((subgraphs[op.attrs[key]].slow_peak for key in CONTROL_FLOW.get(op.op_type, ())),
+                        default=0)
+            for unit, exact in self._units(first, budget, reserve):
                 missed, over, cost, units = best[unit.end + 1]
-                candidate = (missed + unit.missed, max(over, unit.slow_bytes - self.slow if self.slow else 0),
-                             cost + unit.cost, units + 1)
-                if value is None or candidate < value:
-                    value, choice[first] = candidate, unit
+
+                def after(unit):
+                    held = unit.slow_bytes + inner - self.slow if self.slow else 0
+                    return missed + unit.missed, max(over, held), cost + unit.cost, units + 1
+
+                candidate = after(unit)
+                if value is not None and candidate >= value:
+                    continue
+                for each in exact() if exact else (unit,):
+                    candidate = after(each) if exact else candidate
+                    if value is None or candidate < value:
+                        value, choice[first] = candidate, each._replace(slow_bytes=each.slow_bytes + inner)
             best[first] = value
         path, first = [], 0
         while first < count:
@@ -504,9 +539,9 @@ class Planner:
                          cost + sum(sub.value[2] for sub in subgraphs),
                          units + sum(sub.value[3] for sub in subgraphs)), path, subgraphs)
 
-    def apply(self, solution: Solution, budget: int) -> None:
-        """Write a solution's stages, tiles and chains to the graph."""
-        ag = self.ag
+    def apply(self, solution: Solution, budget: int, ag: AnalyzedGraph | None = None) -> None:
+        """Write a solution's stages, tiles and chains to the graph, or to `ag`, a copy of it."""
+        ag = ag or self.ag
         ag.budget = replace(ag.budget, fast=budget)
         ag.stages, ag.unchained = [], []
         for unit in solution.units:
@@ -518,7 +553,7 @@ class Planner:
                     peak = cost.overwritten_peak()
                 stage = _build_stage(ag, len(ag.stages), first, last, self.death, budget, peak)
                 # A refusal names its stage, which has its number only now.
-                stage.tile_plan = solve_tile_plan(ag, stage, budget) if unit.missed else unit.tile_plan
+                stage.tile_plan = solve_tile_plan(ag, stage, budget) if unit.missed else copy(unit.tile_plan)
                 if unit.chain_rows:
                     stage.chain_id, stage.chain_len = head, len(unit.stages)
                 ag.stages.append(stage)
@@ -530,13 +565,12 @@ class Planner:
                 ag.stages[head].line_buffered = any(kernel > stride for kernel, stride in (
                     _get_stage_spatial_params(ag, stage, self.weight_shapes) for stage in ag.stages[head:]))
         if self.with_chains:
-            self._report_unchained(budget)
-        for sub, plan in zip(self.subgraphs, solution.subgraphs):
-            sub.apply(plan, budget)
+            self._report_unchained(ag, budget)
+        for sub, plan, graph in zip(self.subgraphs, solution.subgraphs, ag.subgraphs):
+            sub.apply(plan, budget, graph)
 
-    def _report_unchained(self, budget: int) -> None:
+    def _report_unchained(self, ag: AnalyzedGraph, budget: int) -> None:
         """Name the neighboring stages that only a larger fast budget would chain."""
-        ag = self.ag
         for a, b in zip(ag.stages, ag.stages[1:]):
             if a.chain_len or b.chain_len:
                 continue

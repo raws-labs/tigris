@@ -11,7 +11,7 @@ from tigris.analysis.memory import TENSOR_ALIGN
 from tigris.analysis.planner import _WORK, Planner
 from tigris.cli import cli
 from tigris.inspection import inspect_file
-from tigris.pipeline import SharedRam, load, plan
+from tigris.pipeline import Plans, load, plan
 from tigris.utils import fmt_bytes
 
 _TFLITE = Path(__file__).parent / "fixtures" / "tflite"
@@ -119,12 +119,12 @@ def test_a_flash_budget_can_ask_for_more_ram(conv_relu_chain_path, tmp_path):
 ])
 def test_the_chosen_split_costs_at_most_a_percent_more_than_the_best(model, share, overwrite):
     """The cost is what a plan adds to the model's own work: recomputed rows and traffic."""
-    ram = SharedRam(load(str(model), overwrite_inputs=overwrite))
+    ram = Plans(load(str(model), overwrite_inputs=overwrite))
     total = int(ram.peak * share) // TENSOR_ALIGN * TENSOR_ALIGN
-    solved = [ram._solve(fast, total - fast) for fast in range(256, total + 1, 256)]
-    best = min(solution.value for solution, _ in filter(None, solved) if not solution.value[1])
-    graph = ram.plan(total)
-    chosen, _ = ram._solve(graph.budget.fast, graph.budget.slow)
+    solved = [ram._fitting(fast, total - fast, None) for fast in range(256, total + 1, 256)]
+    best = min(solution.value for solution, _ in filter(None, solved))
+    graph = ram.shared(total)
+    chosen, _ = ram._fitting(graph.budget.fast, graph.budget.slow, None)
     assert chosen.value[:2] == (0, 0)
     own = sum(ram.planner.row_work(i) * ram.ag.tensors[op.outputs[0]].shape[2]
               for i, op in enumerate(ram.ag.ops) if ram.planner.spatial[i])
@@ -144,7 +144,7 @@ def test_a_planner_given_another_slow_budget_plans_as_a_new_one(model):
 
 
 def test_lz4_is_reported_only_where_a_split_fits():
-    ram = SharedRam(load(str(_VWW)), 64 * 1024, compress="lz4")
-    assert ram.plan(64 * 1024, fallback=False) is None
+    plans = Plans(load(str(_VWW)), 64 * 1024)
+    assert plans.shared(64 * 1024, compress="lz4", fallback=False) is None
     for size, reported in (("64K", False), ("128K", True)):
         assert (_report(_VWW, "-m", size)["flash"]["estimates"]["lz4_plan_bytes"] is not None) == reported

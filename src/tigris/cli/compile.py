@@ -6,7 +6,7 @@ from pathlib import Path
 import click
 
 from tigris.cli import (
-    _int8_io_option, _memory_sizes, _parse_input_shape, _planned, _stream_input_option, cli, text, write_file)
+    _int8_io_option, _memory_sizes, _parse_input_shape, _planned, _plans, _stream_input_option, cli, text, write_file)
 from tigris.cli.export import overwrite_option
 from tigris.pipeline import parse_size
 from tigris.utils import fmt_bytes
@@ -72,9 +72,9 @@ def compile(model: str, mem: tuple[str, ...], output: str | None, flash: str | N
             int8_io: bool, allow_input_overwrite: bool, stream_input: bool):
     """Compile a model into an execution plan."""
     compress_arg = compress if compress != "none" else None
-    ag = _planned(model, mem, compress=compress_arg, input_shapes=input_shape,
-                  int8_io=int8_io, overwrite_inputs=allow_input_overwrite,
-                  stream_input=stream_input)
+    ag = _planned(_plans(model, mem, input_shapes=input_shape, int8_io=int8_io,
+                         overwrite_inputs=allow_input_overwrite, stream_input=stream_input),
+                  mem, compress_arg)
     budget = parse_size(mem[0])
 
     ag.budget = replace(ag.budget, flash=parse_size(flash) if flash else 0)

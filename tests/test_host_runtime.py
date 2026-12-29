@@ -289,14 +289,14 @@ def test_compile_refuses_a_plan_the_runtime_loader_refuses(tmp_path, monkeypatch
     source = tmp_path / "contract.onnx"
     onnx.save(model, source)
 
-    plan_graph = pipeline.plan
+    plan_graph = pipeline.Plans.plan
 
     def planned(*args, **kwargs):
         graph = plan_graph(*args, **kwargs)
         next(op for op in graph.ops if op.op_type == "Softmax").inputs = ["w"]
         return graph
 
-    monkeypatch.setattr(pipeline, "plan", planned)
+    monkeypatch.setattr(pipeline.Plans, "plan", planned)
     monkeypatch.setattr(writer, "_contract_violations", lambda *args: [])
     monkeypatch.setattr(validation, "operand_count_reasons", lambda *args: [])
     plan = tmp_path / "contract.tgrs"
@@ -305,6 +305,23 @@ def test_compile_refuses_a_plan_the_runtime_loader_refuses(tmp_path, monkeypatch
     assert result.output.endswith("Error: no plan written: the runtime loader refuses the plan: "
                                   "operator contract is not executable\n")
     assert not plan.exists()
+
+
+@pytest.mark.parametrize("model, mem", [("vww_96_int8.tflite", "32K+8M"), ("ops/float_while.tflite", "64K+8M")],
+                         ids=["bands", "while"])
+def test_traffic_counts_what_a_full_run_moves(model, mem, tmp_path):
+    """A loop still computes: its values decide how often it runs."""
+    path = tmp_path / "plan.tgrs"
+    source = Path(__file__).parent / "fixtures" / "tflite" / model
+    result = CliRunner().invoke(cli, ["compile", str(source), "-m", mem, "-o", str(path)])
+    assert result.exit_code == 0, result.output
+    with Session(path) as session:
+        inputs = {info["name"]: np.zeros(info["shape"], info["dtype"]) for info in session.inputs}
+        outputs = session.run(inputs)
+        full = session.counters
+        assert session.traffic() == full and full["load_bytes"] + full["copy_bytes"]
+        for name, value in session.run(inputs).items():
+            np.testing.assert_array_equal(value, outputs[name])
 
 
 def test_a_plan_beyond_the_default_build_limits_loads_and_states_its_needs(tmp_path, loop_past_512_tensors_path):

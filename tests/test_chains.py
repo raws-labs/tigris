@@ -14,7 +14,7 @@ from tigris.analysis.partition_spatial import (
     _ops_read_the_running_band,
     _stage_2d_eligible,
 )
-from tigris.analysis.planner import Planner
+from tigris.analysis.planner import _CALL, Planner
 from tigris.analysis.validation import plan_gate
 from tigris.emitters.binary.defs import TILE_BAND_KIND_HW, TILE_BAND_KIND_STRIPE
 from tigris.emitters.binary.reader import read_binary_plan
@@ -1328,3 +1328,16 @@ def test_a_leaky_relu_shares_the_band_only_it_reads(tmp_path, options, bands):
     middle = heights[1][0]
     assert _chain_fast_bytes(ag, ag.stages, heights, weight_shapes) == (
         heights[0][0] + bands * middle + 1) * row
+
+
+@pytest.mark.parametrize("strided", [False, True])
+def test_no_tile_height_costs_less_than_the_bound_a_chain_is_judged_by(tmp_path, strided):
+    """The planner works out a chain's cost only where the bound can still win."""
+    planner = Planner(load(_branch_model(tmp_path / "branch.onnx", strided=strided)), 120 * 1024)
+    chains = [stages for first in planner.ops for stages in planner.chains(first)]
+    assert chains
+    for stages in chains:
+        height = planner.tiles(stages).output_height
+        for rows in range(1, height + 1):
+            bound = planner.chain_cost(stages, height) + (-(-height // rows) - 1) * _CALL
+            assert planner.chain_cost(stages, rows) >= bound

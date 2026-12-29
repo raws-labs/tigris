@@ -1,5 +1,7 @@
 """The execution trace: what the runtime did when it ran a plan, event by event."""
 
+from contextlib import contextmanager
+
 from tigris.cli import text
 from tigris.runtime import check_trace, trace_units
 from tigris.utils import fmt_bytes
@@ -127,13 +129,11 @@ def _plan_bytes(ag) -> bytes | None:
         return None
 
 
-def _run(data: bytes, input_files: tuple[str, ...], traced: bool):
-    """Run a plan once on the host runtime with zeros or the given inputs.
-    Returns the events (empty unless traced), counters, memory and run facts."""
+@contextmanager
+def _session(data: bytes):
+    """A host session of a plan in memory."""
     import tempfile
     from pathlib import Path
-
-    import numpy as np
 
     from tigris.runtime import Session
 
@@ -141,22 +141,25 @@ def _run(data: bytes, input_files: tuple[str, ...], traced: bool):
         path = Path(directory) / "plan.tgrs"
         path.write_bytes(data)
         with Session(path) as session:
-            if input_files:
-                from tigris.cli.run import read_inputs
-                inputs = read_inputs(session.inputs, input_files)
-                described = "given input"
-            else:
-                inputs = {info["name"]: np.zeros(info["shape"], dtype=info["dtype"])
-                          for info in session.inputs}
-                described = "zero input"
-            if traced:
-                _, events, counters = session.trace(inputs)
-            else:
-                session.run(inputs)
-                events, counters = [], session.counters
-            info = {"version": session.runtime_version, "input": described,
-                    "align": counters.pop("tensor_align")}
-            return events, counters, session.memory, info
+            yield session
+
+
+def _trace(data: bytes, input_files: tuple[str, ...]):
+    """Run a plan once on the host runtime with zeros or the given inputs.
+    Returns the events, counters, memory and run facts."""
+    import numpy as np
+
+    with _session(data) as session:
+        if input_files:
+            from tigris.cli.run import read_inputs
+            inputs = read_inputs(session.inputs, input_files)
+        else:
+            inputs = {info["name"]: np.zeros(info["shape"], dtype=info["dtype"])
+                      for info in session.inputs}
+        _, events, counters = session.trace(inputs)
+        info = {"version": session.runtime_version, "input": "given input" if input_files else "zero input",
+                "align": counters.pop("tensor_align")}
+        return events, counters, session.memory, info
 
 
 def traffic(ag) -> dict[str, int] | str | None:
@@ -177,7 +180,8 @@ def traffic(ag) -> dict[str, int] | str | None:
     except HostError:
         return "no host runtime in this install"
     try:
-        _, counters, _, _ = _run(data, (), traced=False)
+        with _session(data) as session:
+            counters = session.traffic()
     except (HostError, OSError, ValueError) as exc:
         return str(exc)
     return {"written": counters["spill_bytes"], "read": counters["load_bytes"]}
@@ -203,7 +207,7 @@ def trace_model(model: str, ag, input_files: tuple[str, ...], verbose: bool) -> 
         raise click.UsageError(f"--trace needs --input here: {_ZERO_INPUT_LOOP}")
     plan = read_binary_plan(data, decompress_weights=False)
     try:
-        events, counters, memory, info = _run(data, input_files, traced=True)
+        events, counters, memory, info = _trace(data, input_files)
     except (HostError, OSError, ValueError) as exc:
         raise click.ClickException(f"cannot trace: {exc}") from exc
     render(Path(model).name, plan, events, counters, memory, info, verbose)

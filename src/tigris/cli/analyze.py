@@ -1,6 +1,5 @@
 """``tigris analyze``: does a model fit a budget, and if not, why."""
 
-import copy
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -10,7 +9,7 @@ import click
 from tigris import TILE_AXIS_HW
 from tigris.analysis.memory import TENSOR_ALIGN, align_up
 from tigris.cli import (
-    _int8_io_option, _memory_sizes, _parse_input_shape, _planned, _stream_input_option, cli, text)
+    _int8_io_option, _memory_sizes, _parse_input_shape, _planned, _plans, _stream_input_option, cli, text)
 from tigris.cli.export import cpu_option, macs_option, overwrite_option, refuse_options
 from tigris.graph.subgraphs import all_graphs
 from tigris.frontends.pt2 import EXECUTORCH_CPU
@@ -120,12 +119,10 @@ def _report(ag, findings, budget: int, source: str, tflm_arena: int | None, smal
     }
 
 
-def smallest_fit(model: str, fitting_budget: int, slow: int, flash: int, peak: int, input_shape,
-                 int8_io: bool, overwrite_inputs: bool = False,
-                 stream_input: bool = False) -> tuple[dict | None, object]:
-    """The smallest fast budget at which compile writes a plan with the slow
-    budget `slow` (0: unbounded) and the flash budget `flash` (0: none), as
-    the report's smallest_fit. Candidates are the multiples of TENSOR_ALIGN
+def smallest_fit(plans, fitting_budget: int, slow: int, flash: int, peak: int) -> tuple[dict | None, object]:
+    """The smallest fast budget at which compile writes one of `plans` with the
+    slow budget `slow` and the flash budget `flash` (0: none), as the report's
+    smallest_fit. Candidates are the multiples of TENSOR_ALIGN
     up to one compiled and found to fit: `fitting_budget`, a budget known to
     fit, rounded down to a multiple, or else `peak`, the largest unscheduled
     peak of any graph, aligned up. Bisection compiles both ends it reports
@@ -135,20 +132,13 @@ def smallest_fit(model: str, fitting_budget: int, slow: int, flash: int, peak: i
     not compile at any budget the search tries. Second, the graph planned at
     the budget found, or at the candidate the reason is about; None when
     planning refused it or the budget found is `fitting_budget` itself."""
-    from tigris import pipeline
     from tigris.analysis.validation import plan_gate
-
-    # Planning changes the graph it is given, so each candidate plans a copy.
-    loaded = pipeline.load(model, input_shape, int8_io=int8_io, overwrite_inputs=overwrite_inputs,
-                           stream_input=stream_input)
 
     def refusal(multiple: int):
         """What stops compile writing a plan at this candidate (None: it
         writes), and the graph planned there (None: planning refused it)."""
-        candidate = multiple * TENSOR_ALIGN
-        mem = (str(candidate), str(slow)) if slow else (str(candidate),)
         try:
-            graph = pipeline.plan(copy.deepcopy(loaded), mem)
+            graph = plans.pools(multiple * TENSOR_ALIGN, slow)
         except ValueError:
             return "memory", None
         graph.budget = replace(graph.budget, flash=flash)
@@ -156,7 +146,7 @@ def smallest_fit(model: str, fitting_budget: int, slow: int, flash: int, peak: i
         step = None if refused is None else refused.step
         return ("memory" if step == "gate" else step), graph
 
-    found = {"budget_bytes": None, "below_bytes": None, "slow_budget_bytes": slow or None,
+    found = {"budget_bytes": None, "below_bytes": None, "slow_budget_bytes": slow,
              "reason": None}
     top, graph = fitting_budget // TENSOR_ALIGN, None
     if top and top * TENSOR_ALIGN != fitting_budget:
@@ -184,30 +174,25 @@ def smallest_fit(model: str, fitting_budget: int, slow: int, flash: int, peak: i
     return found, graph
 
 
-def smallest_shared(model: str, flash: int, input_shape, int8_io: bool, overwrite_inputs: bool,
-                    stream_input: bool) -> tuple[dict | None, object]:
+def smallest_shared(plans, flash: int) -> tuple[dict | None, object]:
     """As smallest_fit, for one RAM that holds both arenas: the smallest total found at
     which compile writes a plan. Only a flash budget can refuse the smallest plan and
     take a larger one, of fewer stages; bisection finds it."""
-    from tigris import pipeline
     from tigris.analysis.validation import plan_gate
 
-    ram = pipeline.SharedRam(pipeline.load(model, input_shape, int8_io=int8_io,
-                                           overwrite_inputs=overwrite_inputs, stream_input=stream_input))
-
     def refusal(total: int):
-        graph = ram.plan(total)
+        graph = plans.shared(total)
         graph.budget = replace(graph.budget, flash=flash)
         refused = _refusal(graph, plan_gate(graph))
         step = None if refused is None else refused.step
         return ("memory" if step == "gate" else step), graph
 
     found = {"budget_bytes": None, "below_bytes": None, "slow_budget_bytes": None, "reason": None}
-    least = ram.smallest()
-    low = high = align_up(sum(least)) if least else ram.peak
+    least = plans.smallest()
+    low = high = align_up(sum(least)) if least else plans.peak
     step, graph = refusal(high)
-    if step == "flash" and high < ram.peak:
-        high = ram.peak
+    if step == "flash" and high < plans.peak:
+        high = plans.peak
         step, graph = refusal(high)
         while step is None and high - low > TENSOR_ALIGN:
             middle = (low + high) // 2 // TENSOR_ALIGN * TENSOR_ALIGN
@@ -277,21 +262,13 @@ def _refusal(ag, gate, measured: bytes = b""):
     return None
 
 
-def _lz4_compiles(model: str, mem: tuple[str, ...], input_shape, int8_io: bool,
-                  overwrite_inputs: bool, stream_input: bool) -> bool:
+def _lz4_compiles(plans, mem: tuple[str, ...]) -> bool:
     """Whether compile -c lz4 writes a plan at these budgets: the fast arena
     also holds each stage's decompressed weights, which can leave too little."""
-    from tigris import pipeline
     from tigris.analysis.validation import plan_gate
 
     try:
-        graph = pipeline.load(model, input_shape, int8_io=int8_io, overwrite_inputs=overwrite_inputs,
-                              stream_input=stream_input)
-        if len(mem) == 1:
-            total = parse_size(mem[0])
-            graph = pipeline.SharedRam(graph, total, compress="lz4").plan(total, fallback=False)
-        else:
-            graph = pipeline.plan(graph, mem, compress="lz4")
+        graph = plans.plan(mem, compress="lz4", fallback=False)
     except ValueError:
         return False
     return graph is not None and plan_gate(graph).passes
@@ -589,9 +566,11 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
     flash_budget = parse_size(flash) if flash else 0
     budget = mem_pools[0] if mem_pools else 0
     slow_budget = mem_pools[1] if len(mem_pools) > 1 else 0
-    ag = _planned(model, mem, input_shapes=input_shape, report_bindings=not as_json,
-                  int8_io=int8_io, overwrite_inputs=allow_input_overwrite,
-                  stream_input=stream_input)
+    # One RAM is searched up to the unscheduled peak.
+    plans = _plans(model, mem[:1] if slow_budget else (), input_shapes=input_shape, report_bindings=not as_json,
+                   int8_io=int8_io, overwrite_inputs=allow_input_overwrite,
+                   stream_input=stream_input)
+    ag = _planned(plans, mem)
     ag.budget = replace(ag.budget, flash=flash_budget)
     if trace:
         from tigris.cli.trace import trace_model
@@ -611,11 +590,9 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
     if not supported:
         smallest, judged = None, None
     elif slow_budget:
-        smallest, judged = smallest_fit(model, budget if writes else 0, slow_budget, flash_budget,
-                                        peak, input_shape, int8_io, allow_input_overwrite, stream_input)
+        smallest, judged = smallest_fit(plans, budget if writes else 0, slow_budget, flash_budget, peak)
     else:
-        smallest, judged = smallest_shared(model, flash_budget, input_shape, int8_io,
-                                           allow_input_overwrite, stream_input)
+        smallest, judged = smallest_shared(plans, flash_budget)
     if budget <= 0:
         writes = smallest is not None and smallest["budget_bytes"] is not None
         if judged is not None:
@@ -630,9 +607,7 @@ def analyze(model: str, mem: tuple[str, ...], flash: str | None, verbose: bool,
         findings.verdict = "needs_work"
     plan_mem = mem or ((str(ag.budget.shared),) if ag.budget.shared else ())
     if findings.lz4_plan_size_bytes and not (
-            supported and not findings.blocking_stages
-            and _lz4_compiles(model, plan_mem, input_shape, int8_io, allow_input_overwrite,
-                              stream_input)):
+            supported and not findings.blocking_stages and _lz4_compiles(plans, plan_mem)):
         findings.lz4_plan_size_bytes = 0
     from tigris.cli.trace import traffic as measure_traffic
     traffic = measure_traffic(ag) if supported and not unwritable else None
