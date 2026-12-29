@@ -18,9 +18,10 @@ def _lower_recurrent(ag: AnalyzedGraph) -> AnalyzedGraph:
 
     Both read the sequence [steps, batch, features] (layout 0, time major) or
     [batch, steps, features] (layout 1) and constant weights, and start from a
-    constant initial state. ONNX's direction axis is a Reshape on each result
-    the model reads. A layer this cannot state keeps its ONNX form, and
-    ``recurrent_error`` says why for the operator check to report.
+    constant or a computed initial state. ONNX's direction axis is a Reshape on
+    each computed state and on each result the model reads. A layer this cannot
+    state keeps its ONNX form, and ``recurrent_error`` says why for the operator
+    check to report.
     """
     uses = _Uses(ag)
     lowered: list[OpNode] = []
@@ -112,13 +113,18 @@ def _refusal(ag: AnalyzedGraph, op: OpNode) -> str:
         lengths = ag.weight_data.get(_operand(op, 4))
         if lengths is None or lengths.shape != (batch,) or np.any(lengths != steps):
             return f"{kind} sequence_lens must be absent or a constant full length"
-    for position, role in ((5, "initial_h"), (6, "initial_c"))[:gates - 2]:
-        if _operand(op, position):
-            initial = ag.weight_data.get(_operand(op, position))
-            if initial is None:
-                return f"{kind} {role} must be absent or constant"
-            if initial.dtype != np.float32 or initial.size != batch * hidden:
-                return f"{kind} {role} shape does not agree with its sequence"
+    states = [(role, _operand(op, position))
+              for position, role in ((5, "initial_h"), (6, "initial_c"))[:gates - 2]]
+    if len({name in ag.tensors and name not in ag.weight_data for _, name in states}) > 1:
+        return "LSTM initial_h and initial_c must both be computed or both be constant"
+    for role, name in states:
+        if not name:
+            continue
+        initial = ag.weight_data.get(name, ag.tensors.get(name))
+        if initial is None or int(np.prod(initial.shape)) != batch * hidden:
+            return f"{kind} {role} shape does not agree with its sequence"
+        if initial.dtype != (np.float32 if name in ag.weight_data else _FLOAT32):
+            return f"{kind} {role} must be float32"
     if kind == "LSTM" and _operand(op, 7):
         # A constant all-zero P adds nothing to any gate.
         peepholes = ag.weight_data.get(_operand(op, 7))
@@ -158,14 +164,28 @@ def _to_results(op: OpNode, pairs: list[tuple[str, str, str]]) -> list[OpNode]:
                    outputs=[result], step=op.step) for role, own, result in pairs if result]
 
 
+def _computed_states(ag: AnalyzedGraph, op: OpNode, roles: tuple[str, ...],
+                     shape: tuple[int, int]) -> tuple[list[str], list[OpNode]]:
+    """The initial states [batch, hidden] the model computes, and the Reshapes
+    that take ONNX's direction axis off them; none when they are constant."""
+    names = [_operand(op, 5 + k) for k in range(len(roles))]
+    if not names[0] or names[0] in ag.weight_data:
+        return [], []
+    states = [_activation(ag, f"{op.name}_initial_{role}", shape) for role in roles]
+    return states, [OpNode(name=f"{op.name}_from_{role}", op_type="Reshape", inputs=[name],
+                           outputs=[state], step=op.step)
+                    for role, name, state in zip(roles, names, states)]
+
+
 def _gru_ops(ag: AnalyzedGraph, op: OpNode, uses: _Uses) -> list[OpNode]:
     """The Gru for a GRU _refusal accepts, and the Reshapes to its ONNX results.
 
     Gru reads the constant weights [3 * hidden, features], recurrent weights
     [3 * hidden, hidden] and biases [6 * hidden] of gates z, r, h, as ONNX
-    orders them, then the initial hidden state [batch, hidden] when it is not
-    zero. It writes the hidden sequence when the model reads it, the final
-    hidden state and its working memory [batch, 2 * hidden].
+    orders them, then the initial hidden state [batch, hidden], a tensor when the
+    model computes it and a constant when it is not zero. It writes the hidden
+    sequence when the model reads it, the final hidden state and its working
+    memory [batch, 2 * hidden].
     """
     x = ag.tensors[op.inputs[0]]
     time_major = int(op.attrs.get("layout", 0)) == 0
@@ -178,6 +198,8 @@ def _gru_ops(ag: AnalyzedGraph, op: OpNode, uses: _Uses) -> list[OpNode]:
               _constant(ag, f"{op.name}_weights", w.reshape(3 * hidden, -1)),
               _constant(ag, f"{op.name}_recurrent", r.reshape(3 * hidden, hidden)),
               _constant(ag, f"{op.name}_bias", bias)]
+    states, reshapes = _computed_states(ag, op, ("hidden",), (batch, hidden))
+    inputs += states
     initial = ag.weight_data.get(_operand(op, 5))
     if initial is not None and np.any(initial != 0):
         inputs.append(_constant(ag, f"{op.name}_initial", initial.reshape(batch, hidden)))
@@ -192,7 +214,7 @@ def _gru_ops(ag: AnalyzedGraph, op: OpNode, uses: _Uses) -> list[OpNode]:
                  attrs={"time_major": int(time_major),
                         "linear_before_reset": int(op.attrs.get("linear_before_reset", 0))},
                  step=op.step)
-    return [gru, *_to_results(op, [("sequence", outputs[0], sequence), ("state", state, final)])]
+    return [*reshapes, gru, *_to_results(op, [("sequence", outputs[0], sequence), ("state", state, final)])]
 
 
 def _lstm_ops(ag: AnalyzedGraph, op: OpNode, uses: _Uses) -> list[OpNode]:
@@ -201,9 +223,9 @@ def _lstm_ops(ag: AnalyzedGraph, op: OpNode, uses: _Uses) -> list[OpNode]:
     Lstm reads the constant input weights [hidden, features], recurrent weights
     [hidden, hidden] and biases [hidden] of gates i, f, c, o, each bias the sum
     of ONNX's input and recurrent one, then the initial hidden and cell states
-    [batch, hidden] when either is not zero. With the sequence its only input
-    it keeps no state between runs. It writes the hidden sequence and the final
-    hidden and cell states.
+    [batch, hidden], tensors when the model computes them and constants when
+    either is not zero. It keeps no state between runs. It writes the hidden
+    sequence and the final hidden and cell states.
     """
     x = ag.tensors[op.inputs[0]]
     time_major = int(op.attrs.get("layout", 0)) == 0
@@ -217,6 +239,8 @@ def _lstm_ops(ag: AnalyzedGraph, op: OpNode, uses: _Uses) -> list[OpNode]:
     for role, value in (("weights", w), ("recurrent", r), ("bias", bias)):
         inputs += [_constant(ag, f"{op.name}_{role}_{gate}", value[g * hidden:(g + 1) * hidden])
                    for gate, g in zip("ifco", _LSTM_GATES)]
+    states, reshapes = _computed_states(ag, op, ("hidden", "cell"), (batch, hidden))
+    inputs += states
     initial = [ag.weight_data.get(_operand(op, k)) for k in (5, 6)]
     if any(v is not None and np.any(v != 0) for v in initial):
         inputs += [_constant(ag, f"{op.name}_initial_{role}",
@@ -229,4 +253,4 @@ def _lstm_ops(ag: AnalyzedGraph, op: OpNode, uses: _Uses) -> list[OpNode]:
                *(_activation(ag, f"{op.name}_{role}", (batch, hidden)) for role in ("hidden", "cell"))]
     lstm = OpNode(name=op.name, op_type="Lstm", inputs=inputs, outputs=outputs,
                   attrs={"time_major": int(time_major), "cell_clip": 0.0}, step=op.step)
-    return [lstm, *_to_results(op, list(zip(("sequence", "hidden", "cell"), outputs, results)))]
+    return [*reshapes, lstm, *_to_results(op, list(zip(("sequence", "hidden", "cell"), outputs, results)))]

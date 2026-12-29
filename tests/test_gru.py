@@ -129,11 +129,38 @@ def test_explicit_default_activations_and_full_lengths_compile(tmp_path):
     assert result.exit_code == 0, result.output
 
 
-def test_a_computed_initial_state_is_refused(tmp_path):
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("budget", [("-m", "64K"), ("-m", "320", "-m", "64K")],
+                         ids=["whole", "bands"])
+def test_a_gru_starts_from_a_state_the_caller_passes(tmp_path, budget):
     model = _gru_model(operands=["x", "W", "R", "B", "", "h0"])
     model.graph.input.append(_input("h0", [1, BATCH, HIDDEN]))
+    result, plan = _compile(tmp_path, model, *budget)
+    assert result.exit_code == 0, result.output
+    reference = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+    rng = np.random.default_rng(18)
+    state = rng.uniform(-1, 1, (1, BATCH, HIDDEN)).astype(np.float32)
+    with Session(plan) as session:
+        for _ in range(2):
+            x = rng.uniform(-2, 2, (STEPS, BATCH, FEATURES)).astype(np.float32)
+            y, following = reference.run(None, {"x": x, "h0": state})
+            actual = session.run({"x": np.moveaxis(x, 1, -1).copy(),
+                                  "h0": np.moveaxis(state, 1, -1).copy()})
+            np.testing.assert_allclose(np.moveaxis(actual["y"], -1, 1), y, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(np.moveaxis(actual["y_h"], -1, 1), following,
+                                       rtol=1e-5, atol=1e-5)
+            state = following
+
+
+@pytest.mark.parametrize("shape,dtype,reason", [
+    ([1, BATCH, HIDDEN + 1], TensorProto.FLOAT, "GRU initial_h shape does not agree with its sequence"),
+    ([1, BATCH, HIDDEN], TensorProto.DOUBLE, "GRU initial_h must be float32"),
+], ids=["shape", "dtype"])
+def test_a_computed_state_that_does_not_fit_is_refused(tmp_path, shape, dtype, reason):
+    model = _gru_model(operands=["x", "W", "R", "B", "", "h0"])
+    model.graph.input.append(_input("h0", shape, dtype))
     result, _ = _compile(tmp_path, model)
-    assert "GRU_0 (GRU: GRU initial_h must be absent or constant)" in " ".join(result.output.split())
+    assert f"GRU_0 (GRU: {reason})" in " ".join(result.output.split())
 
 
 @pytest.mark.usefixtures("require_host_library")
