@@ -665,8 +665,8 @@ _ROUTINGS: dict[str, _Routing] = {
     # sends GlobalAveragePool to s8 always, CMSIS-NN whenever it is tiled.
     **dict.fromkeys(("int8_tiled_global_reduction", "int8_grouped_global_reduction_0",
                      "int8_grouped_global_reduction_1"), _NO_VENDOR),
-    # Row bands: no adapter takes a band of a matrix, so every row band runs on s8.
-    "int8_row_band_matmul": _NO_VENDOR,
+    # Row bands: the FullyConnected adapters take the band's rows.
+    "int8_row_band_matmul": _calls(_FULLY_CONNECTED),
     # Tiled pools run on s8 on both dispatchers, and neither has a MaxPool adapter.
     **dict.fromkeys(("int8_banded_averagepool", "int8_banded_maxpool"), _NO_VENDOR),
     # ESP-NN encodes unit dilation only; CMSIS-NN runs a dilated Conv untiled only.
