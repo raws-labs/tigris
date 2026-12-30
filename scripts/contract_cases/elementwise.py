@@ -614,9 +614,8 @@ def _broadcast_case(*, op_type: str, quantized: bool, other_shape: list[int],
                         mem_budget="16K")
 
 
-def _matrix_constant_case(*, quantized: bool, other_shape: list[int]) -> ContractCase:
+def _matrix_constant_case(*, quantized: bool, shape: list[int], other_shape: list[int]) -> ContractCase:
     """An Add of a constant to a batch of matrices, which a Reshape leaves in the model's own order."""
-    shape = [1, 6, 8, 20]
     rng = np.random.default_rng(31)
     other = rng.uniform(-1.0, 1.0, size=other_shape).astype(np.float32)
     initializers = [numpy_helper.from_array(np.array(shape, dtype=np.int64), "shape")]
@@ -637,7 +636,7 @@ def _matrix_constant_case(*, quantized: bool, other_shape: list[int]) -> Contrac
             helper.make_node("Reshape", ["input", "shape"], ["r"]),
             helper.make_node("Add", ["r", "other"], ["output"]),
         ]
-    label = f"{'int8' if quantized else 'float'}_add_matrix_constant_{'x'.join(map(str, other_shape))}"
+    label = f"{'int8' if quantized else 'float'}_add_matrix_constant_{'x'.join(map(str, shape))}_{'x'.join(map(str, other_shape))}"
     model = _model(
         label, nodes, [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 960])],
         [helper.make_tensor_value_info("output", TensorProto.FLOAT, shape)], initializers, opset=14)

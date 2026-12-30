@@ -383,6 +383,10 @@ def _stage_2d_eligible(
     """
     if _stage_io_ranks(ag, stage) != {4}:
         return False
+    # A tensor in the model's own order has no image width to cut.
+    if any(ag.tensors[name].layout is not Layout.SPATIAL
+           for name in (*stage.input_tensors, *stage.output_tensors)):
+        return False
     spatial_count = sum(
         1
         for op in stage_ops
@@ -1301,8 +1305,8 @@ def _solve_convtranspose_2d(
     be determined, or when no output tile - not even a 1x1 core - fits budget.
     """
     ct = next(op for op in stage_ops if op.op_type == "ConvTranspose")
-    out_h = _find_output_dim_extent(ag, stage, dim=2, ranks={3, 4})
-    out_w = _find_output_dim_extent(ag, stage, dim=3, ranks={4})
+    out_h = _find_output_dim_extent(ag, stage, axis=1, ranks={3, 4})
+    out_w = _find_output_dim_extent(ag, stage, axis=2, ranks={4})
     if out_h <= 0 or out_w <= 0:
         return TilePlan(
             tileable=False,
@@ -1452,8 +1456,8 @@ def _solve_forward_2d(
          if op_category(op) in (TileCategory.CONV, TileCategory.POOL)),
         None,
     )
-    out_h = _find_output_dim_extent(ag, stage, dim=2, ranks={3, 4})
-    out_w = _find_output_dim_extent(ag, stage, dim=3, ranks={4})
+    out_h = _find_output_dim_extent(ag, stage, axis=1, ranks={3, 4})
+    out_w = _find_output_dim_extent(ag, stage, axis=2, ranks={4})
     in_infos = _stage_rank4_input_infos(ag, stage)
     full_in_h = int(in_infos[0].shape[2])
     full_in_w = int(in_infos[0].shape[3])
@@ -1652,8 +1656,8 @@ def solve_tile_plan(ag: AnalyzedGraph, stage: Stage, budget: int, *,
     rf_h, _ = compute_receptive_field(stage_ops, weight_shapes)
     halo = rf_h - 1
 
-    # Serialized axis 1 of NHWC/NLC is the height or length, source NCHW/NCL dim 2.
-    input_h = _find_source_dim_extent(ag, stage, dim=2, ranks={3, 4})
+    # Stored axis 1 is the height or length.
+    input_h = _find_source_dim_extent(ag, stage, axis=1, ranks={3, 4})
     output_h = _band_output_extent(ag, stage, stage_ops)
     if input_h <= 0 or output_h <= 0:
         return TilePlan(
@@ -1698,7 +1702,7 @@ def solve_tile_plan(ag: AnalyzedGraph, stage: Stage, budget: int, *,
     if (
         not whole_rows
         and _stage_2d_eligible(ag, stage, stage_ops)
-        and _find_source_dim_extent(ag, stage, dim=3, ranks={4}) > 0
+        and _find_source_dim_extent(ag, stage, axis=2, ranks={4}) > 0
     ):
         plan_2d = _solve_forward_2d(ag, stage, stage_ops, budget, rf_h, weight_shapes)
         if plan_2d.tileable:
@@ -1821,19 +1825,20 @@ def _stage_candidates(ag: AnalyzedGraph, stage: Stage, outputs: bool = False) ->
 
 
 def _find_source_dim_extent(
-    ag: AnalyzedGraph, stage: Stage, dim: int, ranks: set[int]
+    ag: AnalyzedGraph, stage: Stage, axis: int, ranks: set[int]
 ) -> int:
-    """A stage's input extent at source-shape ``dim`` among tensors of ``ranks``."""
+    """A stage's input extent along the stored ``axis`` among tensors of ``ranks``."""
     # A one-row operand is broadcast over every band (a per-channel gate), so
     # it does not say how far the band runs while another input does.
     one_row = False
     for name in _stage_candidates(ag, stage):
         info = ag.tensors.get(name)
         if info and len(info.shape) in ranks:
-            if int(info.shape[dim]) == 1:
+            extent = int(serialized_shape(info.shape, info.layout)[axis])
+            if extent == 1:
                 one_row = True
                 continue
-            return int(info.shape[dim])
+            return extent
     if one_row:
         return 1
 
@@ -1841,15 +1846,15 @@ def _find_source_dim_extent(
 
 
 def _find_output_dim_extent(
-    ag: AnalyzedGraph, stage: Stage, dim: int, ranks: set[int]
+    ag: AnalyzedGraph, stage: Stage, axis: int, ranks: set[int]
 ) -> int:
-    """A stage's OUTPUT extent at source-shape ``dim`` among tensors of ``ranks``,
+    """A stage's OUTPUT extent along the stored ``axis`` among tensors of ``ranks``,
     so ConvTranspose tiling grids over the expanded output extent rather than
     the pre-upsample input."""
     for name in _stage_candidates(ag, stage, outputs=True):
         info = ag.tensors.get(name)
         if info and len(info.shape) in ranks:
-            return int(info.shape[dim])
+            return int(serialized_shape(info.shape, info.layout)[axis])
 
     return 0
 
@@ -1861,7 +1866,7 @@ def _band_output_extent(ag: AnalyzedGraph, stage: Stage, stage_ops: list[OpNode]
     spatial = next((op for op in stage_ops
                     if op_category(op) in (TileCategory.CONV, TileCategory.POOL)), None)
     if spatial is None:
-        return _find_output_dim_extent(ag, stage, dim=2, ranks={3, 4})
+        return _find_output_dim_extent(ag, stage, axis=1, ranks={3, 4})
     shape = ag.tensors[spatial.outputs[0]].shape
     return int(shape[2]) if len(shape) in (3, 4) else 0
 
@@ -2154,8 +2159,8 @@ def _forward_2d_bytes_read(
     tile reads."""
     in_infos = _stage_rank4_input_infos(ag, stage)
     in_h, in_w = int(in_infos[0].shape[2]), int(in_infos[0].shape[3])
-    out_h = _find_output_dim_extent(ag, stage, dim=2, ranks={3, 4})
-    out_w = _find_output_dim_extent(ag, stage, dim=3, ranks={4})
+    out_h = _find_output_dim_extent(ag, stage, axis=1, ranks={3, 4})
+    out_w = _find_output_dim_extent(ag, stage, axis=2, ranks={4})
     rows = sum(high - low for low, high in _tile_spans(
         stage_ops, out_h, plan.tile_height, in_h, weight_shapes))
     columns = sum(high - low for low, high in _tile_spans(

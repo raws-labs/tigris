@@ -1955,8 +1955,9 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
     cases.append(reduction._reduce_all_case(2, True, tiled=True, leading=True))
     cases.extend(movement._leading_index_case(kind, q)
                  for q in (False, True) for kind in ("GatherND", "EmbeddingLookup"))
-    cases.extend(elementwise._matrix_constant_case(quantized=q, other_shape=shape)
-                 for q in (False, True) for shape in ([1, 6, 1, 1], [1, 1, 8, 20]))
+    cases.extend(elementwise._matrix_constant_case(quantized=q, shape=shape, other_shape=other)
+                 for q in (False, True) for shape, other in (
+                     ([1, 6, 8, 20], [1, 6, 1, 1]), ([1, 6, 8, 20], [1, 1, 8, 20]), ([1, 48, 1, 20], [1, 1, 1, 20])))
     tight_cases = [
         models._svdf_case(), models._lstm_case(), *_gru_cases(), *_onnx_lstm_cases(),
         movement._channel_split_case(quantized=True),

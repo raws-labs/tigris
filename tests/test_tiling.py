@@ -631,6 +631,18 @@ def test_a_constant_that_varies_in_a_batch_takes_the_leading_band(shape, constan
     assert plan.tileable and plan.band_kind == getattr(defs, f"TILE_BAND_KIND_{kind}")
 
 
+@pytest.mark.parametrize("shape", [(1, 30, 1, 104), (1, 30, 104)])
+def test_a_stripe_counts_the_stored_rows_of_a_matrix_ordered_tensor(shape):
+    from tigris.analysis.partition_spatial import solve_tile_plan
+    from tigris.graph.ir import Layout
+
+    tensors = {n: TensorInfo(n, shape, dtype=1, layout=Layout.LINEAR) for n in ("x", "y", "z")}
+    graph = AnalyzedGraph(tensors=tensors, ops=[OpNode("op", "Add", ["x", "y"], ["z"])])
+    plan = solve_tile_plan(graph, Stage(0, [0], ["x", "y"], ["z"], peak_bytes=37440), 12800)
+    assert plan.tileable and plan.original_height == 30 and plan.num_tiles == 3
+    assert plan.tiled_peak_bytes == 3 * 10 * 416
+
+
 def test_row_band_operators_are_the_contract_row_mode():
     from tigris.analysis.partition_spatial import _ROW_TILING_OPS
     from tigris.operator_contract import OPERATOR_CONTRACT
