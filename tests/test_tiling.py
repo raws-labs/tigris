@@ -612,6 +612,25 @@ def test_row_band_takes_only_a_constant_every_row_reads_alike(kind, constant, ro
     assert _stage_is_row_tiled(graph, Stage(0, [0], ["x"], ["y"]), [op]) is row_band
 
 
+@pytest.mark.parametrize("shape,constant,kind", [
+    ((1, 30, 3, 104), (1, 1, 1, 104), "ROWS"), ((1, 30, 3, 104), (), "ROWS"),
+    ((1, 30, 3, 104), (1, 30, 1, 1), "LEADING"), ((1, 30, 3, 104), (3, 104), "LEADING"),
+    ((1, 64, 104), (64, 1), "LEADING"), ((4, 16, 104), (4, 1, 1), "LEADING")])
+def test_a_constant_that_varies_in_a_batch_takes_the_leading_band(shape, constant, kind):
+    from tigris.analysis.partition_spatial import solve_tile_plan
+    from tigris.emitters.binary import defs
+    from tigris.graph.ir import Layout
+
+    tensors = {n: TensorInfo(n, shape, dtype=1, layout=Layout.LINEAR) for n in ("x", "y")}
+    tensors["k"] = TensorInfo("k", constant, dtype=1, is_constant=True)
+    op = OpNode("op", "Add", ["x", "k"], ["y"])
+    graph = AnalyzedGraph(tensors=tensors, ops=[op],
+                          weight_data={"k": np.ones(constant, dtype=np.float32)})
+    stage = Stage(0, [0], ["x"], ["y"], peak_bytes=1 << 20)
+    plan = solve_tile_plan(graph, stage, 32768)
+    assert plan.tileable and plan.band_kind == getattr(defs, f"TILE_BAND_KIND_{kind}")
+
+
 def test_row_band_operators_are_the_contract_row_mode():
     from tigris.analysis.partition_spatial import _ROW_TILING_OPS
     from tigris.operator_contract import OPERATOR_CONTRACT

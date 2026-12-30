@@ -16,7 +16,7 @@ import numpy as np
 
 from tigris.graph.subgraphs import CONTROL_FLOW
 from tigris.analysis.lifetime import RESHAPE_OPS, _same_stored_bytes
-from tigris.analysis.broadcast import BINARY_OPS, is_constant, stored_operands
+from tigris.analysis.broadcast import BINARY_OPS, is_constant, padded, stored_operands
 from tigris import TILE_AXIS_HEIGHT_OR_LENGTH, TILE_AXIS_HW, TILE_AXIS_NONE
 from tigris.emitters.binary.defs import (
     TILE_BAND_KIND_BY_INPUT,
@@ -670,21 +670,26 @@ def _independent_band(ag: AnalyzedGraph, op: OpNode, row_tiled: bool = True,
                       leading: int = 0) -> bool:
     """The selected stored band axis survives the operation unchanged."""
     if op.op_type in BINARY_OPS:
-        if leading < 3 or len(op.outputs) != 1 or not op.attrs.get("broadcast_untileable", False):
+        if leading < 3 or len(op.outputs) != 1:
             return False
         target = ag.tensors[op.outputs[0]]
+        # Matrix rows meet a constant that varies along them only here; a stripe reads it whole.
+        if not op.attrs.get("broadcast_untileable", False) and (
+                target.layout is not Layout.LINEAR or _constant_repeats_every_row(ag, op)):
+            return False
         shape = serialized_shape(target.shape, target.layout)
         axis = leading - 3
         if not 2 <= len(shape) <= 5 or axis >= len(shape) or shape[axis] <= 1:
             return False
         for name in op.inputs:
             info = ag.tensors[name]
-            other = serialized_shape(info.shape, info.layout)
-            if info.dtype == 6 or len(other) > len(shape):
+            if info.dtype == 6 or len(info.shape) > len(shape):
                 return False
-            if not info.is_constant and len(other) != len(shape):
+            if not info.is_constant and len(info.shape) != len(shape):
                 return False
-            other = (1,) * (len(shape) - len(other)) + tuple(other)
+            # A constant is stored in the output's axis order.
+            other = serialized_shape(padded(info.shape, len(shape)),
+                                     target.layout if info.is_constant else info.layout)
             if any(a not in (1, b) for a, b in zip(other, shape)):
                 return False
         return True
@@ -870,20 +875,17 @@ def _leading_band_axis(ag: AnalyzedGraph, op: OpNode, mode: int) -> int:
 
 
 def _constant_repeats_every_row(ag: AnalyzedGraph, op: OpNode) -> bool:
-    """Whether a rank-2 binary operator's constant operands read alike in every row.
+    """Whether a binary operator's constant operands read alike in every row.
 
     A row band hands a constant to the kernel whole and unshifted, so one that
-    varies along the rows meets the wrong rows. At rank 2 the runtime prefers
-    the row band to the leading band, which offsets the constant, so such an
-    operator has to leave the row band. Mirrors constant_repeats_every_row in
-    the runtime.
+    varies along the rows or the batch meets the wrong rows. Such an operator
+    leaves the row band for the leading band, which offsets the constant.
     """
-    output = ag.tensors.get(op.outputs[0]) if op.outputs else None
-    if (op.op_type not in BINARY_OPS or output is None or len(output.shape) != 2
-            or not any(name and is_constant(ag, name) for name in op.inputs)):
+    if op.op_type not in BINARY_OPS or not any(name and is_constant(ag, name) for name in op.inputs):
         return True
     operands = stored_operands(ag, op)
-    return operands is not None and all(not constant or stored[0] == 1 for _, constant, stored, _ in operands)
+    return operands is not None and all(
+        not constant or all(extent == 1 for extent in stored[:-1]) for _, constant, stored, _ in operands)
 
 
 def _stage_is_row_tiled(
