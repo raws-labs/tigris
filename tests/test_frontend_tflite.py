@@ -110,38 +110,61 @@ def test_reference_model_matches_tflite_micro(name, budget, tiled, tmp_path):
     assert bool(tiled_stages) == tiled
 
 
-def _quantize_model(scale: float, zero_point: int, count: int) -> bytes:
-    """float32 [1, count] through one QUANTIZE to an int8 model output."""
+def _unary_model(kind: str, count: int, output: tuple, source: "tuple | None" = None) -> bytes:
+    """[1, count] through one operator to an int8 model output. `output` and
+    `source` are (scale, zero point); without `source` the input is float32."""
     from tigris.frontends import tflite_writer as tw
 
-    tensors = [tw.Tensor([1, count], 0, 0, b"x"),
-               tw.Tensor([1, count], 9, 0, b"y", tw.Quantization([scale], [zero_point]))]
-    code = BUILTIN_OPERATORS.index("QUANTIZE")
+    def tensor(name, quantization):
+        if quantization is None:
+            return tw.Tensor([1, count], 0, 0, name)
+        scale, zero_point = quantization
+        return tw.Tensor([1, count], 9, 0, name, tw.Quantization([scale], [zero_point]))
+
+    tensors = [tensor(b"x", source), tensor(b"y", output)]
+    code = BUILTIN_OPERATORS.index(kind)
     graph = tw.Subgraph(tensors, [0], [1], [tw.Operator(0, [0], [1])], b"main")
     return tw.write(tw.Model(3, [tw.OperatorCode(code, 1, None, code)], [graph], [None], b"test"))
 
 
-@pytest.mark.usefixtures("require_host_library")
-def test_quantize_rounds_ties_away_from_zero_as_tflite_micro(tmp_path):
-    """Exact ties of both signs, their neighbors and values beyond the clamp
-    quantize as TFLite Micro does, ties away from zero."""
+def _run_tflite_micro(model: Path, values: np.ndarray) -> np.ndarray:
     try:
         from tflite_micro.python.tflite_micro import runtime
     except ImportError:
         if os.environ.get("CI"):
             pytest.fail("tflite-micro is not installed")
         pytest.skip("tflite-micro is not installed")
+    interpreter = runtime.Interpreter.from_bytes(model.read_bytes(), arena_size=1 << 16)
+    interpreter.set_input(values, 0)
+    interpreter.invoke()
+    return interpreter.get_output(0).copy()
+
+
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("scales", [(0.1, 0.4), (0.1, 0.33), (0.3, 0.2), (0.1, 0.05)])
+def test_relu_rescales_as_tflite_micro(scales, tmp_path):
+    """Every int8 code. Where the output scale is more than twice the input's,
+    TFLite rounds twice."""
+    model = tmp_path / "relu.tflite"
+    model.write_bytes(_unary_model("RELU", 256, (scales[1], -128), (scales[0], -3)))
+    codes = np.arange(-128, 128).astype(np.int8)[None]
+    expected = _run_tflite_micro(model, codes)
+    _assert_matches_tflite_micro(model, {"input_0": codes[None], "output_0": expected[None]},
+                                 "16K", tmp_path)
+
+
+@pytest.mark.usefixtures("require_host_library")
+def test_quantize_rounds_ties_away_from_zero_as_tflite_micro(tmp_path):
+    """Exact ties of both signs, their neighbors and values beyond the clamp
+    quantize as TFLite Micro does, ties away from zero."""
     scale, zero_point = 2.0 ** -4, -3
     ties = (np.arange(-140, 140, dtype=np.float32) + np.float32(0.5)) * np.float32(scale)
     values = np.concatenate([ties, np.nextafter(ties, np.float32(-np.inf)),
                              np.nextafter(ties, np.float32(np.inf)),
                              np.float32([0.0, -0.0, 1e6, -1e6])]).astype(np.float32)
     model = tmp_path / "quantize.tflite"
-    model.write_bytes(_quantize_model(scale, zero_point, values.size))
-    interpreter = runtime.Interpreter.from_bytes(model.read_bytes(), arena_size=1 << 16)
-    interpreter.set_input(values[None], 0)
-    interpreter.invoke()
-    expected = interpreter.get_output(0).copy()
+    model.write_bytes(_unary_model("QUANTIZE", values.size, (scale, zero_point)))
+    expected = _run_tflite_micro(model, values[None])
     ratio = (values / np.float32(scale)).astype(np.float64)
     away = np.sign(ratio) * np.floor(np.abs(ratio) + 0.5)
     assert np.array_equal(expected[0], np.clip(away + zero_point, -128, 127).astype(np.int8))
