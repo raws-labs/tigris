@@ -150,8 +150,10 @@ def test_generated_harness_is_valid_c99(
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("backend", ["reference", "cmsis-nn", "esp-nn"])
-def test_generated_core_is_valid_c99(qdq_conv_path, tmp_path, backend):
+@pytest.mark.parametrize("backend, defines", [
+    ("reference", []), ("cmsis-nn", []), ("cmsis-nn", ["-DTIGRIS_CODEGEN_EXTERNAL_SLOW_ARENA"]),
+    ("esp-nn", [])])
+def test_generated_core_is_valid_c99(qdq_conv_path, tmp_path, backend, defines):
     source_path = tmp_path / "generated-core.c"
     header_path = tmp_path / "generated_core.h"
     plan = read_binary_plan(emit_binary_bytes(plan_model(qdq_conv_path, (4096,))))
@@ -162,7 +164,7 @@ def test_generated_core_is_valid_c99(qdq_conv_path, tmp_path, backend):
 
     command = [
         _CC, "-std=c99", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
-        f"-I{_RUNTIME_INCLUDE}", f"-I{tmp_path}", str(source_path),
+        f"-I{_RUNTIME_INCLUDE}", f"-I{tmp_path}", str(source_path), *defines,
     ]
     if backend == "cmsis-nn":
         command.append("-DTIGRIS_HAS_CMSIS_NN")
@@ -520,6 +522,167 @@ def test_generated_code_runs_on_the_host(
                         r"fast used (\d+) before, (\d+) after, peak (\d+); inputs kept", short.stdout)
     assert refused, short.stdout
     assert len(set(refused.groups())) == 1, short.stdout
+
+
+_CMSIS_STAND_IN = r"""
+#include "tigris_kernels_cmsis_nn.h"
+#include "tigris_kernels_s8.h"
+#include <stdlib.h>
+
+/* The adapter's calls on the reference kernels, which say whether slow memory was lent.
+ * A convolution needs scratch, and any slow memory holds it. The reservation takes no
+ * bytes here, but as in the adapter it belongs to one memory manager until deinit. */
+static tigris_mem_t *owner;
+static uint32_t borrow(const tigris_plan_t *plan, uint16_t op) { (void)plan; (void)op; return 0u; }
+static int prepare(const tigris_plan_t *plan, tigris_mem_t *mem, uint32_t slow)
+{
+    if (owner)
+        return owner == mem ? 0 : -1;
+    if (tigris_cmsis_nn_scratch_required(plan) && !slow)
+        owner = mem;
+    return 0;
+}
+uint32_t tigris_cmsis_nn_scratch_required(const tigris_plan_t *plan)
+{
+    for (uint16_t i = 0; i < plan->header->num_ops; i++)
+        if (plan->ops[i].op_type == TIGRIS_OP_CONV)
+            return 16u;
+    return 0u;
+}
+int tigris_cmsis_nn_deinit(tigris_mem_t *mem)
+{
+    if (owner != mem)
+        return -1;
+    owner = NULL;
+    return 0;
+}
+uint32_t tigris_cmsis_nn_fast_arena_required(const tigris_plan_t *plan) { (void)plan; return 0u; }
+uint32_t tigris_cmsis_nn_fast_arena_required_with_slow(const tigris_plan_t *plan, uint32_t slow)
+{ (void)plan; (void)slow; return 0u; }
+int tigris_cmsis_nn_prepare(const tigris_plan_t *plan, tigris_mem_t *mem)
+{
+    if (prepare(plan, mem, 0u) != 0)
+        return -1;
+    mem->borrow = NULL;
+    return 0;
+}
+int tigris_cmsis_nn_prepare_with_slow(const tigris_plan_t *plan, tigris_mem_t *mem)
+{
+    if (prepare(plan, mem, mem->slow_size) != 0)
+        return -1;
+    mem->borrow = borrow;
+    return 0;
+}
+int tigris_dispatch_kernel_cmsis_nn(const tigris_plan_t *plan, const tigris_op_t *op,
+                                    uint16_t index, tigris_mem_t *mem, void *ctx)
+{
+    if (tigris_cmsis_nn_scratch_required(plan) && (mem->borrow != NULL) != LENDS)
+        exit(9);
+    return tigris_dispatch_kernel_s8(plan, op, index, mem, ctx);
+}
+"""
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_core_lends_slow_memory_to_cmsis_kernels_in_every_run(
+    sanitized_runtime, qdq_conv_path, tmp_path, external
+):
+    """Kernels may borrow slow memory in the first run and after each reset, unless the
+    core is built for a slow arena in external memory."""
+    data = emit_binary_bytes(plan_model(qdq_conv_path, (4096,)))
+    (tmp_path / "model.tgrs").write_bytes(data)
+    plan = read_binary_plan(data)
+    (tmp_path / "generated_core.h").write_text(generate_core_header(plan))
+    core, driver, adapter = (tmp_path / name for name in ("core.c", "driver.c", "adapter.c"))
+    core.write_text(("#define TIGRIS_CODEGEN_EXTERNAL_SLOW_ARENA\n" if external else "")
+                    + "#define TIGRIS_HAS_CMSIS_NN\n"
+                    + generate_c(plan, "cmsis-nn", output_format="core", core_header="generated_core.h"))
+    driver.write_text(_CORE_DRIVER)
+    adapter.write_text(f"#define TIGRIS_HAS_CMSIS_NN\n#define LENDS {int(not external)}\n" + _CMSIS_STAND_IN)
+    binary = _sanitized_binary(sanitized_runtime, [core, driver, adapter], tmp_path, tmp_path / "core")
+    result = subprocess.run([str(binary), str(tmp_path / "model.tgrs"), "0"], text=True,
+                            capture_output=True, check=False)
+    assert result.returncode == 0, (result.returncode, result.stdout + result.stderr)
+    assert "core: 3 identical runs" in result.stdout
+
+
+_TWO_CORES_DRIVER = r"""
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "one.h"
+#include "two.h"
+
+#define CORE(core, CORE_) \
+    static _Alignas(32) uint8_t core##_bytes[1 << 16], core##_fast[CORE_##_CORE_FAST_ARENA_BYTES], \
+        core##_slow[CORE_##_CORE_SLOW_ARENA_BYTES + 64u], core##_work[CORE_##_EXECUTOR_WORKSPACE_BYTES]; \
+    static void *core##_tensors[CORE_##_TENSOR_CAPACITY]; \
+    static tigris_plan_t core##_plan; \
+    static tigris_mem_t core##_mem; \
+    static int core##_start(const char *path, uint32_t spare) \
+    { \
+        FILE *f = fopen(path, "rb"); \
+        uint32_t slow = CORE_##_CORE_SLOW_ARENA_BYTES + spare; \
+        size_t len = f ? fread(core##_bytes, 1, sizeof core##_bytes, f) : 0u; \
+        if (f) fclose(f); \
+        if (core##_load_plan(core##_bytes, (uint32_t)len, &core##_plan) != TIGRIS_OK) exit(2); \
+        return (int)core##_init(&core##_plan, &core##_mem, core##_tensors, CORE_##_TENSOR_CAPACITY, \
+                                core##_fast, sizeof core##_fast, slow ? core##_slow : NULL, slow, NULL, NULL); \
+    } \
+    static void core##_round(void) \
+    { \
+        tigris_exec_stats_t stats; \
+        if (core##_run_with_workspace_buffer(&core##_plan, &core##_mem, &stats, core##_work, \
+                                             sizeof core##_work) != TIGRIS_EXEC_OK) exit(3); \
+        if (core##_reset(&core##_plan, &core##_mem, NULL, NULL) != TIGRIS_OK) exit(4); \
+    }
+CORE(one, ONE)
+CORE(two, TWO)
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    int one = one_start(argv[1], (uint32_t)atoi(argv[3])), two = two_start(argv[2], 0u);
+    for (int round = 0; round < 3; round++) {
+        if (one == TIGRIS_OK) one_round();
+        if (two == TIGRIS_OK) two_round();
+    }
+    printf("%s\n", two == TIGRIS_OK ? "both ran" : two == TIGRIS_ERR_MEM ? "two refused" : "error");
+    return one;
+}
+"""
+
+
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("one, two, spare_slow", [
+    ("relu", "conv_bias", 0), ("conv_bias", "relu", 0), ("conv_bias", "conv_bias", 0),
+    ("conv_bias", "conv_bias", 64)])
+def test_two_cmsis_cores_run_in_turn_unless_both_reserve_scratch(
+    sanitized_runtime, tmp_path, one, two, spare_slow, external
+):
+    """The adapter holds one reservation. A core that takes none, because its plan needs no
+    scratch or finds it in slow memory, runs and resets beside the core that holds it."""
+    both = "relu" in (one, two) or (spare_slow > 0 and not external)
+    sources = [tmp_path / "driver.c", tmp_path / "adapter.c"]
+    sources[0].write_text(_TWO_CORES_DRIVER)
+    sources[1].write_text(f"#define TIGRIS_HAS_CMSIS_NN\n#define LENDS {int(not external)}\n" + _CMSIS_STAND_IN)
+    for name, model in (("one", one), ("two", two)):
+        path = Path(__file__).parent / "fixtures" / "tflite" / "ops" / f"{model}.tflite"
+        data = emit_binary_bytes(plan_model(path, (1 << 16,)))
+        (tmp_path / f"{name}.tgrs").write_bytes(data)
+        plan = read_binary_plan(data)
+        (tmp_path / f"{name}.h").write_text(generate_core_header(plan, name))
+        sources.append(tmp_path / f"{name}.c")
+        sources[-1].write_text(
+            (f"#define {name.upper()}_EXTERNAL_SLOW_ARENA\n" if external else "")
+            + "#define TIGRIS_HAS_CMSIS_NN\n"
+            + generate_c(plan, "cmsis-nn", output_format="core", core_header=f"{name}.h", core_name=name))
+    binary = _sanitized_binary(sanitized_runtime, sources, tmp_path, tmp_path / "cores")
+    result = subprocess.run(
+        [str(binary), str(tmp_path / "one.tgrs"), str(tmp_path / "two.tgrs"), str(spare_slow)],
+        text=True, capture_output=True, check=False)
+    assert result.returncode == 0, (result.returncode, result.stdout + result.stderr)
+    assert result.stdout == ("both ran\n" if both else "two refused\n")
 
 
 _TILE_FACTS_DUMP = r"""

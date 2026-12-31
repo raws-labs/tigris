@@ -234,9 +234,8 @@ def test_core_codegen_is_embeddable_and_backend_specific(
     assert "tigris_codegen_reset" in source
     assert dispatch in source
     if backend == "cmsis-nn":
-        assert "tigris_cmsis_nn_fast_arena_required(plan)" in source
+        assert "tigris_cmsis_nn_fast_arena_required_with_slow(plan, mem->slow_size)" in source
         assert "fast_arena_size < cmsis_fast_required" in source
-        assert "tigris_cmsis_nn_prepare" in source
         assert "tigris_cmsis_nn_deinit(mem)" in source
         assert source.index("tigris_cmsis_nn_deinit(mem)") < source.index(
             "= tigris_mem_init("
