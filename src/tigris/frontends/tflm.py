@@ -51,7 +51,8 @@ def _tflm_scratch(kind: str, tensors: list, inputs: list, outputs: list) -> list
     return [*accumulators, 4 * len(shape), 4 * math.prod(axis)]
 
 
-def tflm_arena(tensors: list, operators: list, inputs, outputs) -> int | None:
+def tflm_arena(tensors: list, operators: list, inputs, outputs,
+               limit: float = math.inf) -> int | None:
     """TFLite Micro's arena head for one subgraph on its reference kernels:
     `tensors` holds each tensor's (storage type, shape, placed), placed False
     for a constant or a variable, and `operators` each operator's (kind,
@@ -60,15 +61,23 @@ def tflm_arena(tensors: list, operators: list, inputs, outputs) -> int | None:
     (inputs from the start) to the last that reads it (outputs to the end),
     and the scratch buffers of MEAN, SUM, REDUCE_MAX, REDUCE_MIN and
     REDUCE_ALL. Other kernels' scratch buffers and TFLite Micro's persistent
-    allocations come on top. None when a tensor has a storage type the model
-    does not know."""
+    allocations come on top. A head above `limit` is planned only far enough
+    to exceed it. None when a tensor has a storage type the model does not know."""
+    placements = tflm_placements(tensors, operators, inputs, outputs)
+    return None if placements is None else tflm_head(placements, limit)
+
+
+def tflm_placements(tensors: list, operators: list, inputs, outputs):
+    """The buffers of tflm_arena in the order the planner places them: each one's
+    bytes, first scope, last scope and offset. None when a tensor has a storage
+    type the model does not know."""
     sizes = tflm_tensor_bytes(tensors, operators)
     if sizes is None:
         return None
     scratch = [(k, size) for k, (kind, ins, outs) in enumerate(operators)
                for size in _tflm_scratch(kind, tensors, ins, outs)]
-    return _greedy_arena(sizes, [(ins, outs) for _, ins, outs in operators], inputs, outputs,
-                         scratch)
+    return _greedy_placements(sizes, [(ins, outs) for _, ins, outs in operators], inputs, outputs,
+                              scratch)
 
 
 def tflm_lifetimes(count: int, operators: list[tuple], inputs, outputs) -> tuple[list, list]:
@@ -99,27 +108,29 @@ def tflm_lifetimes(count: int, operators: list[tuple], inputs, outputs) -> tuple
     return first, last
 
 
-def _greedy_arena(sizes: list[int], operators: list[tuple], inputs, outputs, scratch) -> int:
+def _greedy_placements(sizes: list[int], operators: list[tuple], inputs, outputs, scratch):
     """TFLite Micro's GreedyMemoryPlanner over one subgraph: `sizes` holds the
     bytes of each tensor, 0 for one it does not place, `operators` the
     (inputs, outputs) tensor indices of each operator in execution order, and
     `scratch` the (operator, bytes) of each kernel scratch buffer in request
-    order, live while its operator runs."""
+    order, live while its operator runs. Yields tflm_placements' entries."""
     first, last = tflm_lifetimes(len(sizes), operators, inputs, outputs)
     # Requests in tensor order: (size, first, last).
     requests = [((size + 15) // 16 * 16, first[index], last[index])
                 for index, size in enumerate(sizes) if size]
     requests += [((size + 15) // 16 * 16, op + 1, op + 1) for op, size in scratch if size]
-    if not requests:
-        return 0
-    # GreedyMemoryPlanner: requests listed in reverse, a stable sort by
-    # decreasing size, then each placed at the lowest offset clear of every
-    # placed buffer whose lifetime overlaps its own.
+    # GreedyMemoryPlanner: requests listed in reverse, a stable sort by decreasing size.
     order = sorted(reversed(range(len(requests))), key=lambda i: -requests[i][0])
+    return tflm_place(requests[i] for i in order)
+
+
+def tflm_place(requests):
+    """Each of `requests`, (bytes, first scope, last scope) in the planner's order,
+    as tflm_placements' entry: at the lowest offset clear of every placed
+    buffer whose lifetime overlaps its own."""
     placed = []  # (offset, size, first, last), ascending offset, insertion-stable
     offsets = []
-    for i in order:
-        size, start, end = requests[i]
+    for size, start, end in requests:
         offset = 0
         for other_offset, other_size, other_start, other_end in placed:
             if other_start > end or start > other_end:
@@ -127,10 +138,20 @@ def _greedy_arena(sizes: list[int], operators: list[tuple], inputs, outputs, scr
             if other_offset - offset >= size:
                 break
             offset = max(offset, other_offset + other_size)
+        yield size, start, end, offset
         at = bisect.bisect_right(offsets, offset)
         offsets.insert(at, offset)
         placed.insert(at, (offset, size, start, end))
-    return max(offset + size for offset, size, _, _ in placed)
+
+
+def tflm_head(placements, limit: float = math.inf) -> int:
+    """The end of the highest of `placements`, or of the first above `limit`."""
+    head = 0
+    for size, _, _, offset in placements:
+        head = max(head, offset + size)
+        if head > limit:
+            break
+    return head
 
 
 class TflmTarget(NamedTuple):
