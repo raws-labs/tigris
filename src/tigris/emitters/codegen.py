@@ -393,7 +393,9 @@ def generate_core_header(plan: dict, core_name: str = "tigris_codegen") -> str:
 /* Model-specific compile-time requirements for static embedding. The plan
  * cost model uses 32-byte allocations, conservatively covering supported
  * runtimes whose TIGRIS_TENSOR_ALIGN is at most this value. Backend-specific
- * scratch/workspace is prepared separately and is not included here. */
+ * scratch/workspace is prepared separately and is not included here. CMSIS-NN
+ * takes scratch from slow memory a stage leaves free, unless the generated source
+ * is built with {macro_prefix}_EXTERNAL_SLOW_ARENA defined. */
 #define {macro_prefix}_TENSOR_CAPACITY {plan['num_tensors']}u
 #define {macro_prefix}_PLAN_TENSOR_ALIGNMENT_BYTES {TENSOR_ALIGN}u
 #if TIGRIS_TENSOR_ALIGN > {macro_prefix}_PLAN_TENSOR_ALIGNMENT_BYTES
@@ -474,8 +476,31 @@ def _generate_core(
 """
     if plan["stream_input"]:
         place_inputs = "    (void)plan;\n    tigris_input_stream(mem, input_rows, user_ctx);\n"
-    teardown = prepare = ""
+    teardown = prepare = prepare_function = read_borrow = restore_borrow = ""
     if kernel_backend == "cmsis-nn":
+        external = f"{core_name.upper()}_EXTERNAL_SLOW_ARENA"
+        prepare_function = f"""\
+
+{_SLOW_SCRATCH_CHECK}
+/* Reserve what the kernels need beside the activations. Both arenas are taken to share one
+ * RAM, so a kernel may take its scratch from slow memory its stage leaves free. Define
+ * {external} for a slow arena in external memory,
+ * where such scratch would slow the kernels down. */
+static tigris_error_t {core_name}_prepare(const tigris_plan_t *plan, tigris_mem_t *mem)
+{{
+    /* The adapter serves one memory manager, so a plan without scratch leaves it alone. */
+    if (tigris_cmsis_nn_scratch_required(plan) == 0u)
+        return TIGRIS_OK;
+#ifdef {external}
+    int err = tigris_cmsis_nn_prepare(plan, mem);
+#else
+    int err = tigris_cmsis_nn_prepare_with_slow(plan, mem);
+#endif
+    return err ? TIGRIS_ERR_MEM : TIGRIS_OK;
+}}
+"""
+        read_borrow = "    tigris_borrow_fn borrow = mem->borrow;\n"
+        restore_borrow = "    mem->borrow = borrow;  /* set by init, cleared by tigris_mem_init() */\n"
         teardown = """\
     /* CMSIS-NN reserves scratch from the previous fast arena.  Release that
      * reservation before reinitializing the arena so repeated reset() calls
@@ -483,13 +508,17 @@ def _generate_core(
      * reservation; deinit intentionally returns -1 and is harmless. */
     (void)tigris_cmsis_nn_deinit(mem);
 """
-        prepare = """\
+        prepare = f"""\
+#ifdef {external}
+    uint32_t cmsis_fast_required = tigris_cmsis_nn_fast_arena_required(plan);
+#else
     uint32_t cmsis_fast_required =
-        tigris_cmsis_nn_fast_arena_required(plan);
+        tigris_cmsis_nn_fast_arena_required_with_slow(plan, mem->slow_size);
+#endif
     if (cmsis_fast_required == UINT32_MAX ||
         fast_arena_size < cmsis_fast_required)
         return TIGRIS_ERR_MEM;
-    if (tigris_cmsis_nn_prepare(plan, mem) != 0)
+    if ({core_name}_prepare(plan, mem) != TIGRIS_OK)
         return TIGRIS_ERR_MEM;
 """
     elif kernel_backend == "esp-nn":
@@ -516,7 +545,7 @@ static tigris_error_t {core_name}_mem_error(tigris_mem_error_t err)
 {{
     return err == TIGRIS_MEM_ERR_OOM ? TIGRIS_ERR_MEM : TIGRIS_ERR_NULL;
 }}
-
+{prepare_function}
 tigris_error_t {core_name}_load_plan(
     const uint8_t *plan_data, uint32_t plan_len, tigris_plan_t *out_plan)
 {{
@@ -555,12 +584,12 @@ tigris_error_t {core_name}_reset(
     /* Preserve the backend's reservation. CMSIS-NN reduces fast_size in init;
      * reinitializing with that reduced size keeps scratch disjoint from fresh
      * activation allocations on every inference. */
-    tigris_mem_error_t err = tigris_mem_init(
+{read_borrow}    tigris_mem_error_t err = tigris_mem_init(
         mem, mem->tensor_ptrs, plan->header->num_tensors,
         mem->fast_base, mem->fast_size, mem->slow_base, mem->slow_size);
     if (err != TIGRIS_MEM_OK)
         return {core_name}_mem_error(err);
-    return {core_name}_allocate_inputs(plan, mem, {source.split()[-1]}, user_ctx);
+{restore_borrow}    return {core_name}_allocate_inputs(plan, mem, {source.split()[-1]}, user_ctx);
 }}
 
 tigris_kernel_fn {core_name}_dispatch(void)
