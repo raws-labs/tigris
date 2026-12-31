@@ -40,9 +40,10 @@ from tigris.graph.ir import AnalyzedGraph, Layout, Stage, TilePlan, UnchainedRun
 from tigris.graph.subgraphs import CONTROL_FLOW
 
 # Estimated run time in thousandths of the time one multiply-accumulate takes: for one of
-# them, for a byte moved between the pools, and for a kernel call. Fitted to the boards the
-# benchmarks run on; no board's own fit makes a plan more than 1 % faster by its estimate.
-_WORK, _BYTE, _CALL = 1_000, 312, 1_000_000
+# them, for a byte moved between the pools, for a kernel call, and for a byte of the weights
+# that call reads. Fitted to the boards the benchmarks run on, the last to weights in external
+# flash behind a cache.
+_WORK, _BYTE, _CALL, _WEIGHT = 1_000, 312, 1_000_000, 1_000
 
 _MAX_IO = BUILD_LIMIT_DEFAULTS["TIGRIS_MAX_STAGE_INPUTS"], BUILD_LIMIT_DEFAULTS["TIGRIS_MAX_STAGE_OUTPUTS"]
 _MAX_CHAIN = BUILD_LIMIT_DEFAULTS["TIGRIS_MAX_CHAIN_STAGES"]
@@ -93,6 +94,10 @@ class Planner:
         self.control = {i for i in self.ops if ag.ops[i].op_type in CONTROL_FLOW}
         # A reshape that moves no byte runs no kernel in a stage.
         self.kernel = [not (op.op_type in RESHAPE_OPS and op.outputs[0] in self.alias) for op in ag.ops]
+        # A call of its kernel, which goes through the operator's weights once.
+        self.call = [runs * (_CALL + _WEIGHT * sum(ag.tensors[name].size_bytes for name in op.inputs
+                                                   if name in ag.tensors and ag.tensors[name].is_constant))
+                     for runs, op in zip(self.kernel, ag.ops)]
         self.spatial = [op_category(op) in (TileCategory.CONV, TileCategory.POOL) for op in ag.ops]
         self.size = {name: ag.tensors[name].size_bytes for name in self.birth}
         self.spans = np.array([(birth, self.death[name], align_up(self.size[name]))
@@ -180,7 +185,7 @@ class Planner:
                 peak, tight = cost.extend(last), cost.overwritten_peak()
                 if tight > self.total:
                     break
-            calls += self.kernel[last]
+            calls += self.call[last]
             needed = shared.extend(last) if shared else 0
             for name in op.inputs:
                 if self.birth.get(name, first) < first and name not in loaded:
@@ -203,7 +208,7 @@ class Planner:
                     bands = sum(_rows(ag.tensors[ag.ops[step].outputs[0]]) for step in cost.above(held))
                     found.append((held, _Unit(
                         last, ((first, last),),
-                        (calls + bands) * _CALL + (0 if in_place else moved * _BYTE), slow,
+                        calls + bands * _CALL + (0 if in_place else moved * _BYTE), slow,
                         overwrites=held < peak)))
             if last in self.control:
                 break
@@ -251,7 +256,7 @@ class Planner:
             slow -= self._saved([tiled], budget)
         tiles, again = (plan.num_tiles, plan.overhead_bytes) if runs and not whole else (1, 0)
         return _Unit(first, ((first, first),),
-                     self.kernel[first] * tiles * _CALL + (moved + again) * _BYTE,
+                     self.call[first] * tiles + (moved + again) * _BYTE,
                      slow, plan, missed=not runs)
 
     # Chains
@@ -360,7 +365,7 @@ class Planner:
                 kept[1:] = np.clip(high[:-1] - low[1:], 0, np.minimum(high - low, np.roll(high - low, 1))[1:])
                 if len(op.outputs) > 1 or out.shape[0] != 1:
                     kept[:] = 0
-                computed.append((self.row_work(i), int(out.shape[2]), high - low, kept))
+                computed.append((self.row_work(i), self.call[i], int(out.shape[2]), high - low, kept))
                 if op.op_type == "Concat":
                     whole[:] = True
                 if self.spatial[i]:
@@ -370,14 +375,14 @@ class Planner:
                     low, high = low * stride - pad, (high - 1) * stride - pad + kernel
                     whole |= (low < 0) | (high > extent)
                     low, high = np.maximum(low, 0), np.minimum(high, extent)
-            for unit, full, needed, kept in computed:
+            for unit, call, full, needed, kept in computed:
                 needed = np.where(whole, needed, needed - kept)
                 work += unit * (int(needed.sum()) - full)
-                calls += int(np.count_nonzero(needed))
+                calls += int(np.count_nonzero(needed)) * call
         moved = sum(_band_rows_bytes(ag.tensors[name], int(n)) for n in high - low
                     for name in self.stage(*stages[0]).input_tensors)
         moved += sum(ag.tensors[name].size_bytes for name in ends)
-        return work * _WORK + moved * _BYTE + calls * _CALL
+        return work * _WORK + moved * _BYTE + calls
 
     def _tiles(self, stages: tuple[_Span, ...]) -> ChainTiles:
         return ChainTiles(self.ag, [self.stage(*span) for span in stages])
@@ -485,7 +490,8 @@ class Planner:
             if whole.get(end, slow + 1) > slow or self._skips_rows(first, end):
                 # Tiles read, compute and call no less than one of the whole height.
                 height = self.tiles(stages).output_height
-                yield (_Unit(end, stages, self.chain_cost(stages, height) + (-(-height // rows) - 1) * _CALL,
+                yield (_Unit(end, stages, self.chain_cost(stages, height)
+                             + (-(-height // rows) - 1) * max(self.call[end], _CALL),
                              slow), partial(self.chain_units, stages, rows, slow))
         if banded:
             yield self.tiled(first, self._below_whole(first, budget), whole_rows=True), None
@@ -493,7 +499,7 @@ class Planner:
             stage = self.stage(first, first)
             sizes = [self.size[name] for name in (*stage.input_tensors, *stage.output_tensors)]
             slow = max(self.held(first, first) - sum(map(align_up, sizes)), 0) if self.slow else 0
-            yield (_Unit(first, ((first, first),), self.kernel[first] * _CALL + sum(sizes) * _BYTE, slow),
+            yield (_Unit(first, ((first, first),), self.call[first] + sum(sizes) * _BYTE, slow),
                    lambda: (self.tiled(first, budget),))
 
     def _chain_units(self, stages: tuple[_Span, ...], rows: int, slow: int) -> list[_Unit]:

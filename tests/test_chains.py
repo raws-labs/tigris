@@ -1019,7 +1019,7 @@ def test_chain_bands_hold_every_row_after_a_kernel_shorter_than_its_stride(tmp_p
 class TestSplitChains:
     """A run too big to stream whole still streams as consecutive chains."""
 
-    budget = 48000
+    budget = 56 * 1024
 
     def test_the_whole_run_does_not_fit(self, tmp_path):
         planner = Planner(load(_strided_stem_model(tmp_path)), self.budget)
@@ -1047,6 +1047,21 @@ class TestSplitChains:
         assert first.chain_len >= 2
         streamed = [ag.stages[i].output_tensors[0] for i in range(first.chain_len - 1)]
         assert "t0" in streamed
+
+
+def test_a_layer_with_large_weights_runs_less_often_when_its_weights_cost_time(tmp_path, monkeypatch):
+    """The 3x3 layer from 128 to 128 channels holds 576 KiB, 4.5 times its output."""
+    def runs_of_the_wide_layer():
+        ag = plan_model(_strided_stem_model(tmp_path), (64 * 1024,))
+        stage = next(s for s in ag.stages if 4 in s.op_indices)
+        if stage.chain_len < 2:
+            return stage.tile_plan.num_tiles
+        last = ag.stages[stage.chain_id + stage.chain_len - 1].output_tensors[0]
+        return -(-ag.tensors[last].shape[2] // ag.stages[stage.chain_id].chain_tile_h)
+
+    with_cost = runs_of_the_wide_layer()
+    monkeypatch.setattr("tigris.analysis.planner._WEIGHT", 0)
+    assert with_cost < runs_of_the_wide_layer()
 
 
 def test_padded_chain_fits_two_rows_without_unused_output_rows(tmp_path):
@@ -1370,5 +1385,6 @@ def test_no_tile_height_costs_less_than_the_bound_a_chain_is_judged_by(tmp_path,
     for stages in chains:
         height = planner.tiles(stages).output_height
         for rows in range(1, height + 1):
-            bound = planner.chain_cost(stages, height) + (-(-height // rows) - 1) * _CALL
+            again = max(planner.call[stages[-1][-1]], _CALL)
+            bound = planner.chain_cost(stages, height) + (-(-height // rows) - 1) * again
             assert planner.chain_cost(stages, rows) >= bound
