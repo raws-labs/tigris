@@ -57,7 +57,7 @@ def _split_chain_case(*, quantized: bool) -> ContractCase:
     )
     return ContractCase(label, model, copy.deepcopy(model), {"input": data},
                         ("Conv",) * len(layers), mem_budget="3K" if quantized else "12K",
-                        units=("0+1 2+3 4+5",) if quantized else (),
+                        units=("0+1 2+3 4+5",),
                         expect_tiled=True, expect_chain=True, expect_line_buffered=True)
 
 

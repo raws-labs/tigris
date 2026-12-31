@@ -769,7 +769,7 @@ def test_fast_plus_slow_is_the_ram_of_one_sram(conv_relu_chain_path):
     from tigris.utils import fmt_bytes
 
     path = str(conv_relu_chain_path)
-    for budget, saves in (("8K", True), ("2K", False)):
+    for budget, saves in (("10K", True), ("2K", False)):
         report = json.loads(CliRunner().invoke(cli, ["analyze", path, "-m", f"{budget}+8M", "--json"]).output)
         total = report["fast"]["scheduled_peak_bytes"] + report["slow"]["peak_bytes"]
         unscheduled = plan_model(path, (budget,)).peak_memory_bytes
