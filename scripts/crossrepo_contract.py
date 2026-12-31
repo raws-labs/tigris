@@ -66,13 +66,13 @@ from tigris.runtime import Session, check_trace, trace_units
 if __package__:
     from .contract_cases import (
         chains, common, control_flow, convolution, elementwise, matmul, models, movement, qdq,
-        reduction, tiling, tiling_2d,
+        random_graphs, reduction, tiling, tiling_2d,
     )
     from .contract_cases.common import Array, ContractCase, _model, lay_out
 else:
     from contract_cases import (
         chains, common, control_flow, convolution, elementwise, matmul, models, movement, qdq,
-        reduction, tiling, tiling_2d,
+        random_graphs, reduction, tiling, tiling_2d,
     )
     from contract_cases.common import Array, ContractCase, _model, lay_out
 
@@ -2084,10 +2084,23 @@ def main() -> None:
         type=Path,
         help="Retain generated ONNX, plan, input, and output files in this empty directory",
     )
+    parser.add_argument(
+        "--fuzz",
+        type=int,
+        metavar="COUNT",
+        help="Check COUNT random graphs instead of the fixed cases",
+    )
+    parser.add_argument("--seed", type=int, default=0, help="First seed of --fuzz")
     args = parser.parse_args()
     runtime = args.runtime.resolve()
     if not (runtime / "CMakeLists.txt").is_file():
         raise SystemExit(f"runtime checkout not found: {runtime}")
+
+    if args.fuzz:
+        with tempfile.TemporaryDirectory(prefix="tigris-crossrepo-") as temp:
+            os.environ["TIGRIS_HOST_LIBRARY"] = str(_build_host_library(runtime, Path(temp)))
+            random_graphs.run_random_graphs(args.fuzz, args.seed)
+        return
 
     if args.artifacts:
         work_dir = args.artifacts.resolve()
