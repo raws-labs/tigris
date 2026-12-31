@@ -19,7 +19,7 @@ from tigris.analysis.validation import plan_gate
 from tigris.emitters.binary.defs import TILE_BAND_KIND_HW, TILE_BAND_KIND_STRIPE
 from tigris.emitters.binary.reader import read_binary_plan
 from tigris.emitters.binary.writer import emit_binary_bytes
-from tigris.graph.ir import OpNode, Stage
+from tigris.graph.ir import AnalyzedGraph, OpNode, Stage, TensorInfo
 from tigris.loaders import load_model
 from tigris.pipeline import load, plan_model
 
@@ -400,6 +400,18 @@ def _fire_model(path):
     return path
 
 
+def _batch_constant_model(path):
+    """Relu, an Add of one image to every image of the batch, Tanh."""
+    constant = np.random.default_rng(0).standard_normal((1, 4, 16, 16)).astype(np.float32)
+    shape = [3, 4, 16, 16]
+    return save_onnx(path.parent, "batch_constant",
+                     [helper.make_node("Relu", ["input"], ["a"]), helper.make_node("Add", ["a", "k"], ["b"]),
+                      helper.make_node("Tanh", ["b"], ["output"])],
+                     [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
+                     [helper.make_tensor_value_info("output", TensorProto.FLOAT, shape)],
+                     [numpy_helper.from_array(constant, "k")], filename=path.name)
+
+
 # A Conv with a 1 x k kernel: (k, width stride, width pad).
 _ROW_CONVS = {"conv1x1s2": (1, 2, 0), "conv1x3": (3, 1, 0), "conv1x3p1": (3, 1, 1)}
 
@@ -607,6 +619,7 @@ _RUNNING_BAND_MODELS = {
     "strided": lambda path: _branch_model(path, strided=True),
     "unit_stride": lambda path: _branch_model(path, strided=False),
     "fire": _fire_model,
+    "batch_constant": _batch_constant_model,
 }
 
 # Partitions whose chains read off the band unless the compiler keeps them out.
@@ -614,6 +627,7 @@ _OFF_BAND_CHAINS = [
     ("strided", "0+1+2-7", 120 * 1024),
     ("unit_stride", "0+1+2-5 6-7", 100 * 1024),
     ("fire", "0+1-4+5", 160 * 1024),
+    ("batch_constant", "0+1+2", 8 * 1024),
 ]
 
 
@@ -626,6 +640,23 @@ class TestRunningBand:
         stage = Stage(0, [2, 3, 4, 5], ["b"], ["main", "branch"])
         assert not _ops_read_the_running_band(ag, stage)
         assert _ops_read_the_running_band(ag, Stage(0, [2, 3, 4], ["b"], ["shared", "main"]))
+
+    @pytest.mark.parametrize("constant, stripe, tile", [
+        ((3, 1, 1), True, True), ((), True, True), ((1, 3, 1, 4), True, False), ((3, 1, 4), True, False),
+        ((1, 3, 8, 4), False, False), ((3, 8, 4), False, False), ((8, 1), False, False),
+        ((2, 1, 1, 1), False, False), ((4,), False, False)])
+    def test_a_constant_reads_alike_all_over_the_band(self, constant, stripe, tile):
+        """No executor offsets a constant: a stripe and a chain cut the batch and
+        the rows, a 2D tile the columns too, and the kernel repeats the
+        constant over the rest, with the channels last."""
+        tensors = {name: TensorInfo(name, (2, 3, 8, 4), dtype=1) for name in ("x", "a", "b")}
+        tensors["k"] = TensorInfo("k", constant, dtype=1, is_constant=True)
+        ag = AnalyzedGraph(ops=[OpNode("relu", "Relu", ["x"], ["a"]), OpNode("add", "Add", ["a", "k"], ["b"])],
+                           tensors=tensors, weight_data={"k": np.ones(constant, dtype=np.float32)})
+        stage = Stage(0, [0, 1], ["x"], ["b"])
+        assert _ops_read_the_running_band(ag, stage) is stripe
+        assert _ops_read_the_running_band(ag, stage, carries_operands=False) is stripe
+        assert _ops_read_the_running_band(ag, stage, carries_operands=False, columns=True) is tile
 
     def test_a_one_to_one_convolution_keeps_the_band(self, tmp_path):
         """The 1x1 expand leaves the rows where they are, so the 3x3 expand

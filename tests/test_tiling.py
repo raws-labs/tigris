@@ -612,23 +612,38 @@ def test_row_band_takes_only_a_constant_every_row_reads_alike(kind, constant, ro
     assert _stage_is_row_tiled(graph, Stage(0, [0], ["x"], ["y"]), [op]) is row_band
 
 
-@pytest.mark.parametrize("shape,constant,kind", [
-    ((1, 30, 3, 104), (1, 1, 1, 104), "ROWS"), ((1, 30, 3, 104), (), "ROWS"),
-    ((1, 30, 3, 104), (1, 30, 1, 1), "LEADING"), ((1, 30, 3, 104), (3, 104), "LEADING"),
-    ((1, 64, 104), (64, 1), "LEADING"), ((4, 16, 104), (4, 1, 1), "LEADING")])
-def test_a_constant_that_varies_in_a_batch_takes_the_leading_band(shape, constant, kind):
+@pytest.mark.parametrize("layout,shape,constant,kind", [
+    ("LINEAR", (1, 30, 3, 104), (1, 1, 1, 104), "ROWS"), ("LINEAR", (1, 30, 3, 104), (), "ROWS"),
+    ("LINEAR", (1, 30, 3, 104), (1, 30, 1, 1), "LEADING"), ("LINEAR", (1, 30, 3, 104), (3, 104), "LEADING"),
+    ("LINEAR", (1, 64, 104), (64, 1), "LEADING"), ("LINEAR", (4, 16, 104), (4, 1, 1), "LEADING"),
+    ("LINEAR", (4, 16, 104), (1, 16, 104), "LEADING"), ("LINEAR", (4, 16, 104), (16, 104), "LEADING"),
+    ("SPATIAL", (3, 8, 16, 20), (1, 8, 16, 20), "LEADING"), ("SPATIAL", (3, 8, 16, 20), (16, 1), "LEADING"),
+    ("SPATIAL", (3, 16, 20), (1, 16, 20), "LEADING"), ("SPATIAL", (3, 8, 16, 20), (8, 1, 20), "STRIPE"),
+    ("SPATIAL", (3, 8, 16, 20), (8, 1, 1), "STRIPE"), ("SPATIAL", (3, 8, 16, 20), (), "STRIPE")])
+def test_a_constant_that_varies_in_a_batch_takes_the_leading_band(layout, shape, constant, kind):
     from tigris.analysis.partition_spatial import solve_tile_plan
     from tigris.emitters.binary import defs
     from tigris.graph.ir import Layout
 
-    tensors = {n: TensorInfo(n, shape, dtype=1, layout=Layout.LINEAR) for n in ("x", "y")}
+    tensors = {n: TensorInfo(n, shape, dtype=1, layout=Layout[layout]) for n in ("x", "y")}
     tensors["k"] = TensorInfo("k", constant, dtype=1, is_constant=True)
     op = OpNode("op", "Add", ["x", "k"], ["y"])
     graph = AnalyzedGraph(tensors=tensors, ops=[op],
                           weight_data={"k": np.ones(constant, dtype=np.float32)})
     stage = Stage(0, [0], ["x"], ["y"], peak_bytes=1 << 20)
-    plan = solve_tile_plan(graph, stage, 32768)
+    plan = solve_tile_plan(graph, stage, 32768 if layout == "LINEAR" else 16384)
     assert plan.tileable and plan.band_kind == getattr(defs, f"TILE_BAND_KIND_{kind}")
+
+
+def test_a_binary_operator_above_rank_4_is_not_banded():
+    """The kernels take no tile of rank 5, so a constant that varies in the batch leaves no band."""
+    from tigris.analysis.partition_spatial import solve_tile_plan
+
+    tensors = {n: TensorInfo(n, (2, 3, 8, 16, 20), dtype=1) for n in ("x", "y")}
+    tensors["k"] = TensorInfo("k", (3, 8, 16, 20), dtype=1, is_constant=True)
+    graph = AnalyzedGraph(tensors=tensors, ops=[OpNode("op", "Add", ["x", "k"], ["y"])],
+                          weight_data={"k": np.ones((3, 8, 16, 20), dtype=np.float32)})
+    assert not solve_tile_plan(graph, Stage(0, [0], ["x"], ["y"], peak_bytes=1 << 20), 1 << 16).tileable
 
 
 @pytest.mark.parametrize("shape", [(1, 30, 1, 104), (1, 30, 104)])

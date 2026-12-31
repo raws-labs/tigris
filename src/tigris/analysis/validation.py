@@ -846,8 +846,8 @@ def _constant_operand_reasons(ag: AnalyzedGraph, op: OpNode) -> list[str]:
         if stage is not None and (
                 stage.chain_id != 0xFFFF
                 or (stage.tile_plan is not None and stage.tile_plan.tileable)):
-            from .partition_spatial import _independent_mode
-            if len(stage.op_indices) != 1 or stage.chain_id != 0xFFFF or not _independent_mode(ag, op):
+            if (len(stage.op_indices) != 1 or stage.chain_id != 0xFFFF
+                    or stage.tile_plan.band_kind != TILE_BAND_KIND_LEADING):
                 reasons.append(f"constant operand {name!r} cannot be offset for tiled execution")
     return reasons
 
