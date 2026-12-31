@@ -130,7 +130,7 @@ def _detection_scratch(include: Path) -> list[str]:
         (Path(tmp) / "detection_scratch.c").write_text(source)
         try:
             build = subprocess.run(
-                [os.environ.get("CC", "cc"), "-std=c11", "-I", str(include),
+                [os.environ.get("CC", "cc"), "-std=c99", "-I", str(include),
                  str(Path(tmp) / "detection_scratch.c"), "-o", str(program)],
                 capture_output=True, text=True, check=False)
             if build.returncode != 0:
