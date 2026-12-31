@@ -9,16 +9,17 @@ the band outputs into the original output tensor. An explicit PAD that equals
 the SAME padding of the convolution reading it is folded into that
 convolution. Every candidate is scored by the arena head TFLite Micro plans
 for it, tensors and kernel scratch buffers, plus the bytes its persistent
-allocations grow by on the target; the best one is written only when it lowers
-that total.
+allocations grow by on the target. The best one that lowers that total is
+searched again, a band's own operators included, until no candidate does.
 """
 
 import functools
 import io
 import itertools
+import math
 import zipfile
 import zlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -31,8 +32,11 @@ from tigris.frontends.tflm import (
     TflmTarget,
     tflm_arena,
     tflm_bound,
+    tflm_head,
     tflm_lifetimes,
     tflm_persistent,
+    tflm_place,
+    tflm_placements,
     tflm_planning,
     tflm_preparing,
     tflm_scratch_requests,
@@ -89,6 +93,16 @@ def input_rows(out_start: int, out_end: int, stride: int, kernel: int, pad_top: 
 
 
 @dataclass
+class Region:
+    """Operators `first` to `last` of the input computed in `bands` row bands;
+    `inside` is the earlier region they are one band of, by its position."""
+    first: int
+    last: int
+    bands: int
+    inside: int | None = None
+
+
+@dataclass
 class Export:
     """What export found for a model. `data` is the rewritten model, None when
     no rewrite lowers TFLite Micro's total and `reason` says why.
@@ -98,8 +112,7 @@ class Export:
     persistent_growth: int = 0
     data: bytes | None = None
     reason: str | None = None
-    region: tuple[int, int] | None = None  # first and last operator banded, as in the input
-    bands: int = 0
+    regions: list[Region] = field(default_factory=list)
     folded: int = 0
     operators_before: int = 0
     operators_after: int = 0
@@ -304,6 +317,7 @@ class _Edit:
         while (name := f"{prefix}{k}".encode()) in self.names:
             k += 1
         self.names.add(name)
+        self.added_tensors = k + 1
         return name
 
     def activation(self, like: int, rows: int, columns: int | None = None) -> int:
@@ -311,7 +325,6 @@ class _Edit:
         shape = [1, rows, source.shape[2] if columns is None else columns, source.shape[3]]
         self.tensors.append(tw.Tensor(shape, source.type, self.empty, self._name("t"),
                                       source.quantization, has_rank=source.has_rank))
-        self.added_tensors += 1
         return len(self.tensors) - 1
 
     def constant(self, values, type_: int, quantization=None) -> int:
@@ -324,7 +337,6 @@ class _Edit:
             self.buffers.append(array.tobytes())
             self.tensors.append(tw.Tensor(list(array.shape), type_, len(self.buffers) - 1,
                                           self._name("c"), quantization))
-            self.added_tensors += 1
             self.constants[key] = len(self.tensors) - 1
         return self.constants[key]
 
@@ -354,20 +366,33 @@ def _band_ranges(rows: int, bands: int) -> list[tuple[int, int]]:
 
 
 @dataclass
-class _Rewrite:
+class _Candidate:
+    """A rewritten model: for each operator the input's operator it computes or
+    serves and the region it is a copy in, if any, then what the rewrite did."""
     model: tw.Model
-    macs: int
+    origin: list[tuple[int, int | None]]
+    regions: list[Region] = field(default_factory=list)
+    folded: int = 0
+    macs: int = 0
+    head: int = 0
+    growth: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.head + self.growth
 
 
-def _band_region(model: tw.Model, nodes: list, a: int, b: int, bands: int) -> _Rewrite | None:
-    """Operators a..b computed in `bands` row bands, or None when a band would
-    read no row of a tensor: its rows all fall in an operator's padding."""
-    sg = model.subgraphs[0]
-    edit = _Edit(model, sg)
+def _band_region(base: _Candidate, nodes: list, a: int, b: int, bands: int) -> _Candidate | None:
+    """Operators a..b of `base` computed in `bands` row bands, or None when a band
+    would read no row of a tensor: its rows all fall in an operator's padding."""
+    sg = base.model.subgraphs[0]
+    edit = _Edit(base.model, sg)
     region = nodes[a:b + 1]
     internal = {node.output for node in region}
     last = region[-1].output
     operators = list(sg.operators[:a])
+    origin = list(base.origin[:a])
+    position_of = len(base.regions)
     joined, macs = [], 0
     for band, (lo, hi) in enumerate(_band_ranges(sg.tensors[last].shape[1], bands)):
         need = {last: (lo, hi)}
@@ -443,6 +468,7 @@ def _band_region(model: tw.Model, nodes: list, a: int, b: int, bands: int) -> _R
             elif node.geometry is not None:
                 copy.options = replace(op.options, fields={**op.options.fields, 0: ("b", VALID)})
             operators.append(copy)
+            origin += [(base.origin[a + k][0], position_of)] * (len(operators) - len(origin))
             macs += node.macs // sg.tensors[node.output].shape[1] * (rows[1] - rows[0])
             produced[node.output] = (output, rows)
         joined.append(produced[last][0])
@@ -450,22 +476,27 @@ def _band_region(model: tw.Model, nodes: list, a: int, b: int, bands: int) -> _R
                                    {0: ("i", 1), 1: ("b", 0)}))
     end = len(operators)
     operators += sg.operators[b + 1:]
+    origin += [(base.origin[b][0], position_of), *base.origin[b + 1:]]
     macs -= sum(node.macs for node in region)
-    return _Rewrite(_fold_pads(edit.model_with(operators), range(a, end))[0], macs)
+    model, kept = _fold_pads(edit.model_with(operators), range(a, end))
+    (first, inside), (final, _) = base.origin[a], base.origin[b]
+    return replace(base, model=model, origin=[origin[k] for k in kept], macs=base.macs + macs,
+                   regions=[*base.regions, Region(first, final, bands, inside)])
 
 
 def _fold_pads(model: tw.Model, within: range | None = None) -> tuple[tw.Model, list[int]]:
     """Each PAD read only by a VALID convolution, with the zero-point fill and
     exactly that convolution's SAME padding, folded into the convolution;
-    `within` limits it to those operators. Also the original index of each
+    `within` limits it to those operators, which alone read each other's pads. Also the original index of each
     remaining operator."""
     sg = model.subgraphs[0]
+    within = within or range(len(sg.operators))
     readers = {}
-    for k, op in enumerate(sg.operators):
-        for index in op.inputs:
+    for k in within:
+        for index in sg.operators[k].inputs:
             readers.setdefault(index, []).append(k)
     folded, changed = set(), {}
-    for k in within or range(len(sg.operators)):
+    for k in within:
         op = sg.operators[k]
         if _kind(model, op) != "PAD" or len(op.inputs) != 2 or op.outputs[0] in sg.outputs:
             continue
@@ -543,25 +574,25 @@ def _prune(model: tw.Model) -> tw.Model:
         signatures=signatures)
 
 
-def _tensors(model: tw.Model, referenced: bool = False) -> list:
+def _tensors(model: tw.Model, kept: list[int] | None = None) -> list:
     """Each tensor as tflm_arena takes it: (storage type, shape, placed). With
-    `referenced`, a tensor _prune drops is not placed."""
+    `kept`, the others are not placed."""
     sg = model.subgraphs[0]
-    used = set(_kept(model)) if referenced else None
+    used = None if kept is None else set(kept)
     return [(TENSOR_TYPES[t.type] if 0 <= t.type < len(TENSOR_TYPES) else None, t.shape or [],
              not (_is_constant(model, t) or t.is_variable) and (used is None or i in used))
             for i, t in enumerate(sg.tensors)]
 
 
-def arena(model: tw.Model, referenced: bool = False) -> int | None:
+def arena(model: tw.Model, kept: list[int] | None = None, limit: float = math.inf) -> int | None:
     """TFLite Micro's arena head for a single-subgraph model, tflm_arena's
-    figure for the model as written. With `referenced`, as planned once the
-    tensors nothing references are pruned. None when a tensor has a storage
-    type the planner model does not know."""
+    figure for the model as written. With `kept`, the figure once the other
+    tensors are pruned. None when a tensor has a storage type the planner
+    model does not know."""
     sg = model.subgraphs[0]
-    return tflm_arena(_tensors(model, referenced),
+    return tflm_arena(_tensors(model, kept),
                       [(_kind(model, op), op.inputs, op.outputs) for op in sg.operators],
-                      sg.inputs, sg.outputs)
+                      sg.inputs, sg.outputs, limit)
 
 
 def tflm_tensor_arena(data: bytes) -> int | None:
@@ -576,14 +607,14 @@ def tflm_tensor_arena(data: bytes) -> int | None:
 
 
 def persistent(model: tw.Model, target: TflmTarget, compression: bool = False,
-               recording: bool = False, referenced: bool = False,
+               recording: bool = False, kept: list[int] | None = None,
                prepared: bool = False) -> int | None:
     """TFLite Micro's persistent bytes for a single-subgraph model, as
     tflm_persistent models them, with `prepared` once every kernel prepared;
-    None when it does not model the model. With `referenced`, as the model is
-    once the tensors nothing references are pruned."""
+    None when it does not model the model. With `kept`, as the model is once
+    the other tensors are pruned."""
     sg = model.subgraphs[0]
-    keep = _kept(model) if referenced else range(len(sg.tensors))
+    keep = range(len(sg.tensors)) if kept is None else kept
     number = {old: new for new, old in enumerate(keep)}
     kinds = [_code_kind(model, index) for index in range(len(model.operator_codes))]
 
@@ -626,11 +657,6 @@ def _live(model: tw.Model) -> list[int]:
     return list(itertools.accumulate(change[:-1]))
 
 
-def _live_bounds(live: list[int]) -> tuple[list[int], list[int]]:
-    """Largest live bytes at or before each scope, and at or after it."""
-    return list(itertools.accumulate(live, max)), list(itertools.accumulate(live[::-1], max))[::-1]
-
-
 def _regions(model: tw.Model, nodes: list):
     """Operator runs [a, b] a region can cover: every operator bandable, every
     intermediate read only inside the run, and a strided or pooling operator
@@ -653,6 +679,33 @@ def _regions(model: tw.Model, nodes: list):
             if downsamples and all(index not in outputs and a < last_reader.get(index, -1) <= b
                                    for index in inner):
                 yield a, b
+
+
+class _Bounds:
+    """What a region of a model leaves of its arena: the buffers it neither writes
+    nor last reads, and the live bytes at the scopes outside it."""
+
+    def __init__(self, model: tw.Model):
+        sg = model.subgraphs[0]
+        self.requests = [entry[:3] for entry in tflm_placements(
+            _tensors(model, _kept(model)),
+            [(_kind(model, op), op.inputs, op.outputs) for op in sg.operators],
+            sg.inputs, sg.outputs)]
+        live = _live(model)
+        self.before = list(itertools.accumulate(live, max))
+        self.after = [*itertools.accumulate(live[::-1], max)][::-1] + [0]
+
+    def outside(self, a: int, b: int) -> int:
+        """The most live bytes at a scope outside operators a..b."""
+        return max(self.before[a], self.after[b + 2])
+
+    def above(self, a: int, b: int, limit: int) -> bool:
+        """Whether the arena stays above `limit` without a buffer operators a..b
+        write or last read: then their row bands do not bring it below."""
+        scopes = range(a + 1, b + 2)
+        return self.outside(a, b) > limit or tflm_head(tflm_place(
+            request for request in self.requests
+            if request[1] not in scopes and request[2] not in scopes), limit) > limit
 
 
 def _check_operands(model: tw.Model, sg: tw.Subgraph | None = None) -> None:
@@ -861,76 +914,96 @@ def export(data: bytes, target: str = DEFAULT_TARGET) -> Export:
         return Export(None, reason=str(exc), target=target)
     tail = persistent(model, abi)
     operators = len(model.subgraphs[0].operators)
-    total_macs = _macs(model, model.subgraphs[0])
-    folded_model, origin = _fold_pads(model)
-    bases = [(model, list(range(operators)), 0)]
-    if len(origin) < operators:
-        bases.append((folded_model, origin, operators - len(origin)))
-    best = None
-    bandable = banded = False
-    for base, origin, folded in bases:
-        sg = base.subgraphs[0]
-        base_growth = persistent(base, abi, referenced=True) - tail
-        if folded:
-            best = _better(best, (arena(base, referenced=True), base_growth, base, None, 0,
-                                  folded, 0))
-        nodes = [_node(base, sg, op) for op in sg.operators]
-        bandable = bandable or any(node is not None for node in nodes)
-        before_scope, after_scope = _live_bounds(_live(base))
-        # Live bytes outside a region stay as they are, so they bound its arena from below.
-        regions = sorted(_regions(base, nodes), key=lambda r: max(
-            before_scope[r[0]], after_scope[r[1] + 2] if r[1] + 2 < len(after_scope) else 0))
-        banded = banded or bool(regions)
-        for a, b in regions:
-            floor = max(before_scope[a], after_scope[b + 2] if b + 2 < len(after_scope) else 0)
-            # A rewrite only adds persistent allocations to those of its base.
-            if _worse(floor + base_growth, best, before):
-                continue
-            rows = sg.tensors[nodes[b].output].shape[1]
-            for bands in range(2, min(MAX_BANDS, rows) + 1):
-                rewrite = _band_region(base, nodes, a, b, bands)
-                if rewrite is None:
-                    continue
-                growth = persistent(rewrite.model, abi, referenced=True) - tail
-                if _worse(max(_live(rewrite.model)) + growth, best, before):
-                    continue
-                best = _better(best, (arena(rewrite.model, referenced=True), growth, rewrite.model,
-                                      (origin[a], origin[b]), bands, folded, rewrite.macs))
-    result = Export(before, operators_before=operators, macs=total_macs, target=target)
-    if best is None or best[0] + best[1] >= before:
-        result.reason = (NO_SMALLER if banded or best is not None else
-                         "no strided or pooling operator can run in row bands" if bandable else
-                         "no operator can run in row bands")
+    result = Export(before, operators_before=operators, macs=_macs(model, model.subgraphs[0]),
+                    target=target)
+    found = _Candidate(model, [(k, None) for k in range(operators)], head=before)
+    reason, like = None, None
+    while True:
+        better, why = _search(found, abi, tail, like)
+        reason = reason or why
+        if better is not None:
+            # What saves in one band of a region often saves in its others.
+            added = better.regions[len(found.regions):]
+            like = added[0] if added and added[0].inside is not None else None
+            found = replace(better, model=_prune(better.model))
+        elif like is not None:
+            like = None
+        else:
+            break
+    if found.model is model:
+        result.reason = reason
         return result
-    head, growth, candidate, region, bands, folded, macs = best
-    candidate = _prune(candidate)
+    candidate = found.model
     if DESCRIPTION not in (candidate.description or b""):
         candidate = replace(candidate, description=b" ".join(
             text for text in (candidate.description, DESCRIPTION) if text))
     written = tw.write(candidate)
     check = tw.read(written)
-    if arena(check) != head or persistent(check, abi) - tail != growth:
+    if arena(check) != found.head or persistent(check, abi) - tail != found.growth:
         raise RuntimeError("the written model's arena differs from the planned one")
     # The tensors the rewrite added take names the input does not use.
     names = {t.name for t in model.subgraphs[0].tensors}
     if any(d < 1 for t in check.subgraphs[0].tensors if t.name not in names
            for d in t.shape or ()):
         raise RuntimeError("the written model has a tensor with a non-positive dimension")
-    result.arena_after, result.persistent_growth = head, growth
+    result.arena_after, result.persistent_growth = found.head, found.growth
     result.data = _pack_files(written, files)
-    result.region, result.bands, result.folded, result.extra_macs = region, bands, folded, macs
+    result.regions, result.folded, result.extra_macs = found.regions, found.folded, found.macs
     result.operators_after = len(candidate.subgraphs[0].operators)
     return result
 
 
-def _worse(bound: int, best, before: int) -> bool:
-    """Whether a candidate whose total is at least `bound` loses to the best
-    so far or fails to lower the arena."""
-    return bound >= before or (best is not None and bound > best[0] + best[1])
+def _search(start: _Candidate, abi: TflmTarget, tail: int,
+            like: Region | None = None) -> tuple[_Candidate | None, str]:
+    """The best model with the pads of `start` folded, a further region of it in
+    row bands, or both, whose total is below the one of `start`: the lowest
+    total, then the fewest operators. Else None and the reason. `tail` is the
+    input's persistent bytes. With `like`, only that region is tried, in the
+    other bands of the region it is inside."""
+    best, limit = None, start.total - 1
+    bandable = banded = False
 
+    def scored(candidate, least_growth):
+        """`candidate` with its figures, or None when its total is above `limit`."""
+        kept = _kept(candidate.model)
+        head = arena(candidate.model, kept, limit - least_growth)
+        if head + least_growth > limit:
+            return None
+        growth = persistent(candidate.model, abi, kept=kept) - tail
+        return replace(candidate, head=head, growth=growth) if head + growth <= limit else None
 
-def _better(best, candidate):
-    """The candidate with the lower total, then fewer operators."""
-    def key(c):
-        return (c[0] + c[1], len(c[2].subgraphs[0].operators))
-    return candidate if best is None or key(candidate) < key(best) else best
+    def offer(candidate):
+        nonlocal best, limit
+        if candidate is not None and (best is None or candidate.total < best.total
+                                      or len(candidate.origin) < len(best.origin)):
+            best, limit = candidate, candidate.total
+
+    bases = [start]
+    model, kept = _fold_pads(start.model)
+    if like is None and len(kept) < len(start.origin):
+        folded = replace(start, model=model, origin=[start.origin[k] for k in kept],
+                         folded=start.folded + len(start.origin) - len(kept))
+        folded.growth = persistent(model, abi, kept=_kept(model)) - tail
+        bases.append(folded)
+        offer(scored(folded, folded.growth))
+    for base in bases:
+        sg = base.model.subgraphs[0]
+        nodes = [_node(base.model, sg, op) for op in sg.operators]
+        bandable = bandable or any(node is not None for node in nodes)
+        bounds = _Bounds(base.model)
+        regions = [(a, b) for a, b in _regions(base.model, nodes)
+                   if like is None or (base.origin[a], base.origin[b]) == (
+                       (like.first, like.inside), (like.last, like.inside))]
+        banded = banded or bool(regions)
+        for a, b in sorted(regions, key=lambda region: (bounds.outside(*region), region)):
+            # A rewrite only adds persistent allocations to those of its base.
+            if bounds.above(a, b, limit - base.growth):
+                continue
+            rows = sg.tensors[nodes[b].output].shape[1]
+            for bands in range(2, min(MAX_BANDS, rows) + 1) if like is None else [like.bands]:
+                rewrite = _band_region(base, nodes, a, b, bands)
+                if rewrite is not None:
+                    offer(scored(rewrite, base.growth))
+    return best, (NO_SMALLER if banded or len(bases) > 1 else
+                  "no strided or pooling operator can run in row bands" if bandable else
+                  "no operator can run in row bands")

@@ -25,7 +25,7 @@ def _report(ag, findings, budget: int, source: str, tflm_arena: int | None, smal
     f = findings
     return {
         "report": "tigris-analysis",
-        "version": 2,
+        "version": 3,
         "model": {
             "name": ag.model_name,
             "format": source,
@@ -493,7 +493,7 @@ def _analyze_pte(path: Path, cpu: str | None, allow_input_overwrite: bool,
         raise click.ClickException(f"{path.name} {result.reason}")
     reason = pte_reason(result, None, None, max_extra_macs)
     if as_json:
-        click.echo(json.dumps({"report": "tigris-analysis", "version": 2,
+        click.echo(json.dumps({"report": "tigris-analysis", "version": 3,
                                "model": {"name": path.name, "format": "pte"},
                                "executorch_export": pte_report(result, cpu, data, reason)},
                               indent=2, ensure_ascii=True, allow_nan=False))
