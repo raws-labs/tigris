@@ -82,3 +82,6 @@ jobs:
       - run: tigris --help
       - name: Run compiler/runtime differential contract
         run: python scripts/crossrepo_contract.py --runtime runtime-source
+      - name: Check random graphs
+        if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+        run: python scripts/crossrepo_contract.py --runtime runtime-source --fuzz 1000 --seed $((GITHUB_RUN_NUMBER * 1000))
