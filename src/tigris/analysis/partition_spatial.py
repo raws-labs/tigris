@@ -1409,12 +1409,11 @@ def _solve_output_tile_2d(
                 cur_h, cur_w = th, tw
         return total
 
-    # The working set of every tile, by height and width.
-    sizes = working_set(np.arange(1, out_h + 1)[:, None], np.arange(1, out_w + 1)[None, :])
-    if sizes[0, 0] > budget:
+    smallest = int(working_set(np.array([1]), np.array([1]))[0])
+    if smallest > budget:
         return TilePlan(
             tileable=False,
-            min_tile_bytes=int(sizes[0, 0]),
+            min_tile_bytes=smallest,
             warnings=[
                 f"Stage {stage.stage_id} minimum 2D {what} still exceeds "
                 f"budget ({budget:,} bytes)"
@@ -1422,9 +1421,14 @@ def _solve_output_tile_2d(
         )
 
     # Maximize tile area (fewest tiles), the lowest such tile. A working set never
-    # shrinks as a tile grows, so the widths that fit a height are the first ones.
-    widths = (sizes <= budget).sum(axis=1)
-    row = int((widths * np.arange(1, out_h + 1)).argmax())
+    # shrinks as a tile grows, so a bisection finds the widest tile of each height.
+    heights = np.arange(1, out_h + 1)
+    widths, above = np.zeros(out_h, dtype=np.int64), np.full(out_h, out_w + 1)
+    while (above - widths > 1).any():
+        middle = np.maximum((widths + above) // 2, 1)
+        fits = working_set(heights, middle) <= budget
+        widths, above = np.where(fits, middle, widths), np.where(fits, above, middle)
+    row = int((widths * heights).argmax())
     best_th, best_tw = row + 1, int(widths[row])
 
     return TilePlan(
@@ -1436,7 +1440,7 @@ def _solve_output_tile_2d(
         halo=receptive_field - 1,
         receptive_field=receptive_field,
         original_height=out_h,
-        tiled_peak_bytes=int(sizes[row, best_tw - 1]),
+        tiled_peak_bytes=int(working_set(np.array([best_th]), np.array([best_tw]))[0]),
         overhead_bytes=0,
         warnings=[],
         band_axis=1,
