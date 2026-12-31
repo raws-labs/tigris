@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from click.testing import CliRunner
+from onnx import TensorProto, helper
 
 from tigris.analysis.memory import TENSOR_ALIGN
 from tigris.analysis.planner import _WORK, Planner
@@ -13,6 +14,8 @@ from tigris.cli import cli
 from tigris.inspection import inspect_file
 from tigris.pipeline import Plans, load, plan
 from tigris.utils import fmt_bytes
+
+from conftest import save_onnx
 
 _TFLITE = Path(__file__).parent / "fixtures" / "tflite"
 _VWW = _TFLITE / "vww_96_int8.tflite"
@@ -59,6 +62,17 @@ def test_both_arenas_fit_the_size_and_the_outputs_are_the_untiled_ones(tmp_path,
         assert sum(_arenas(path)) <= size
         for got, want in zip(run(path), expected, strict=True):
             np.testing.assert_array_equal(got, want)
+
+
+def test_a_size_below_the_smallest_plan_is_refused_without_weights(tmp_path):
+    nodes = [helper.make_node("AveragePool", ["x"], ["p"], kernel_shape=[3, 3]),
+             helper.make_node("Sigmoid", ["p"], ["y"])]
+    path = save_onnx(tmp_path, "weightless", nodes,
+                     [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 32, 32])],
+                     [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 30, 30])])
+    for options in ((), ("--compress", "lz4")):
+        result = _run("compile", path, "-m", "4K", *options, "-o", tmp_path / "plan.tgrs")
+        assert result.exit_code == 1 and "does not fit 4.00 KiB" in result.output
 
 
 def test_the_smallest_plan_found_compiles_and_a_smaller_size_names_it(conv_relu_chain_path, tmp_path):

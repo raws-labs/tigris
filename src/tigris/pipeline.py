@@ -224,7 +224,7 @@ class Plans:
             return {top}
         room = top - (needed or 0)
         parts = {room * i // self.SPLITS // self.align * self.align for i in range(1, self.SPLITS + 1)}
-        return {top, *parts} - {0}
+        return {top, *(part for part in parts if part > 0)}
 
     def _solve(self, fast: int, slow: int, compress: str | None, below=None):
         """The best plan for these pools and the fast bytes its decompressed weights take;

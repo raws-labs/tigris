@@ -66,13 +66,13 @@ from tigris.runtime import Session, check_trace, trace_units
 if __package__:
     from .contract_cases import (
         chains, common, control_flow, convolution, elementwise, matmul, models, movement, qdq,
-        reduction, tiling, tiling_2d,
+        random_graphs, reduction, tiling, tiling_2d,
     )
     from .contract_cases.common import Array, ContractCase, _model, lay_out
 else:
     from contract_cases import (
         chains, common, control_flow, convolution, elementwise, matmul, models, movement, qdq,
-        reduction, tiling, tiling_2d,
+        random_graphs, reduction, tiling, tiling_2d,
     )
     from contract_cases.common import Array, ContractCase, _model, lay_out
 
@@ -1955,6 +1955,12 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
     cases.append(reduction._reduce_all_case(2, True, tiled=True, leading=True))
     cases.extend(movement._leading_index_case(kind, q)
                  for q in (False, True) for kind in ("GatherND", "EmbeddingLookup"))
+    cases.extend(elementwise._matrix_constant_case(quantized=q, shape=shape, other_shape=other)
+                 for q in (False, True) for shape, other in (
+                     ([1, 6, 8, 20], [1, 6, 1, 1]), ([1, 6, 8, 20], [1, 1, 8, 20]), ([1, 48, 1, 20], [1, 1, 1, 20])))
+    cases.extend(elementwise._matrix_constant_case(quantized=q, shape=shape, other_shape=[1, *shape[1:]],
+                                                   reshaped=False)
+                 for q in (False, True) for shape in ([4, 6, 8, 5], [4, 12, 20]))
     tight_cases = [
         models._svdf_case(), models._lstm_case(), *_gru_cases(), *_onnx_lstm_cases(),
         movement._channel_split_case(quantized=True),
@@ -2078,10 +2084,23 @@ def main() -> None:
         type=Path,
         help="Retain generated ONNX, plan, input, and output files in this empty directory",
     )
+    parser.add_argument(
+        "--fuzz",
+        type=int,
+        metavar="COUNT",
+        help="Check COUNT random graphs instead of the fixed cases",
+    )
+    parser.add_argument("--seed", type=int, default=0, help="First seed of --fuzz")
     args = parser.parse_args()
     runtime = args.runtime.resolve()
     if not (runtime / "CMakeLists.txt").is_file():
         raise SystemExit(f"runtime checkout not found: {runtime}")
+
+    if args.fuzz:
+        with tempfile.TemporaryDirectory(prefix="tigris-crossrepo-") as temp:
+            os.environ["TIGRIS_HOST_LIBRARY"] = str(_build_host_library(runtime, Path(temp)))
+            random_graphs.run_random_graphs(args.fuzz, args.seed)
+        return
 
     if args.artifacts:
         work_dir = args.artifacts.resolve()

@@ -16,7 +16,7 @@ import numpy as np
 
 from tigris.graph.subgraphs import CONTROL_FLOW
 from tigris.analysis.lifetime import RESHAPE_OPS, _same_stored_bytes
-from tigris.analysis.broadcast import BINARY_OPS, is_constant, stored_operands
+from tigris.analysis.broadcast import BINARY_OPS, PERIODIC, is_constant, padded, stored_operands
 from tigris import TILE_AXIS_HEIGHT_OR_LENGTH, TILE_AXIS_HW, TILE_AXIS_NONE
 from tigris.emitters.binary.defs import (
     TILE_BAND_KIND_BY_INPUT,
@@ -310,11 +310,11 @@ def _cotileable_skip_operands(
     input-halo rectangle load co-tiles it correctly. Intra-stage operands
     (produced by an earlier op in the stage) are fine - they are not loaded.
 
-    A rank-4 CONSTANT operand (an initializer, e.g. a Concat against a baked
-    tensor) is never a stage input, so it escapes the external same-H/W check;
-    but the 2D executor would still have to co-tile it against the spatial
-    op's input-halo rectangle and cannot tile-offset a full-size constant.
-    Fail closed on any such operand rather than silently emit a wrong result.
+    A CONSTANT Concat operand is never a stage input, so it escapes the
+    external same-H/W check; but the 2D executor would still have to co-tile it
+    against the spatial op's input-halo rectangle and offsets no constant. A
+    binary operator's constant is checked with the band
+    (_ops_read_the_running_band).
     """
     out = ag.tensors.get(op.outputs[0])
     if out is None or len(out.shape) != 4:
@@ -323,7 +323,7 @@ def _cotileable_skip_operands(
     external = set(stage.input_tensors)
     for name in op.inputs:
         info = ag.tensors.get(name)
-        if info is not None and info.is_constant and len(info.shape) == 4:
+        if info is not None and info.is_constant and op.op_type == "Concat":
             return False
         if name in external:
             if info is None or len(info.shape) != 4 or tuple(info.shape[2:4]) != out_hw:
@@ -382,6 +382,10 @@ def _stage_2d_eligible(
     one to one (_ops_read_the_running_band with ``columns``).
     """
     if _stage_io_ranks(ag, stage) != {4}:
+        return False
+    # A tensor in the model's own order has no image width to cut.
+    if any(ag.tensors[name].layout is not Layout.SPATIAL
+           for name in (*stage.input_tensors, *stage.output_tensors)):
         return False
     spatial_count = sum(
         1
@@ -670,21 +674,27 @@ def _independent_band(ag: AnalyzedGraph, op: OpNode, row_tiled: bool = True,
                       leading: int = 0) -> bool:
     """The selected stored band axis survives the operation unchanged."""
     if op.op_type in BINARY_OPS:
-        if leading < 3 or len(op.outputs) != 1 or not op.attrs.get("broadcast_untileable", False):
+        if leading < 3 or len(op.outputs) != 1:
             return False
         target = ag.tensors[op.outputs[0]]
         shape = serialized_shape(target.shape, target.layout)
+        # The row band or the height stripe takes an operator whose constants it can read whole.
+        rows = 1 if target.layout is Layout.SPATIAL and len(shape) > 2 else len(shape) - 2
+        if not op.attrs.get("broadcast_untileable", False) and _reads_constants_whole(ag, op, rows):
+            return False
         axis = leading - 3
-        if not 2 <= len(shape) <= 5 or axis >= len(shape) or shape[axis] <= 1:
+        # The binary kernels take no tile above rank 4.
+        if not 2 <= len(shape) <= 4 or axis >= len(shape) or shape[axis] <= 1:
             return False
         for name in op.inputs:
             info = ag.tensors[name]
-            other = serialized_shape(info.shape, info.layout)
-            if info.dtype == 6 or len(other) > len(shape):
+            if info.dtype == 6 or len(info.shape) > len(shape):
                 return False
-            if not info.is_constant and len(other) != len(shape):
+            if not info.is_constant and len(info.shape) != len(shape):
                 return False
-            other = (1,) * (len(shape) - len(other)) + tuple(other)
+            # A constant is stored in the output's axis order.
+            other = serialized_shape(padded(info.shape, len(shape)),
+                                     target.layout if info.is_constant else info.layout)
             if any(a not in (1, b) for a, b in zip(other, shape)):
                 return False
         return True
@@ -869,21 +879,21 @@ def _leading_band_axis(ag: AnalyzedGraph, op: OpNode, mode: int) -> int:
     return mode - 3
 
 
-def _constant_repeats_every_row(ag: AnalyzedGraph, op: OpNode) -> bool:
-    """Whether a rank-2 binary operator's constant operands read alike in every row.
+def _reads_constants_whole(ag: AnalyzedGraph, op: OpNode, axis: int) -> bool:
+    """Whether a band may hand a binary operator's constants to the kernel whole.
 
-    A row band hands a constant to the kernel whole and unshifted, so one that
-    varies along the rows meets the wrong rows. At rank 2 the runtime prefers
-    the row band to the leading band, which offsets the constant, so such an
-    operator has to leave the row band. Mirrors constant_repeats_every_row in
-    the runtime.
+    ``axis`` is the innermost stored axis the band cuts. The kernel repeats the
+    constant unshifted, so it has to hold one run of the axes behind that one.
+    Any other constant meets the wrong elements or is refused by the kernel,
+    and only the leading band offsets it. Mirrors reads_constant_whole in the
+    runtime.
     """
-    output = ag.tensors.get(op.outputs[0]) if op.outputs else None
-    if (op.op_type not in BINARY_OPS or output is None or len(output.shape) != 2
-            or not any(name and is_constant(ag, name) for name in op.inputs)):
+    if op.op_type not in BINARY_OPS or not any(name and is_constant(ag, name) for name in op.inputs):
         return True
     operands = stored_operands(ag, op)
-    return operands is not None and all(not constant or stored[0] == 1 for _, constant, stored, _ in operands)
+    return operands is not None and all(
+        not constant or (how == PERIODIC and all(extent == 1 for extent in stored[:axis + 1]))
+        for _, constant, stored, how in operands)
 
 
 def _stage_is_row_tiled(
@@ -921,7 +931,7 @@ def _stage_is_row_tiled(
     for op in stage_ops:
         if ((op.op_type not in _ROW_TILING_OPS and not _independent_band(ag, op))
                 or len(op.inputs) < 1 or len(op.outputs) != 1
-                or not _constant_repeats_every_row(ag, op)):
+                or not _reads_constants_whole(ag, op, len(ag.tensors[op.outputs[0]].shape) - 2)):
             return False
         for position, name in enumerate(op.inputs):
             if not name:
@@ -1299,8 +1309,8 @@ def _solve_convtranspose_2d(
     be determined, or when no output tile - not even a 1x1 core - fits budget.
     """
     ct = next(op for op in stage_ops if op.op_type == "ConvTranspose")
-    out_h = _find_output_dim_extent(ag, stage, dim=2, ranks={3, 4})
-    out_w = _find_output_dim_extent(ag, stage, dim=3, ranks={4})
+    out_h = _find_output_dim_extent(ag, stage, axis=1, ranks={3, 4})
+    out_w = _find_output_dim_extent(ag, stage, axis=2, ranks={4})
     if out_h <= 0 or out_w <= 0:
         return TilePlan(
             tileable=False,
@@ -1450,8 +1460,8 @@ def _solve_forward_2d(
          if op_category(op) in (TileCategory.CONV, TileCategory.POOL)),
         None,
     )
-    out_h = _find_output_dim_extent(ag, stage, dim=2, ranks={3, 4})
-    out_w = _find_output_dim_extent(ag, stage, dim=3, ranks={4})
+    out_h = _find_output_dim_extent(ag, stage, axis=1, ranks={3, 4})
+    out_w = _find_output_dim_extent(ag, stage, axis=2, ranks={4})
     in_infos = _stage_rank4_input_infos(ag, stage)
     full_in_h = int(in_infos[0].shape[2])
     full_in_w = int(in_infos[0].shape[3])
@@ -1650,8 +1660,8 @@ def solve_tile_plan(ag: AnalyzedGraph, stage: Stage, budget: int, *,
     rf_h, _ = compute_receptive_field(stage_ops, weight_shapes)
     halo = rf_h - 1
 
-    # Serialized axis 1 of NHWC/NLC is the height or length, source NCHW/NCL dim 2.
-    input_h = _find_source_dim_extent(ag, stage, dim=2, ranks={3, 4})
+    # Stored axis 1 is the height or length.
+    input_h = _find_source_dim_extent(ag, stage, axis=1, ranks={3, 4})
     output_h = _band_output_extent(ag, stage, stage_ops)
     if input_h <= 0 or output_h <= 0:
         return TilePlan(
@@ -1696,7 +1706,7 @@ def solve_tile_plan(ag: AnalyzedGraph, stage: Stage, budget: int, *,
     if (
         not whole_rows
         and _stage_2d_eligible(ag, stage, stage_ops)
-        and _find_source_dim_extent(ag, stage, dim=3, ranks={4}) > 0
+        and _find_source_dim_extent(ag, stage, axis=2, ranks={4}) > 0
     ):
         plan_2d = _solve_forward_2d(ag, stage, stage_ops, budget, rf_h, weight_shapes)
         if plan_2d.tileable:
@@ -1819,19 +1829,20 @@ def _stage_candidates(ag: AnalyzedGraph, stage: Stage, outputs: bool = False) ->
 
 
 def _find_source_dim_extent(
-    ag: AnalyzedGraph, stage: Stage, dim: int, ranks: set[int]
+    ag: AnalyzedGraph, stage: Stage, axis: int, ranks: set[int]
 ) -> int:
-    """A stage's input extent at source-shape ``dim`` among tensors of ``ranks``."""
+    """A stage's input extent along the stored ``axis`` among tensors of ``ranks``."""
     # A one-row operand is broadcast over every band (a per-channel gate), so
     # it does not say how far the band runs while another input does.
     one_row = False
     for name in _stage_candidates(ag, stage):
         info = ag.tensors.get(name)
         if info and len(info.shape) in ranks:
-            if int(info.shape[dim]) == 1:
+            extent = int(serialized_shape(info.shape, info.layout)[axis])
+            if extent == 1:
                 one_row = True
                 continue
-            return int(info.shape[dim])
+            return extent
     if one_row:
         return 1
 
@@ -1839,15 +1850,15 @@ def _find_source_dim_extent(
 
 
 def _find_output_dim_extent(
-    ag: AnalyzedGraph, stage: Stage, dim: int, ranks: set[int]
+    ag: AnalyzedGraph, stage: Stage, axis: int, ranks: set[int]
 ) -> int:
-    """A stage's OUTPUT extent at source-shape ``dim`` among tensors of ``ranks``,
+    """A stage's OUTPUT extent along the stored ``axis`` among tensors of ``ranks``,
     so ConvTranspose tiling grids over the expanded output extent rather than
     the pre-upsample input."""
     for name in _stage_candidates(ag, stage, outputs=True):
         info = ag.tensors.get(name)
         if info and len(info.shape) in ranks:
-            return int(info.shape[dim])
+            return int(serialized_shape(info.shape, info.layout)[axis])
 
     return 0
 
@@ -1859,7 +1870,7 @@ def _band_output_extent(ag: AnalyzedGraph, stage: Stage, stage_ops: list[OpNode]
     spatial = next((op for op in stage_ops
                     if op_category(op) in (TileCategory.CONV, TileCategory.POOL)), None)
     if spatial is None:
-        return _find_output_dim_extent(ag, stage, dim=2, ranks={3, 4})
+        return _find_output_dim_extent(ag, stage, axis=1, ranks={3, 4})
     shape = ag.tensors[spatial.outputs[0]].shape
     return int(shape[2]) if len(shape) in (3, 4) else 0
 
@@ -1948,7 +1959,8 @@ def _ops_read_the_running_band(
     tensor is on the band only with those extents and every op output has
     them. The band input is the first stage input, for the height stripe the
     first that is not one row high. The stripe loads a one-row operand whole,
-    so a binary op there may read one before the first move.
+    so a binary op there may read one before the first move. No executor
+    offsets a constant operand (_reads_constants_whole).
     """
     weight_shapes = _ag_weight_shapes(ag)
     stripe = not carries_operands and not columns
@@ -1975,6 +1987,8 @@ def _ops_read_the_running_band(
             return False
         outputs = [ag.tensors[name] for name in op.outputs
                    if name in ag.tensors and not ag.tensors[name].is_constant]
+        if outputs and not _reads_constants_whole(ag, op, 2 if columns else 1):
+            return False
         category = op_category(op)
         if category is TileCategory.UPSAMPLE or op.op_type == "ConvTranspose" or (
                 category in (TileCategory.CONV, TileCategory.POOL)
@@ -2152,8 +2166,8 @@ def _forward_2d_bytes_read(
     tile reads."""
     in_infos = _stage_rank4_input_infos(ag, stage)
     in_h, in_w = int(in_infos[0].shape[2]), int(in_infos[0].shape[3])
-    out_h = _find_output_dim_extent(ag, stage, dim=2, ranks={3, 4})
-    out_w = _find_output_dim_extent(ag, stage, dim=3, ranks={4})
+    out_h = _find_output_dim_extent(ag, stage, axis=1, ranks={3, 4})
+    out_w = _find_output_dim_extent(ag, stage, axis=2, ranks={4})
     rows = sum(high - low for low, high in _tile_spans(
         stage_ops, out_h, plan.tile_height, in_h, weight_shapes))
     columns = sum(high - low for low, high in _tile_spans(
