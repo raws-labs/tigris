@@ -16,7 +16,7 @@ import numpy as np
 
 from tigris.graph.subgraphs import CONTROL_FLOW
 from tigris.analysis.lifetime import RESHAPE_OPS, _same_stored_bytes
-from tigris.analysis.broadcast import BINARY_OPS, is_constant, padded, stored_operands
+from tigris.analysis.broadcast import BINARY_OPS, PERIODIC, is_constant, padded, stored_operands
 from tigris import TILE_AXIS_HEIGHT_OR_LENGTH, TILE_AXIS_HW, TILE_AXIS_NONE
 from tigris.emitters.binary.defs import (
     TILE_BAND_KIND_BY_INPUT,
@@ -310,11 +310,11 @@ def _cotileable_skip_operands(
     input-halo rectangle load co-tiles it correctly. Intra-stage operands
     (produced by an earlier op in the stage) are fine - they are not loaded.
 
-    A rank-4 CONSTANT operand (an initializer, e.g. a Concat against a baked
-    tensor) is never a stage input, so it escapes the external same-H/W check;
-    but the 2D executor would still have to co-tile it against the spatial
-    op's input-halo rectangle and cannot tile-offset a full-size constant.
-    Fail closed on any such operand rather than silently emit a wrong result.
+    A CONSTANT Concat operand is never a stage input, so it escapes the
+    external same-H/W check; but the 2D executor would still have to co-tile it
+    against the spatial op's input-halo rectangle and offsets no constant. A
+    binary operator's constant is checked with the band
+    (_ops_read_the_running_band).
     """
     out = ag.tensors.get(op.outputs[0])
     if out is None or len(out.shape) != 4:
@@ -323,7 +323,7 @@ def _cotileable_skip_operands(
     external = set(stage.input_tensors)
     for name in op.inputs:
         info = ag.tensors.get(name)
-        if info is not None and info.is_constant and len(info.shape) == 4:
+        if info is not None and info.is_constant and op.op_type == "Concat":
             return False
         if name in external:
             if info is None or len(info.shape) != 4 or tuple(info.shape[2:4]) != out_hw:
@@ -677,13 +677,14 @@ def _independent_band(ag: AnalyzedGraph, op: OpNode, row_tiled: bool = True,
         if leading < 3 or len(op.outputs) != 1:
             return False
         target = ag.tensors[op.outputs[0]]
-        # Matrix rows meet a constant that varies along them only here; a stripe reads it whole.
-        if not op.attrs.get("broadcast_untileable", False) and (
-                target.layout is not Layout.LINEAR or _constant_repeats_every_row(ag, op)):
-            return False
         shape = serialized_shape(target.shape, target.layout)
+        # The row band or the height stripe takes an operator whose constants it can read whole.
+        rows = 1 if target.layout is Layout.SPATIAL and len(shape) > 2 else len(shape) - 2
+        if not op.attrs.get("broadcast_untileable", False) and _reads_constants_whole(ag, op, rows):
+            return False
         axis = leading - 3
-        if not 2 <= len(shape) <= 5 or axis >= len(shape) or shape[axis] <= 1:
+        # The binary kernels take no tile above rank 4.
+        if not 2 <= len(shape) <= 4 or axis >= len(shape) or shape[axis] <= 1:
             return False
         for name in op.inputs:
             info = ag.tensors[name]
@@ -878,18 +879,21 @@ def _leading_band_axis(ag: AnalyzedGraph, op: OpNode, mode: int) -> int:
     return mode - 3
 
 
-def _constant_repeats_every_row(ag: AnalyzedGraph, op: OpNode) -> bool:
-    """Whether a binary operator's constant operands read alike in every row.
+def _reads_constants_whole(ag: AnalyzedGraph, op: OpNode, axis: int) -> bool:
+    """Whether a band may hand a binary operator's constants to the kernel whole.
 
-    A row band hands a constant to the kernel whole and unshifted, so one that
-    varies along the rows or the batch meets the wrong rows. Such an operator
-    leaves the row band for the leading band, which offsets the constant.
+    ``axis`` is the innermost stored axis the band cuts. The kernel repeats the
+    constant unshifted, so it has to hold one run of the axes behind that one.
+    Any other constant meets the wrong elements or is refused by the kernel,
+    and only the leading band offsets it. Mirrors reads_constant_whole in the
+    runtime.
     """
     if op.op_type not in BINARY_OPS or not any(name and is_constant(ag, name) for name in op.inputs):
         return True
     operands = stored_operands(ag, op)
     return operands is not None and all(
-        not constant or all(extent == 1 for extent in stored[:-1]) for _, constant, stored, _ in operands)
+        not constant or (how == PERIODIC and all(extent == 1 for extent in stored[:axis + 1]))
+        for _, constant, stored, how in operands)
 
 
 def _stage_is_row_tiled(
@@ -927,7 +931,7 @@ def _stage_is_row_tiled(
     for op in stage_ops:
         if ((op.op_type not in _ROW_TILING_OPS and not _independent_band(ag, op))
                 or len(op.inputs) < 1 or len(op.outputs) != 1
-                or not _constant_repeats_every_row(ag, op)):
+                or not _reads_constants_whole(ag, op, len(ag.tensors[op.outputs[0]].shape) - 2)):
             return False
         for position, name in enumerate(op.inputs):
             if not name:
@@ -1955,7 +1959,8 @@ def _ops_read_the_running_band(
     tensor is on the band only with those extents and every op output has
     them. The band input is the first stage input, for the height stripe the
     first that is not one row high. The stripe loads a one-row operand whole,
-    so a binary op there may read one before the first move.
+    so a binary op there may read one before the first move. No executor
+    offsets a constant operand (_reads_constants_whole).
     """
     weight_shapes = _ag_weight_shapes(ag)
     stripe = not carries_operands and not columns
@@ -1982,6 +1987,8 @@ def _ops_read_the_running_band(
             return False
         outputs = [ag.tensors[name] for name in op.outputs
                    if name in ag.tensors and not ag.tensors[name].is_constant]
+        if outputs and not _reads_constants_whole(ag, op, 2 if columns else 1):
+            return False
         category = op_category(op)
         if category is TileCategory.UPSAMPLE or op.op_type == "ConvTranspose" or (
                 category in (TileCategory.CONV, TileCategory.POOL)

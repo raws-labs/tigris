@@ -614,8 +614,10 @@ def _broadcast_case(*, op_type: str, quantized: bool, other_shape: list[int],
                         mem_budget="16K")
 
 
-def _matrix_constant_case(*, quantized: bool, shape: list[int], other_shape: list[int]) -> ContractCase:
-    """An Add of a constant to a batch of matrices, which a Reshape leaves in the model's own order."""
+def _matrix_constant_case(*, quantized: bool, shape: list[int], other_shape: list[int],
+                          reshaped: bool = True) -> ContractCase:
+    """An Add of a constant to a batch of matrices, which a Reshape leaves in the model's own order,
+    or to a batch of images or sequences the model takes as its input."""
     rng = np.random.default_rng(31)
     other = rng.uniform(-1.0, 1.0, size=other_shape).astype(np.float32)
     initializers = [numpy_helper.from_array(np.array(shape, dtype=np.int64), "shape")]
@@ -624,25 +626,28 @@ def _matrix_constant_case(*, quantized: bool, shape: list[int], other_shape: lis
             np.round(other / 0.01).astype(np.int8), "other")]
         nodes = [
             *_qdq("input", "inp_s", "inp_z", "x"),
-            helper.make_node("Reshape", ["x", "shape"], ["raw"]),
-            *_qdq("raw", "inp_s", "inp_z", "r"),
+            *([helper.make_node("Reshape", ["x", "shape"], ["raw"]),
+               *_qdq("raw", "inp_s", "inp_z", "r")] if reshaped else []),
             helper.make_node("DequantizeLinear", ["other", "o_s", "o_z"], ["o"]),
-            helper.make_node("Add", ["r", "o"], ["y"]),
+            helper.make_node("Add", ["r" if reshaped else "x", "o"], ["y"]),
             *_qdq("y", "out_s", "out_z", "output"),
         ]
     else:
         initializers.append(numpy_helper.from_array(other, "other"))
         nodes = [
-            helper.make_node("Reshape", ["input", "shape"], ["r"]),
-            helper.make_node("Add", ["r", "other"], ["output"]),
+            *([helper.make_node("Reshape", ["input", "shape"], ["r"])] if reshaped else []),
+            helper.make_node("Add", ["r" if reshaped else "input", "other"], ["output"]),
         ]
-    label = f"{'int8' if quantized else 'float'}_add_matrix_constant_{'x'.join(map(str, shape))}_{'x'.join(map(str, other_shape))}"
+    label = (f"{'int8' if quantized else 'float'}_add_{'matrix' if reshaped else 'batch'}_constant_"
+             f"{'x'.join(map(str, shape))}_{'x'.join(map(str, other_shape))}")
+    input_shape = [1, 960] if reshaped else shape
     model = _model(
-        label, nodes, [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 960])],
+        label, nodes, [helper.make_tensor_value_info("input", TensorProto.FLOAT, input_shape)],
         [helper.make_tensor_value_info("output", TensorProto.FLOAT, shape)], initializers, opset=14)
     return ContractCase(
         label, model, copy.deepcopy(model),
-        {"input": rng.uniform(-1.0, 1.0, size=(1, 960)).astype(np.float32)}, ("Reshape", "Add", "Transpose"),
+        {"input": rng.uniform(-1.0, 1.0, size=input_shape).astype(np.float32)},
+        ("Reshape", "Add", "Transpose") if reshaped else ("Add",),
         mem_budget="640" if quantized else "2K", slow_budget="64K", expect_tiled=True,
         exact_untiled=True, tiled_operators=("Add",))
 

@@ -330,6 +330,20 @@ def test_stage_2d_eligible(build, c, eligible):
     assert _stage_2d_eligible(ag, ag.stages[0], ag.ops) is eligible
 
 
+@pytest.mark.parametrize("constant, eligible", [
+    ((), True), ((256, 1, 1), True), ((1, 256, 1, 1), True), ((256, 1, 256), False), ((1, 256, 1, 256), False),
+    ((256, 1), False), ((256,), False), ((256, 256, 256), False)])
+def test_a_2d_tile_takes_only_a_constant_per_channel(constant, eligible):
+    # The 2D executor offsets no constant, so one that varies along the height or the width,
+    # of any rank, stays out.
+    full = (1, 256, 256, 256)
+    add = OpNode(name="add", op_type="Add", inputs=["input", "k"], outputs=["added"], attrs={})
+    ag = single_stage([add, _conv("added", "output")],
+                      {"input": full, "k": constant, "added": full, "output": full},
+                      ["input"], 256, 256, 256, 24 * 1024, constants=("k",))
+    assert _stage_2d_eligible(ag, ag.stages[0], ag.ops) is eligible
+
+
 def test_pre_spatial_concat_skip_goes_hw():
     # End to end: the admitted pre-spatial concat-skip stage tiles on TILE_AXIS_HW.
     ag = build_high_res_concat_conv_graph(h=256, w=256, c=256, mem_budget=24 * 1024)
