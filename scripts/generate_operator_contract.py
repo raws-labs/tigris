@@ -54,10 +54,11 @@ def render() -> str:
     output += [
         "",
     ]
-    output.append("#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L")
+    output.append("/* A size of -1 stops the build when an opcode differs. */")
     for row in rows:
-        output.append(f"_Static_assert((uint32_t){row.c_name} == {row.opcode}u, \"operator opcode\");")
-    output += ["#endif", ""]
+        name = row.c_name.removeprefix("TIGRIS_OP_").lower()
+        output.append(f"typedef char tigris_opcode_{name}[((uint32_t){row.c_name} == {row.opcode}u) ? 1 : -1];")
+    output.append("")
     for handler in sorted({row.validator for row in rows if row.validator is not None}):
         output += [f"static tigris_error_t {handler}(const tigris_plan_t *plan,",
                    "                                         const tigris_op_t *op, uint16_t op_index);"]

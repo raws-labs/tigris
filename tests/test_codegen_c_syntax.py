@@ -131,6 +131,7 @@ def test_generated_harness_is_valid_c99(
     command = [
         _CC,
         "-std=c99",
+        "-pedantic-errors",
         "-Wall",
         "-Wextra",
         "-Werror",
@@ -163,7 +164,7 @@ def test_generated_core_is_valid_c99(qdq_conv_path, tmp_path, backend, defines):
     header_path.write_text(generate_core_header(plan))
 
     command = [
-        _CC, "-std=c99", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+        _CC, "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
         f"-I{_RUNTIME_INCLUDE}", f"-I{tmp_path}", str(source_path), *defines,
     ]
     if backend == "cmsis-nn":
@@ -185,7 +186,7 @@ def test_generated_core_header_stops_above_plan_alignment(qdq_conv_path, tmp_pat
     source.write_text('#include "generated_core.h"\n')
     for alignment, builds in ((4, True), (16, True), (32, True), (64, False)):
         result = subprocess.run(
-            [_CC, "-std=c99", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+            [_CC, "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
              f"-DTIGRIS_TENSOR_ALIGN={alignment}", f"-I{_RUNTIME_INCLUDE}", f"-I{tmp_path}",
              str(source)],
             text=True, capture_output=True, check=False,
@@ -212,7 +213,7 @@ def test_named_generated_cores_link_together(qdq_conv_path, tmp_path):
         header_path.write_text(generate_core_header(read_binary_plan(plan_data), core_name))
         result = subprocess.run(
             [
-                _CC, "-std=c99", "-c", f"-I{_RUNTIME_INCLUDE}",
+                _CC, "-std=c99", "-pedantic-errors", "-c", f"-I{_RUNTIME_INCLUDE}",
                 f"-I{tmp_path}", str(source_path), "-o", str(object_path),
             ],
             text=True, capture_output=True, check=False,
@@ -243,7 +244,7 @@ def test_bool_harness_and_core_are_valid_c99(tmp_path, kind, quantized):
     for fmt in ("app", "core"):
         source = tmp_path / f"bool_{fmt}.c"
         source.write_text(generate_c(read_binary_plan(data), "reference", output_format=fmt, core_header=header.name))
-        result = subprocess.run([_CC, "-std=c99", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+        result = subprocess.run([_CC, "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
                                  f"-I{_RUNTIME_INCLUDE}", f"-I{tmp_path}", str(source)],
                                 text=True, capture_output=True, check=False)
         assert result.returncode == 0, result.stdout + result.stderr
@@ -257,7 +258,7 @@ def test_stateful_harness_and_core_are_valid_c99(tmp_path, backend):
     header = tmp_path / "generated_core.h"
     header.write_text(generate_core_header(read_binary_plan(data)))
     assert "_STATE_BYTES 48u" in header.read_text()
-    command = [_CC, "-std=c99", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+    command = [_CC, "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
                f"-I{_RUNTIME_INCLUDE}", f"-I{tmp_path}"]
     if backend == "esp-nn":
         stub_dir = tmp_path / "esp-stubs"
@@ -296,8 +297,23 @@ def test_streamed_harness_and_core_are_valid_c99(conv_relu_chain_path, tmp_path,
     assert "these runtime headers predate tigris_input_stream()" in result.stderr
 
 
-def _syntax_check(source: Path, include: Path, tmp_path: Path, backend: str):
-    command = [_CC, "-std=c99", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+@pytest.mark.parametrize("backend", ["reference", "esp-nn", "cmsis-nn"])
+def test_generated_code_stops_below_the_limits_its_plan_needs(qdq_conv_path, tmp_path, backend):
+    """A build that allows fewer tensors than the plan has names the option to set."""
+    plan = read_binary_plan(emit_binary_bytes(plan_model(qdq_conv_path, (4096,))))
+    tensors = len(plan["tensors"])
+    source = tmp_path / "generated-app.c"
+    source.write_text(generate_c(plan, backend))
+    for allowed, builds in ((tensors, True), (tensors - 1, False)):
+        result = _syntax_check(source, _RUNTIME_INCLUDE, tmp_path, backend,
+                               f"-DTIGRIS_MAX_TENSORS={allowed}")
+        assert (result.returncode == 0) == builds, result.stderr
+    assert (f"this plan needs TIGRIS_MAX_TENSORS >= {tensors}; rebuild the runtime with "
+            f"-DTIGRIS_MAX_TENSORS={tensors}") in result.stderr
+
+
+def _syntax_check(source: Path, include: Path, tmp_path: Path, backend: str, *defines: str):
+    command = [_CC, "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
                f"-I{include}", f"-I{tmp_path}"]
     if backend == "esp-nn":
         stub_dir = tmp_path / "esp-stubs"
@@ -307,7 +323,7 @@ def _syntax_check(source: Path, include: Path, tmp_path: Path, backend: str):
         command.extend([f"-I{stub_dir}", "-DTIGRIS_HAS_ESP_NN"])
     elif backend == "cmsis-nn":
         command.append("-DTIGRIS_HAS_CMSIS_NN")
-    return subprocess.run([*command, str(source)], text=True, capture_output=True, check=False)
+    return subprocess.run([*command, *defines, str(source)], text=True, capture_output=True, check=False)
 
 
 @pytest.mark.parametrize("fmt", ["app", "core"])
@@ -349,10 +365,10 @@ _CORE_DRIVER = r"""
 
 #include "generated_core.h"
 
-static _Alignas(32) uint8_t plan_buf[1 << 20];
-static _Alignas(32) uint8_t fast_arena[TIGRIS_CODEGEN_CORE_FAST_ARENA_BYTES];
-static _Alignas(32) uint8_t slow_arena[TIGRIS_CODEGEN_CORE_SLOW_ARENA_BYTES + 1u];
-static _Alignas(32) uint8_t workspace[TIGRIS_CODEGEN_EXECUTOR_WORKSPACE_BYTES];
+static uint8_t plan_buf[1 << 20] __attribute__((aligned(32)));
+static uint8_t fast_arena[TIGRIS_CODEGEN_CORE_FAST_ARENA_BYTES] __attribute__((aligned(32)));
+static uint8_t slow_arena[TIGRIS_CODEGEN_CORE_SLOW_ARENA_BYTES + 1u] __attribute__((aligned(32)));
+static uint8_t workspace[TIGRIS_CODEGEN_EXECUTOR_WORKSPACE_BYTES] __attribute__((aligned(32)));
 static void *tensor_ptrs[TIGRIS_CODEGEN_TENSOR_CAPACITY];
 static uint8_t outputs[3][1 << 16];
 
@@ -443,7 +459,7 @@ def sanitized_runtime(tmp_path_factory):
     def compile_source(source):
         target = build / f"{source.stem}.o"
         result = subprocess.run(
-            [_CC, "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
+            [_CC, "-std=c99", "-pedantic-errors", "-O1", "-g", "-fsanitize=address,undefined",
              "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", f"-I{_RUNTIME_INCLUDE}",
              "-c", str(source), "-o", str(target)],
             text=True, capture_output=True, check=False)
@@ -456,7 +472,7 @@ def sanitized_runtime(tmp_path_factory):
 
 def _sanitized_binary(objects, sources, include: Path, output: Path) -> Path:
     result = subprocess.run(
-        [_CC, "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
+        [_CC, "-std=c99", "-pedantic-errors", "-O1", "-g", "-fsanitize=address,undefined",
          "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", f"-I{_RUNTIME_INCLUDE}",
          f"-I{include}", *map(str, sources), *objects, "-lm", "-o", str(output)],
         text=True, capture_output=True, check=False)
@@ -614,7 +630,7 @@ _TWO_CORES_DRIVER = r"""
 #include "two.h"
 
 #define CORE(core, CORE_) \
-    static _Alignas(32) uint8_t core##_bytes[1 << 16], core##_fast[CORE_##_CORE_FAST_ARENA_BYTES], \
+    static __attribute__((aligned(32))) uint8_t core##_bytes[1 << 16], core##_fast[CORE_##_CORE_FAST_ARENA_BYTES], \
         core##_slow[CORE_##_CORE_SLOW_ARENA_BYTES + 64u], core##_work[CORE_##_EXECUTOR_WORKSPACE_BYTES]; \
     static void *core##_tensors[CORE_##_TENSOR_CAPACITY]; \
     static tigris_plan_t core##_plan; \
@@ -686,6 +702,7 @@ def test_two_cmsis_cores_run_in_turn_unless_both_reserve_scratch(
 
 
 _TILE_FACTS_DUMP = r"""
+#define _POSIX_C_SOURCE 200112L
 #include "tigris.h"
 #include "tigris_loader.h"
 #include <stdio.h>
@@ -701,8 +718,10 @@ int main(int argc, char **argv)
         fseek(file, 0, SEEK_END);
         long size = ftell(file);
         fseek(file, 0, SEEK_SET);
-        uint8_t *buf = aligned_alloc(64, (size_t)(size + 63) / 64 * 64);
-        if (!buf || fread(buf, 1, (size_t)size, file) != (size_t)size) return 3;
+        void *storage = NULL;
+        if (posix_memalign(&storage, 64, (size_t)size) != 0) return 3;
+        uint8_t *buf = storage;
+        if (fread(buf, 1, (size_t)size, file) != (size_t)size) return 3;
         fclose(file);
         tigris_plan_t plan;
         tigris_error_t err = tigris_plan_load(buf, (uint32_t)size, &plan);

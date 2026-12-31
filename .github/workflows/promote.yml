@@ -101,8 +101,8 @@ jobs:
                 -o "$RUNNER_TEMP/pinned/$header"
             done
             echo "plan schema $schema against tigris-cortex-m's runtime pin $pin"
-            printf '#include "tigris.h"\n_Static_assert(TIGRIS_SCHEMA_VERSION_MIN <= SCHEMA && SCHEMA <= TIGRIS_SCHEMA_VERSION, "the runtime tigris-cortex-m pins refuses this plan schema");\n' \
-              | cc -std=c11 -fsyntax-only -DSCHEMA="$schema" -I "$RUNNER_TEMP/pinned" -x c -
+            printf '#include "tigris.h"\n#if SCHEMA < TIGRIS_SCHEMA_VERSION_MIN || SCHEMA > TIGRIS_SCHEMA_VERSION\n#error "the runtime tigris-cortex-m pins refuses this plan schema"\n#endif\n' \
+              | cc -std=c99 -fsyntax-only -DSCHEMA="$schema" -I "$RUNNER_TEMP/pinned" -x c -
           fi
 
       - name: Check that CI passed on the commit

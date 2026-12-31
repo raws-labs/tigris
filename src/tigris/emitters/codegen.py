@@ -92,9 +92,10 @@ def _build_limit_assertions(plan: dict) -> str:
     fails while there is still a compiler to say it to.
     """
     lines = [
-        f'_Static_assert({name} >= {value}u,\n'
-        f'    "this plan needs {name} >= {value}; rebuild the runtime with '
-        f'-D{name}={value}");'
+        f'#if {name} < {value}u\n'
+        f'#error "this plan needs {name} >= {value}; rebuild the runtime with '
+        f'-D{name}={value}"\n'
+        "#endif"
         for name, value in zip(BUILD_LIMIT_DEFAULTS, build_limits_needed(plan))
         if value > 0
     ]
