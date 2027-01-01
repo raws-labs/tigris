@@ -715,10 +715,58 @@ def test_spatial_mean_without_kept_axes_runs_as_a_global_pool(tmp_path, axes_inp
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize("quantized", [False, True], ids=["float", "int8"])
+@pytest.mark.parametrize("kind, length, attrs", [
+    ("GlobalAveragePool", 1, {}), ("GlobalMaxPool", 1, {}),
+    ("MaxPool", 128, {"kernel_shape": [3], "strides": [2], "pads": [1, 1]}),
+    ("AveragePool", 64, {"kernel_shape": [5], "strides": [4], "pads": [2, 1]}),
+    ("ConvTranspose", 513, {"kernel_shape": [4], "strides": [2], "pads": [1, 0]}),
+], ids=lambda value: value if isinstance(value, str) else "")
+def test_one_dimensional_pools_and_transposed_convolutions_match_onnx_runtime(
+        tmp_path, kind, length, attrs, quantized):
+    """Over a width of one, whole and in bands of rows that the signal needs at 1 KiB."""
+    import onnxruntime as ort
+    from onnx import TensorProto, helper, numpy_helper
+
+    rng = np.random.default_rng(6)
+    initializers, inputs, nodes = [], ["input"], []
+    if kind == "ConvTranspose":
+        initializers.append(numpy_helper.from_array(rng.normal(scale=0.2, size=(4, 4, 4)).astype(np.float32), "w"))
+        inputs.append("w")
+    if quantized:
+        initializers += [numpy_helper.from_array(np.float32(0.02), "s"), numpy_helper.from_array(np.int8(0), "z")]
+        nodes += [helper.make_node("QuantizeLinear", ["input", "s", "z"], ["q"]),
+                  helper.make_node("DequantizeLinear", ["q", "s", "z"], ["x"])]
+        inputs[0] = "x"
+        if kind == "ConvTranspose":
+            initializers[0] = numpy_helper.from_array(rng.integers(-100, 100, (4, 4, 4)).astype(np.int8), "wq")
+            initializers.append(numpy_helper.from_array(np.float32(0.004), "ws"))
+            nodes.append(helper.make_node("DequantizeLinear", ["wq", "ws", "z"], ["w"]))
+    nodes.append(helper.make_node(kind, inputs, ["f" if quantized else "output"], **attrs))
+    if quantized:
+        nodes += [helper.make_node("QuantizeLinear", ["f", "s", "z"], ["fq"]),
+                  helper.make_node("DequantizeLinear", ["fq", "s", "z"], ["output"])]
+    source = save_onnx(tmp_path, "signal", nodes,
+                       [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 4, 256])],
+                       [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 4, length])],
+                       initializers, opset=17, ir_version=8)
+    x = rng.uniform(-2, 2, (1, 4, 256)).astype(np.float32)
+    expected = ort.InferenceSession(str(source), providers=["CPUExecutionProvider"]).run(None, {"input": x})[0]
+    # A global maximum reads the signal whole.
+    for budget in ("64K", "64K+64K" if kind == "GlobalMaxPool" else "1K+64K"):
+        plan = tmp_path / "signal.tgrs"
+        result = CliRunner().invoke(cli, ["compile", str(source), "-m", budget, "-o", str(plan)])
+        assert result.exit_code == 0, result.output
+        with Session(plan) as session:
+            actual = session.run({"input": x.transpose(0, 2, 1)})["output"]
+        np.testing.assert_allclose(actual.transpose(0, 2, 1), expected, rtol=1e-5,
+                                   atol=0.0201 if quantized else 1e-5)
+
+
 @pytest.mark.parametrize("form", ["depthwise", "dilated_depthwise", "multiplier", "no_kernel_shape",
                                   "no_kernel_shape_stride_1"])
 def test_one_dimensional_convolutions_match_onnx_runtime(tmp_path, form):
-    """A grouped 1D convolution runs as a 2D depthwise over a height of one; a
+    """A grouped 1D convolution runs as a 2D depthwise over a width of one; a
     1D convolution that leaves kernel_shape to its weight is still 1D."""
     import onnx
     import onnxruntime as ort

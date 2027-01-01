@@ -1789,11 +1789,11 @@ def test_an_int8_product_needs_its_weight_scales_along_the_output_channels(
     (helper.make_node("Conv", ["x", "w"], ["y"], pads=[1] * 6, name="window"),
      [1, 2, 4, 8, 8], [1, 4, 4, 8, 8], [numpy_helper.from_array(np.ones((4, 2, 3, 3, 3), np.float32), "w")],
      "Conv needs rank-4 input and output"),
-    (helper.make_node("MaxPool", ["x"], ["y"], kernel_shape=[2], strides=[2], name="window"),
-     [1, 4, 16], [1, 4, 8], [], "MaxPool needs rank-4 input and output"),
-    (helper.make_node("AveragePool", ["x"], ["y"], kernel_shape=[2], strides=[2], name="window"),
-     [1, 4, 16], [1, 4, 8], [], "AveragePool needs rank-4 input and output"),
-], ids=["conv3d", "maxpool1d", "averagepool1d"])
+    (helper.make_node("MaxPool", ["x"], ["y"], kernel_shape=[2, 2, 2], strides=[2, 2, 2], name="window"),
+     [1, 4, 8, 8, 8], [1, 4, 4, 4, 4], [], "MaxPool needs rank-4 input and output"),
+    (helper.make_node("AveragePool", ["x"], ["y"], kernel_shape=[2, 2, 2], strides=[2, 2, 2], name="window"),
+     [1, 4, 8, 8, 8], [1, 4, 4, 4, 4], [], "AveragePool needs rank-4 input and output"),
+], ids=["conv3d", "maxpool3d", "averagepool3d"])
 def test_a_window_outside_the_kernels_rank_is_refused(tmp_path, node, x, y, init, reason):
     path = save_onnx(tmp_path, "window", [node], [_vi("x", x)], [_vi("y", y)], init)
     assert _issues(path) == [f"window ({node.op_type}: {reason})"]

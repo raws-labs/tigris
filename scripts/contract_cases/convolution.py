@@ -146,6 +146,48 @@ def _conv1d_case() -> ContractCase:
     )
 
 
+def _signal_case(*, quantized: bool) -> ContractCase:
+    """The 1D operators that run as 2D over a width of one: a depthwise and a
+    transposed convolution, and each pool."""
+    rng = np.random.default_rng(31)
+    steps = [
+        ("depthwise", "Conv", (6, 1, 9), dict(kernel_shape=[9], pads=[4, 4], group=6)),
+        ("dilated", "Conv", (6, 1, 3), dict(kernel_shape=[3], pads=[2, 2], dilations=[2], group=6)),
+        ("max", "MaxPool", None, dict(kernel_shape=[3], strides=[2], pads=[1, 1])),
+        ("up", "ConvTranspose", (6, 6, 4), dict(kernel_shape=[4], strides=[2], pads=[1, 1])),
+        ("average", "AveragePool", None, dict(kernel_shape=[4], strides=[4])),
+        ("output", "GlobalAveragePool", None, {}),
+    ]
+    nodes, initializers, source = [], [], "input"
+    if quantized:
+        initializers += _scalars(a=(0.02, 0), w=(0.008, 0))
+        nodes += _qdq("input", "a_s", "a_z", "x")
+        source = "x"
+    for name, kind, shape, attrs in steps:
+        inputs = [source]
+        if shape:
+            initializers.append(numpy_helper.from_array(
+                rng.uniform(-1, 1, shape).astype(np.float32) / (shape[1] * shape[2]) ** 0.5, f"{name}_w"))
+            inputs.append(f"{name}_w")
+            if quantized:
+                nodes += _qdq(f"{name}_w", "w_s", "w_z", f"{name}_wdq")
+                inputs[1] = f"{name}_wdq"
+        target = f"{name}_raw" if quantized else name
+        nodes.append(helper.make_node(kind, inputs, [target], **attrs))
+        if quantized:
+            nodes += _qdq(target, "a_s", "a_z", name)
+        source = name
+    model = _model("signal", nodes, [_vi("input", [1, 6, 256])], [_vi("output", [1, 6, 1])], initializers)
+    return ContractCase(
+        f"{'int8' if quantized else 'float'}_signal", model, model,
+        {"input": rng.uniform(-2, 2, (1, 6, 256)).astype(np.float32)},
+        ("Reshape", "DepthwiseConv", "DepthwiseConv", "MaxPool", "ConvTranspose", "AveragePool",
+         "GlobalAveragePool", "Reshape"),
+        mem_budget="2K", slow_budget="64K", expect_tiled=True, expect_chain=quantized, expect_line_buffered=quantized,
+        reference_unoptimized=quantized,
+    )
+
+
 def _channel_bias_add_case(*, producer_has_bias: bool) -> ContractCase:
     """A per-channel constant Add must reach the same values as its own graph.
 
