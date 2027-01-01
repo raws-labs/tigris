@@ -803,10 +803,42 @@ def test_operators_between_two_products_run_without_transposes(tmp_path, middle)
         np.testing.assert_allclose(actual.transpose(0, 2, 1), expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("kind", ["Add", "MatMul", "Mul"])
+@pytest.mark.parametrize("kind", ["Split", "ReduceMax"])
+def test_a_split_and_a_maximum_run_in_a_float_section(tmp_path, kind):
+    """Neither needs a scale in float32, and the sizes of a Split are int64."""
+    import onnxruntime as ort
+    from onnx import TensorProto, helper, numpy_helper
+
+    step, width = {
+        "Split": ([helper.make_node("Split", ["f", "sizes"], ["a", "b"], axis=1),
+                   helper.make_node("Sub", ["a", "b"], ["r"])], 4),
+        "ReduceMax": ([helper.make_node("ReduceMax", ["f"], ["r"], axes=[1], keepdims=1)], 1)}[kind]
+    source = save_onnx(
+        tmp_path, "section",
+        [helper.make_node("QuantizeLinear", ["input", "s", "z"], ["q"]),
+         helper.make_node("DequantizeLinear", ["q", "s", "z"], ["x"]),
+         helper.make_node("Softmax", ["x"], ["f"], axis=-1), *step,
+         helper.make_node("QuantizeLinear", ["r", "s", "z"], ["rq"]),
+         helper.make_node("DequantizeLinear", ["rq", "s", "z"], ["output"])],
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 8, 6])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, width, 6])],
+        [numpy_helper.from_array(np.float32(0.02), "s"), numpy_helper.from_array(np.int8(0), "z"),
+         numpy_helper.from_array(np.array([4, 4], np.int64), "sizes")], opset=17, ir_version=8)
+    x = np.random.default_rng(8).uniform(-2, 2, (1, 8, 6)).astype(np.float32)
+    expected = ort.InferenceSession(str(source), providers=["CPUExecutionProvider"]).run(None, {"input": x})[0]
+    plan = tmp_path / "section.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "64K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    with Session(plan) as session:
+        # The runtime stores rank-3 activations channels-last.
+        actual = session.run({"input": x.transpose(0, 2, 1).copy()})["output"]
+    np.testing.assert_allclose(actual.transpose(0, 2, 1), expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["Add", "MatMul", "Mul", "Sigmoid"])
 def test_an_operator_with_one_unencoded_operand_runs_in_float(tmp_path, kind):
-    """The quantizer left one operand without a scale: the other is
-    dequantized, the operator runs in float32 and its result is quantized."""
+    """The quantizer left an operand without a scale: the other is dequantized,
+    the operator runs in float32 and its result is quantized."""
     import onnxruntime as ort
     from onnx import TensorProto, helper, numpy_helper
 
@@ -814,8 +846,9 @@ def test_an_operator_with_one_unencoded_operand_runs_in_float(tmp_path, kind):
         tmp_path, "mixed",
         [helper.make_node("QuantizeLinear", ["input", "s", "z"], ["q"]),
          helper.make_node("DequantizeLinear", ["q", "s", "z"], ["x"]),
-         helper.make_node("Softmax", ["x"], ["unencoded"], axis=-1),
-         helper.make_node(kind, ["unencoded", "x"], ["f"]),
+         (helper.make_node("Add", ["x", "x"], ["unencoded"]) if kind == "Sigmoid" else
+          helper.make_node("Softmax", ["x"], ["unencoded"], axis=-1)),
+         helper.make_node(kind, ["unencoded"] if kind == "Sigmoid" else ["unencoded", "x"], ["f"]),
          helper.make_node("QuantizeLinear", ["f", "t", "z"], ["fq"]),
          helper.make_node("DequantizeLinear", ["fq", "t", "z"], ["output"])],
         [helper.make_tensor_value_info("input", TensorProto.FLOAT, [8, 8])],

@@ -44,49 +44,24 @@ def acos_model_path(tmp_path):
 
 @pytest.fixture
 def mixed_dtype_model_path(tmp_path):
-    """An int8 Tanh that reads a float32 model input cannot run in an int8 plan."""
-    quant_input = helper.make_tensor_value_info(
-        "quant_input", TensorProto.FLOAT, [1, 4]
-    )
-    float_input = helper.make_tensor_value_info(
-        "float_input", TensorProto.FLOAT, [1, 4]
-    )
-    quant_output = helper.make_tensor_value_info(
-        "quant_output", TensorProto.FLOAT, [1, 4]
-    )
-    float_output = helper.make_tensor_value_info(
-        "float_output", TensorProto.FLOAT, [1, 4]
-    )
-    scale = numpy_helper.from_array(np.array([0.1], np.float32), "scale")
-    zero_point = numpy_helper.from_array(np.array([0], np.int8), "zero_point")
+    """The runtime looks up float32 values only in a float32 plan, so an int8
+    model with a float32 embedding has no plan."""
     nodes = [
-        helper.make_node(
-            "QuantizeLinear",
-            ["quant_input", "scale", "zero_point"],
-            ["quantized_input"],
-        ),
-        helper.make_node(
-            "DequantizeLinear",
-            ["quantized_input", "scale", "zero_point"],
-            ["dequantized_input"],
-        ),
-        helper.make_node(
-            "Tanh", ["float_input"], ["quantized_relu"]
-        ),
-        helper.make_node(
-            "QuantizeLinear",
-            ["quantized_relu", "scale", "zero_point"],
-            ["quantized_output"],
-        ),
-        helper.make_node(
-            "DequantizeLinear",
-            ["quantized_output", "scale", "zero_point"],
-            ["quant_output"],
-        ),
-        helper.make_node("Relu", ["dequantized_input"], ["float_output"]),
+        helper.make_node("QuantizeLinear", ["quant_input", "scale", "zero_point"], ["quantized_input"]),
+        helper.make_node("DequantizeLinear", ["quantized_input", "scale", "zero_point"], ["dequantized_input"]),
+        helper.make_node("Gather", ["table", "index"], ["embedded"], axis=0),
+        helper.make_node("Add", ["dequantized_input", "embedded"], ["sum"]),
+        helper.make_node("QuantizeLinear", ["sum", "scale", "zero_point"], ["quantized_output"]),
+        helper.make_node("DequantizeLinear", ["quantized_output", "scale", "zero_point"], ["quant_output"]),
     ]
-    return save_onnx(tmp_path, "mixed_dtype", nodes, [quant_input, float_input],
-                     [quant_output, float_output], [scale, zero_point], ir_version=8, check=True)
+    return save_onnx(tmp_path, "mixed_dtype", nodes,
+                     [helper.make_tensor_value_info("quant_input", TensorProto.FLOAT, [1, 4]),
+                      helper.make_tensor_value_info("index", TensorProto.INT32, [1])],
+                     [helper.make_tensor_value_info("quant_output", TensorProto.FLOAT, [1, 4])],
+                     [numpy_helper.from_array(np.array([0.1], np.float32), "scale"),
+                      numpy_helper.from_array(np.array([0], np.int8), "zero_point"),
+                      numpy_helper.from_array(np.ones((3, 4), np.float32), "table")],
+                     ir_version=8, check=True)
 
 
 def test_normalized_unknown_operator_is_reported(acos_model_path):
@@ -148,7 +123,7 @@ def test_mixed_activation_dtypes_are_never_reported_deployable(
     findings = compute_findings(graph)
 
     assert not validation.supported
-    assert validation.issues == ("float32 input float_input must not be read by an int8 operator",)
+    assert validation.issues == ("float32 result dequantized_input must not be read by another operator",)
     assert findings.verdict == "needs_work"
     assert findings.dtype_errors
     with pytest.raises(
@@ -222,7 +197,7 @@ def test_an_output_no_operator_computes_leaves_dtype_errors_reported(mixed_dtype
     graph.model_outputs.append("scale")
     findings = compute_findings(graph)
     assert findings.output_errors == ["output 'scale' is not computed by any operator"]
-    assert findings.dtype_errors == ["float32 input float_input must not be read by an int8 operator"]
+    assert findings.dtype_errors == ["float32 result dequantized_input must not be read by another operator"]
     assert findings.verdict == "needs_work"
     # The output error is the cause analyze and compile state.
     assert verdict_lines(findings, graph.mem_budget, graph) == [

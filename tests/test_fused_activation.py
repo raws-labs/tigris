@@ -221,7 +221,7 @@ def test_quantized_intermediate_blocks_fusion(tmp_path):
     ]
     ag = _load(tmp_path, "quantized_edge", nodes, X, Y, initializers)
 
-    assert [op.op_type for op in ag.ops] == ["Add", "Relu"]
+    assert [op.op_type for op in ag.ops] == ["Add", "Quantize", "Relu"]
     assert "fused_activation" not in ag.ops[0].attrs
 
 
