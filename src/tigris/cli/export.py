@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+from collections import Counter
 from pathlib import Path
 
 import click
@@ -25,6 +26,10 @@ def _signed(value: int) -> str:
     return ("+" if value > 0 else "-" if value < 0 else "") + fmt_bytes(abs(value))
 
 
+def _span(noun: str, first: int, last: int) -> str:
+    return f"{noun} {first}" if first == last else f"{noun}s {first}-{last}"
+
+
 def _macs(result) -> str:
     return f", {100 * result.extra_macs / result.macs:+.2f}% MACs" if result.macs else ""
 
@@ -42,7 +47,7 @@ def export_line(result) -> list[str]:
             text.dim(f"head {fmt_bytes(result.arena_before)} -> "
                      f"{fmt_bytes(result.arena_after)}, persistent "
                      f"{_signed(result.persistent_growth)}"
-                     + (_macs(result) if result.region is not None else "") + kernels)]
+                     + (_macs(result) if result.regions else "") + kernels)]
 
 
 def export_report(result) -> dict:
@@ -55,8 +60,8 @@ def export_report(result) -> dict:
         "arena_head_after_bytes": result.arena_after if written else None,
         "persistent_growth_bytes": result.persistent_growth if written else None,
         "change_bytes": result.change if written else None,
-        "region": list(result.region) if written and result.region is not None else None,
-        "bands": result.bands if written and result.region is not None else None,
+        "regions": [{"first": r.first, "last": r.last, "bands": r.bands, "inside": r.inside}
+                    for r in result.regions],
         "pads_folded": result.folded if written else None,
         "macs": result.macs if planned else None,
         "extra_macs": result.extra_macs if written else None,
@@ -368,15 +373,18 @@ def _export_tflite(path: Path, data: bytes, output: str | None, target: str, req
             "an unchanged copy" if copy is data else
             "a copy with its weights inside the FlatBuffer"))
         return LIMIT_NOT_MET if require_gain else 0
-    done = []
-    if result.region is not None:
-        first, last = result.region
-        span = f"operator {first}" if first == last else f"operators {first}-{last}"
-        done.append(f"{span} computed in {result.bands} row bands" + _macs(result))
+    # The same rewrite in several bands of a region is one row.
+    alike = Counter((r.first, r.last, r.bands, r.inside) for r in result.regions)
+    rows = [[_span("operator", first, last), f"{bands} row bands" + ("" if inside is None else (
+        f", in {plural(count, 'band')} of "
+        + _span("operator", result.regions[inside].first, result.regions[inside].last)))]
+        for (first, last, bands, inside), count in alike.items()]
+    if result.regions:
+        rows.append(["extra MACs", pte_percent(result.extra_macs, result.macs)])
     if result.folded:
-        done.append(f"{plural(result.folded, 'PAD operator')} folded "
-                    "into convolutions")
-    text.echo("; ".join(done) + f"; {result.operators_after} operators after export")
+        rows.append(["folded", f"{plural(result.folded, 'PAD operator')} into convolutions"])
+    rows.append(["operators after", str(result.operators_after)])
+    text.section("rewrite", rows)
     rows = [["head", fmt_bytes(result.arena_after),
              text.dim(f"{fmt_bytes(result.arena_before)} before")],
             ["persistent", _signed(result.persistent_growth), ""],
@@ -418,9 +426,7 @@ def _export_pte(path: Path, data: bytes, output: str | None, cpu: str | None,
         return LIMIT_NOT_MET if require_gain else 0
     rows = []
     for region in result.regions:
-        span = (f"instruction {region.first}" if region.first == region.last
-                else f"instructions {region.first}-{region.last}")
-        rows.append([span, f"{region.bands} row bands"
+        rows.append([_span("instruction", region.first, region.last), f"{region.bands} row bands"
                      + (", output in place" if region.in_place else "")])
     rows.append(["extra MACs", pte_percent(result.extra_macs, result.macs)])
     rows.append(["instructions after", str(result.instructions_after)])

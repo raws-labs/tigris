@@ -617,7 +617,7 @@ def test_analyze_reports_the_smallest_budget_and_compiles_both_ends(
     path = str(_cli_model(model, tmp_path, conv_relu_chain_path, qdq_conv_path))
     options = [*(word for pool in pools for word in ("-m", pool)), *rest]
     report = json.loads(CliRunner().invoke(cli, ["analyze", path, *options, "--json"]).output)
-    assert report["version"] == 2 and "budgets_tried" not in report
+    assert report["version"] == 3 and "budgets_tried" not in report
     fit = report["smallest_fit"]
     smallest, below, slow = fit["budget_bytes"], fit["below_bytes"], fit["slow_budget_bytes"]
     assert slow == parse_size(pools[1])

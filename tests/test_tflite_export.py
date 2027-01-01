@@ -29,6 +29,7 @@ from tigris.frontends.tflite import Window, window
 from tigris.frontends.tflite_export import (
     DESCRIPTION,
     Export,
+    Region,
     _conv_geometry,
     _host_exact,
     _kind,
@@ -283,6 +284,23 @@ def _row_constant(kind="ADD", shape=(1, 64, 32)):
     return b.model(x, b.conv(y, 4, 1, scale=0.1, zero_point=1))
 
 
+def _two_peaks():
+    """Two inverted residual blocks, the second one smaller, with a nearest-neighbor
+    resize no region holds between them."""
+    b = _Builder(17)
+    x = b.activation([1, 32, 32, 8], 0.04, -5)
+
+    def block(y, expanded):
+        y = b.conv(y, expanded, 1, activation=3, scale=0.03, zero_point=-128)
+        y = b.conv(y, 0, 3, 2, activation=3, depthwise=True, scale=0.03, zero_point=-128)
+        return b.conv(y, 8, 1, scale=0.05, zero_point=3)
+
+    size = b.constant(np.array([24, 24], np.int32), _INT32)
+    y = b.operator("RESIZE_NEAREST_NEIGHBOR", [block(x, 48), size],
+                   b.activation([1, 24, 24, 8], 0.05, 3), 74, {0: ("?", False), 1: ("?", False)})
+    return b.model(x, block(y, 64))
+
+
 def _with_output(data: bytes, name: bytes) -> bytes:
     """The model with the tensor `name` added to its outputs."""
     model = tw.read(data)
@@ -292,12 +310,12 @@ def _with_output(data: bytes, name: bytes) -> bytes:
 
 
 @pytest.mark.parametrize("build", [_inverted_residual, _stem, _same_padding, _residual,
-                                   _grouped, _row_constant])
+                                   _grouped, _row_constant, _two_peaks])
 def test_exported_model_runs_bit_exact_in_the_predicted_arena(build, tflite_micro, tmp_path):
     data = build()
     result = export(data)
     assert result.data is not None, result.reason
-    assert result.region is not None and 2 <= result.bands <= 10
+    assert result.regions and all(2 <= region.bands <= 10 for region in result.regions)
     assert result.arena_after < result.arena_before == tflm_tensor_arena(data)
     rng = np.random.default_rng(7)
     shape = tw.read(data).subgraphs[0].tensors[0].shape
@@ -311,7 +329,7 @@ def test_exported_model_runs_bit_exact_in_the_predicted_arena(build, tflite_micr
                                         - persistent(tw.read(data), _TARGET))
     # The banded region's own output, exposed, matches as well as the model's.
     graph = tw.read(data).subgraphs[0]
-    name = graph.tensors[graph.operators[result.region[1]].outputs[0]].name
+    name = graph.tensors[graph.operators[result.regions[0].last].outputs[0]].name
     _, _, expected = _tflm(_with_output(data, name), inputs, tmp_path, "expected")
     _, _, actual = _tflm(_with_output(result.data, name), inputs, tmp_path, "actual")
     assert sorted(expected) == sorted(actual) and len(expected) == 2 * len(inputs)
@@ -321,11 +339,21 @@ def test_exported_model_runs_bit_exact_in_the_predicted_arena(build, tflite_micr
 
 
 @pytest.mark.parametrize("build", [_inverted_residual, _stem, _same_padding, _residual,
-                                   _grouped, _row_constant])
+                                   _grouped, _row_constant, _two_peaks])
 def test_the_added_macs_are_what_the_written_model_adds(build):
     result = export(build())
     assert result.extra_macs > 0
     assert export(result.data).macs - result.macs == result.extra_macs
+
+
+@pytest.mark.parametrize(("build", "regions"), [
+    (_two_peaks, [(0, 1, 4, None), (4, 5, 3, None), (0, 1, 2, 0), (0, 1, 2, 0)]),
+    (_same_padding, [(0, 1, 4, None), (0, 1, 2, 0), (0, 1, 2, 0)])])
+def test_one_export_bands_every_region_that_saves(build, regions):
+    result = export(build())
+    assert [(r.first, r.last, r.bands, r.inside) for r in result.regions] == regions
+    # Nothing is left for a second export.
+    assert export(result.data).data is None
 
 
 def _resized():
@@ -344,12 +372,13 @@ def _resized():
 
 @pytest.mark.parametrize("source", ["vww_96_int8.tflite", "pretrainedResnet_quant.tflite",
                                     _inverted_residual, _stem, _same_padding, _residual,
-                                    _row_constant, _resized])
-def test_the_search_bounds_skip_only_candidates_that_lose(source, monkeypatch):
+                                    _row_constant, _resized, _two_peaks])
+def test_the_search_finds_what_trying_every_candidate_finds(source, monkeypatch):
     data = source() if callable(source) else (FIXTURES / source).read_bytes()
     bounded = export(data)
     assert bounded.data is not None
-    monkeypatch.setattr("tigris.frontends.tflite_export._worse", lambda *args: False)
+    monkeypatch.setattr(tflite_export._Bounds, "above", lambda *args: False)
+    monkeypatch.setattr(tflite_export, "arena", lambda model, kept=None, limit=None: arena(model, kept))
     assert export(data) == bounded
 
 
@@ -357,7 +386,7 @@ def test_the_search_bounds_skip_only_candidates_that_lose(source, monkeypatch):
                                              ("ADD", (1, 64, 64, 32))])
 def test_a_constant_that_varies_over_rows_keeps_its_operator_out_of_a_region(kind, shape):
     result = export(_row_constant(kind, shape))
-    assert result.region is None or not result.region[0] <= 1 <= result.region[1]
+    assert not any(region.first <= 1 <= region.last for region in result.regions)
 
 
 def test_files_packed_behind_the_model_are_kept():
@@ -788,7 +817,7 @@ def test_a_model_with_scratch_buffers_the_arena_model_does_not_size_is_not_expor
 
 def test_the_bands_leave_no_pad_that_a_convolution_can_hold():
     written = export((FIXTURES / "vww_96_int8.tflite").read_bytes())
-    assert written.region is not None
+    assert written.regions
     assert tflite_export._fold_pads(tw.read(written.data))[1] == list(range(written.operators_after))
 
 
@@ -797,12 +826,12 @@ def test_a_pad_equal_to_same_padding_is_folded(tflite_micro, tmp_path):
     x = b.activation([1, 16, 16, 8], 0.04, -5)
     data = b.model(x, b.conv(b.pad(x, 1, 1, 1, 1), 0, 3, padding=1, depthwise=True))
     result = export(data)
-    assert (result.folded, result.region, result.operators_after) == (1, None, 1)
+    assert (result.folded, result.regions, result.operators_after) == (1, [], 1)
     # A fold alone: no region, no bands, no added MACs.
     assert export_report(result) == {
         "arena_head_before_bytes": 4640, "arena_head_after_bytes": 4096,
-        "persistent_growth_bytes": -112, "change_bytes": -656, "region": None,
-        "bands": None, "pads_folded": 1, "macs": 18432, "extra_macs": 0,
+        "persistent_growth_bytes": -112, "change_bytes": -656, "regions": [],
+        "pads_folded": 1, "macs": 18432, "extra_macs": 0,
         "target": "arm-none-eabi", "reason": None}
     inputs = [np.random.default_rng(8).integers(-128, 128, (1, 16, 16, 8), dtype=np.int8)]
     _, tail_before, expected = _tflm(data, inputs, tmp_path, "before")
@@ -839,7 +868,7 @@ def test_no_band_reads_only_padding_rows(rows, stride, top, bottom, tflite_micro
     x = b.activation([1, rows, rows, 128], 0.04, -5)
     data = b.model(x, b.conv(b.pad(x, top, bottom, 1, 1), 32, 1, stride, padding=1))
     result = export(data)
-    assert result.data is not None and result.bands >= 2, result.reason
+    assert result.data is not None and result.regions, result.reason
     assert all(d > 0 for t in tw.read(result.data).subgraphs[0].tensors for d in t.shape)
     model = tmp_path / "padded.tflite"
     model.write_bytes(data)
@@ -857,9 +886,9 @@ def test_no_band_reads_only_padding_rows(rows, stride, top, bottom, tflite_micro
 def test_export_never_writes_a_tensor_without_rows(monkeypatch):
     band_region = tflite_export._band_region
 
-    def emptied(model, *args):
-        rewrite = band_region(model, *args)
-        added = rewrite.model.subgraphs[0].tensors[len(model.subgraphs[0].tensors):]
+    def emptied(base, *args):
+        rewrite = band_region(base, *args)
+        added = rewrite.model.subgraphs[0].tensors[len(base.model.subgraphs[0].tensors):]
         next(t for t in added if len(t.shape) == 4).shape[1] = 0
         return rewrite
 
@@ -1087,20 +1116,28 @@ def test_export_command_writes_the_model_and_reports_the_arena(tmp_path):
     assert result.exit_code == 0, result.output
     lines = result.output.splitlines()
     assert lines[0] == "vww_96_int8.tflite   31 operators"
-    assert lines[1].startswith("operators 2-3 computed in 4 row bands")
+    assert lines[1:7] == ["", "rewrite", "  operators 2-3     4 row bands",
+                          "  extra MACs        +0.25%", "  operators after   45", ""]
     assert "  head            45.00 KiB   72.00 KiB before" in lines
     assert tflm_tensor_arena(out.read_bytes()) == 45 * 1024
     assert lines[-1].startswith(f"wrote {out}   ")
 
 
-def test_export_command_names_a_single_banded_operator(monkeypatch, tmp_path):
-    found = Export(1024, 512, 64, b"model", region=(1, 1), bands=3, operators_before=2,
-                   operators_after=7)
+def test_export_command_names_every_region_once(monkeypatch, tmp_path):
+    found = Export(1024, 512, 64, b"model", operators_before=9, operators_after=70,
+                   macs=1000, extra_macs=12, regions=[
+                       Region(1, 4, 3), Region(6, 6, 2), Region(2, 2, 5, 0), Region(2, 2, 5, 0)])
     monkeypatch.setattr("tigris.frontends.tflite_export.export", lambda data, target: found)
     result = CliRunner().invoke(cli, ["export", str(FIXTURES / "vww_96_int8.tflite"),
                                       "-o", str(tmp_path / "out.tflite")])
     assert result.exit_code == 0, result.output
-    assert result.output.splitlines()[1] == "operator 1 computed in 3 row bands; 7 operators after export"
+    assert result.output.splitlines()[2:8] == [
+        "rewrite",
+        "  operators 1-4     3 row bands",
+        "  operator 6        2 row bands",
+        "  operator 2        5 row bands, in 2 bands of operators 1-4",
+        "  extra MACs        +1.20%",
+        "  operators after   70"]
 
 
 def test_export_command_copies_a_model_it_cannot_lower(tmp_path):
@@ -1221,7 +1258,7 @@ def _tflite_micro_json(model) -> dict:
     result = CliRunner().invoke(cli, ["analyze", str(model), "-m", "64K", "--json"])
     assert result.exit_code == 0, result.output
     report = json.loads(result.output)
-    assert (report["report"], report["version"]) == ("tigris-analysis", 2)
+    assert (report["report"], report["version"]) == ("tigris-analysis", 3)
     return report["tflite_micro"]
 
 
@@ -1233,13 +1270,13 @@ def test_analyze_json_reports_the_written_export():
     assert _export_json(FIXTURES / "vww_96_int8.tflite") == {
         "arena_head_before_bytes": 73728, "arena_head_after_bytes": 46080,
         "persistent_growth_bytes": 2256, "change_bytes": -25392,
-        "region": [2, 3], "bands": 4, "pads_folded": 0,
+        "regions": [{"first": 2, "last": 3, "bands": 4, "inside": None}], "pads_folded": 0,
         "macs": 7489664, "extra_macs": 18432, "target": "arm-none-eabi", "reason": None}
 
 
 def test_analyze_json_reports_a_declined_export(tmp_path):
     declined = {"arena_head_after_bytes": None, "persistent_growth_bytes": None,
-                "change_bytes": None, "region": None, "bands": None, "pads_folded": None,
+                "change_bytes": None, "regions": [], "pads_folded": None,
                 "extra_macs": None, "target": "arm-none-eabi", "reason": "no smaller arena found"}
     assert _export_json(FIXTURES / "kws_ref_model.tflite") == {
         **declined, "arena_head_before_bytes": 16000, "macs": 2656768}
