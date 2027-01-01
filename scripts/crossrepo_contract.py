@@ -1777,6 +1777,7 @@ def _run_gate(runtime: Path, work_dir: Path) -> None:
         convolution._depthwise_conv_case(),
         elementwise._math_normalization_case(),
         convolution._conv1d_case(),
+        *[convolution._signal_case(quantized=q) for q in (False, True)],
         qdq._qdq_conv1d_case(),
         elementwise._rank3_pointwise_case(),
         models._many_stage_case(),

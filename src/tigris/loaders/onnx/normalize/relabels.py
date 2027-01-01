@@ -509,52 +509,67 @@ def _kernel_parts(ag: AnalyzedGraph, op: OpNode) -> list[tuple[int, range, tuple
     return parts
 
 
+# 1D operators without a kernel of their own; Conv1D has one, without groups.
+_RUN_AS_2D = frozenset({"DepthwiseConv", "ConvTranspose", "MaxPool", "AveragePool",
+                        "GlobalAveragePool", "GlobalMaxPool"})
+
+
 def _relabel_conv1d(ag: AnalyzedGraph) -> AnalyzedGraph:
-    """Relabel 1D Conv ops as Conv1D, and run a 1D depthwise one as 2D.
+    """Relabel a 1D Conv as Conv1D, and run the other 1D convolutions and pools
+    as 2D.
 
     A convolution is 1D by its kernel_shape or, when the export leaves that
-    out, by its weight's rank. Conv1D has no groups, so a 1D DepthwiseConv runs
-    as a 2D one over a height of one: [N, C, L] and [N, C, 1, L] are the same
-    bytes in channels-last storage, and two Reshapes carry the tensor across.
+    out, by its weight's rank. An operator of ``_RUN_AS_2D`` runs over a width
+    of one: [N, C, L] and [N, C, L, 1] are the same bytes in channels-last
+    storage, row for row, and two Reshapes carry the tensor across. Operators
+    in a row, and a Relu or Clip behind one, pass the 2D tensor on directly.
 
     Must run after BN fold (which only matches Conv->BN, not Conv1D->BN)
     and after depthwise relabeling (which already changed group==C_in convs).
     """
     rewritten: list[OpNode] = []
+    wide: dict[str, str] = {}
     for op in ag.ops:
         rewritten.append(op)
-        if op.op_type not in ("Conv", "DepthwiseConv"):
-            continue
-        weight = ag.weight_data.get(op.inputs[1]) if len(op.inputs) > 1 else None
-        kernel = op.attrs.get("kernel_shape")
-        one_dimensional = len(kernel) == 1 if kernel is not None else weight is not None and weight.ndim == 3
-        if not one_dimensional:
-            continue
         if op.op_type == "Conv":
-            op.op_type = "Conv1D"
+            weight = ag.weight_data.get(op.inputs[1]) if len(op.inputs) > 1 else None
+            kernel = op.attrs.get("kernel_shape")
+            if len(kernel) == 1 if kernel is not None else weight is not None and weight.ndim == 3:
+                op.op_type = "Conv1D"
+            continue
+        follows = op.op_type in ("Relu", "Clip") and op.inputs[0] in wide
+        if not (follows or op.op_type in _RUN_AS_2D and op.inputs) or len(op.outputs) != 1:
             continue
         source, result = ag.tensors[op.inputs[0]], ag.tensors[op.outputs[0]]
-        if len(source.shape) != 3 or len(result.shape) != 3 or weight is None:
+        if len(source.shape) != 3 or len(result.shape) != 3:
             continue
-        flat = _fresh_name(ag, f"{op.inputs[1]}_2d")
-        ag.weight_data[flat] = weight.reshape(weight.shape[0], weight.shape[1], 1, weight.shape[2])
-        ag.tensors[flat] = replace(ag.tensors[op.inputs[1]], name=flat, shape=ag.weight_data[flat].shape)
-        wide_in = _fresh_name(ag, f"{op.inputs[0]}_2d")
-        wide_out = _fresh_name(ag, f"{op.outputs[0]}_2d")
-        ag.tensors[wide_in] = replace(source, name=wide_in, shape=(*source.shape[:2], 1, source.shape[2]))
-        ag.tensors[wide_out] = replace(result, name=wide_out, shape=(*result.shape[:2], 1, result.shape[2]))
-        pads = [int(p) for p in op.attrs.get("pads", [0, 0])]
-        op.attrs = {**op.attrs,
-                    "kernel_shape": [1, int(weight.shape[2])],
-                    "strides": [1, *[int(v) for v in op.attrs.get("strides", [1])]],
-                    "dilations": [1, *[int(v) for v in op.attrs.get("dilations", [1])]],
-                    "pads": [0, pads[0], 0, pads[1]]}
-        rewritten[-1:] = [
-            OpNode(name=f"{op.name}_to_2d", op_type="Reshape", inputs=[op.inputs[0]], outputs=[wide_in]),
-            op,
-            OpNode(name=f"{op.name}_to_1d", op_type="Reshape", inputs=[wide_out], outputs=[op.outputs[0]])]
-        op.inputs = [wide_in, flat, *op.inputs[2:]]
-        op.outputs = [wide_out]
+        if "Conv" in op.op_type:
+            weight = ag.weight_data.get(op.inputs[1]) if len(op.inputs) > 1 else None
+            if weight is None:
+                continue
+            flat = _fresh_name(ag, f"{op.inputs[1]}_2d")
+            ag.weight_data[flat] = weight.reshape(*weight.shape, 1)
+            ag.tensors[flat] = replace(ag.tensors[op.inputs[1]], name=flat, shape=ag.weight_data[flat].shape)
+            op.inputs = [op.inputs[0], flat, *op.inputs[2:]]
+            op.attrs = {**op.attrs, "kernel_shape": [int(weight.shape[2])]}
+        carried = source.name in wide
+        for info in (source, result):
+            if info.name not in wide:
+                wide[info.name] = _fresh_name(ag, f"{info.name}_2d")
+                ag.tensors[wide[info.name]] = replace(info, name=wide[info.name], shape=(*info.shape, 1))
+        for key, unit in (("kernel_shape", 1), ("strides", 1), ("dilations", 1), ("output_padding", 0),
+                          ("output_shape", 1)):
+            if key in op.attrs:
+                op.attrs[key] = [*op.attrs[key], unit]
+        if "pads" in op.attrs:
+            before, after = op.attrs["pads"]
+            op.attrs["pads"] = [before, 0, after, 0]
+        if not carried:
+            rewritten.insert(-1, OpNode(name=f"{op.name}_to_2d", op_type="Reshape",
+                                        inputs=[source.name], outputs=[wide[source.name]]))
+        rewritten.append(OpNode(name=f"{op.name}_to_1d", op_type="Reshape",
+                                inputs=[wide[result.name]], outputs=[result.name]))
+        op.inputs, op.outputs = [wide[source.name], *op.inputs[1:]], [wide[result.name]]
     ag.ops = rewritten
     return ag
 
