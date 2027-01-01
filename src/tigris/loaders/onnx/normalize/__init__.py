@@ -15,9 +15,12 @@ from tigris.loaders.onnx.normalize.fusion import (
 )
 from tigris.loaders.onnx.normalize.layout import (
     _align_state_layouts, _assign_tensor_layouts, _compose_transposes, _concat_leading_axis_as_rows,
-    _gather_one_index_to_split, _lower_linear_matmul, _normalize_concat_axis, _relabel_shape_ops_to_reshape
+    _gather_one_index_to_split, _lower_linear_matmul, _normalize_concat_axis, _normalize_movement_axes,
+    _relabel_shape_ops_to_reshape
 )
-from tigris.loaders.onnx.normalize.movement import _narrow_index_casts, _normalize_movement
+from tigris.loaders.onnx.normalize.movement import (
+    _channel_shuffle_to_gather, _narrow_index_casts, _normalize_movement
+)
 from tigris.loaders.onnx.normalize.outputs import _restore_output_names
 from tigris.loaders.onnx.normalize.quantization import (
     _fold_qdq, _quantize_float_biases, _quantize_before_layout_steps, _quantize_uniform_constants,
@@ -85,6 +88,7 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _whole_map_average_pool_to_gap(ag)
     ag = _resolve_resize_conventions(ag)
     ag = _extract_resize_scales(ag)
+    ag = _channel_shuffle_to_gather(ag)
     ag = _normalize_movement(ag)
     ag = _lift_pad_operands(ag)
     ag = _strip_metadata_inputs(ag)
@@ -98,6 +102,7 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _align_state_layouts(ag)
     ag = _gather_one_index_to_split(ag)
     ag = _normalize_concat_axis(ag)
+    ag = _normalize_movement_axes(ag)
     ag = _mark_untileable_broadcasts(ag)
     ag = _relabel_shape_ops_to_reshape(ag)
     ag = _lower_linear_matmul(ag, transposed)

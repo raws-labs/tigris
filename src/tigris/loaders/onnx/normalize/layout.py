@@ -183,6 +183,42 @@ def _transposes_to_storage_order(ag: AnalyzedGraph, op: OpNode) -> bool:
     return [int(axis) for axis in op.attrs.get("perm", [])] == order
 
 
+def _movement_in_storage_order(ag: AnalyzedGraph, op: OpNode) -> list[int] | None:
+    """The ``movement`` of a slice, mirror pad, reversal or gather with its axes
+    in channels-last order, or None when that order cannot state it: a slice or
+    gather that changes the rank, or reversed axes that are not neighbors there."""
+    rank = len(ag.tensors[op.inputs[0]].shape)
+    metadata = op.attrs["movement"]
+    if rank not in (3, 4):
+        return None
+    stored = serialized_axis_map(rank, Layout.SPATIAL)
+    order = sorted(range(rank), key=lambda axis: stored[axis])
+    if op.op_type == "StridedSlice" and len(metadata) == 3 * rank:
+        return [value for axis in order for value in metadata[3 * axis:3 * axis + 3]]
+    if op.op_type == "MirrorPad":
+        return metadata[:1] + [value for axis in order
+                               for value in metadata[1 + 2 * axis:3 + 2 * axis]]
+    if op.op_type == "ReverseV2":
+        axes = [stored[axis] for axis in range(rank) if metadata[0] >> axis & 1]
+        if max(axes) - min(axes) == len(axes) - 1:
+            return [sum(1 << axis for axis in axes)]
+    if (op.op_type == "Gather" and metadata[1:3] == [0, 1] and "table_shape" not in op.attrs
+            and ag.tensors[op.inputs[1]].is_constant):
+        return [stored[metadata[0]], *metadata[1:]]
+    return None
+
+
+def _normalize_movement_axes(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Restate a slice, mirror pad, reversal or gather of a channels-last tensor
+    in the order the runtime stores it, as ``_normalize_concat_axis`` does."""
+    for op in ag.ops:
+        if (op.op_type in ("StridedSlice", "MirrorPad", "ReverseV2", "Gather")
+                and len(ag.tensors[op.inputs[0]].shape) > 2
+                and ag.tensors[op.inputs[0]].layout is Layout.SPATIAL):
+            op.attrs["movement"] = _movement_in_storage_order(ag, op)
+    return ag
+
+
 def _required_layout(ag: AnalyzedGraph, op: OpNode) -> Layout | None:
     """The layout an operator needs, or None when it works in either."""
     if op.op_type in {"Equal", "Less", "LessOrEqual", "Greater", "GreaterOrEqual", "And", "Or", "Where"}:
@@ -191,7 +227,7 @@ def _required_layout(ag: AnalyzedGraph, op: OpNode) -> Layout | None:
         if len(ranks) > 1:
             return Layout.LINEAR
     if op.op_type in _MOVEMENT_OPS:
-        return Layout.LINEAR
+        return None if _movement_in_storage_order(ag, op) else Layout.LINEAR
     if op.op_type in ("If", "While"):
         # A subgraph holds its inputs and outputs as a graph boundary does,
         # and the operands are copied in byte for byte.

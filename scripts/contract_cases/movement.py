@@ -281,6 +281,44 @@ def _reshape_band_case(quantized: bool, merge: bool, contiguous: bool = False) -
                         slow_budget="16K", expect_tiled=True, exact_untiled=True)
 
 
+def _picture_movement_case(*, quantized: bool) -> ContractCase:
+    """A channel shuffle, slices along the channels and the height, a mirror pad
+    and a gather, all on a picture the runtime holds channels-last."""
+    def integers(name, *values):
+        return numpy_helper.from_array(np.array(values, np.int64), name)
+
+    initializers = [
+        integers("groups", 1, 2, 4, 24, 20), integers("joined", 1, 8, 24, 20), integers("axes", 1, 2),
+        integers("starts", 2, 20), integers("ends", 8, -25), integers("steps", 1, -1),
+        integers("pads", 0, 0, 1, 3, 0, 0, 2, 1), integers("picked", 5, 0, 3),
+    ]
+    source, target = ("x", "raw") if quantized else ("input", "output")
+    body = [
+        helper.make_node("Reshape", [source, "groups"], ["split"]),
+        helper.make_node("Transpose", ["split"], ["swapped"], perm=[0, 2, 1, 3, 4]),
+        helper.make_node("Reshape", ["swapped", "joined"], ["shuffled"]),
+        helper.make_node("Slice", ["shuffled", "starts", "ends", "axes", "steps"], ["cut"]),
+        helper.make_node("Pad", ["cut", "pads"], ["padded"], mode="reflect"),
+        helper.make_node("Gather", ["padded", "picked"], [target], axis=1),
+    ]
+    if quantized:
+        initializers += _scalars(a=(0.02, 4))
+        nodes, body = _qdq("input", "a_s", "a_z", "x"), body
+        for node in body:
+            name = node.output[0]
+            node.output[0] = f"{name}_raw"
+            nodes += [node, *_qdq(f"{name}_raw", "a_s", "a_z", name)]
+        nodes += _qdq("raw", "a_s", "a_z", "output")
+        body = nodes
+    data = np.random.default_rng(32).uniform(-2, 2, (1, 8, 24, 20)).astype(np.float32)
+    model = _model("picture", body, [_vi("input", [1, 8, 24, 20])], [_vi("output", [1, 3, 24, 24])], initializers)
+    return ContractCase(
+        f"{'int8' if quantized else 'float'}_picture_movement", model, model, {"input": data},
+        ("Gather", "StridedSlice", "MirrorPad", "Gather"), mem_budget="1K" if quantized else "4K",
+        slow_budget="64K", expect_tiled=True, reference_unoptimized=quantized,
+    )
+
+
 def _movement_case(kind: str, quantized: bool, variant: int = 0, tiled: bool = False,
                    leading: bool = False) -> ContractCase:
     shape = [2, 37 if tiled else 3, 4]
@@ -401,11 +439,15 @@ def _movement_case(kind: str, quantized: bool, variant: int = 0, tiled: bool = F
         onnx.checker.check_model(model)
         return model
 
-    operators = ["Transpose"]
+    # Slices, mirror pads, reversals of neighboring axes and gathers run on the
+    # input as the runtime stores it; the others on the model's own order.
+    as_stored = (kind in ("Gather", "MirrorPad") or kind == "StridedSlice" and variant != 2
+                 or kind == "ReverseV2" and tiled)
+    operators = [] if as_stored else ["Transpose"]
     if kind == "DynamicUpdateSlice" and not variant:
         operators.append("Transpose")
     operators.append(kind)
-    if expected.ndim >= 3:
+    if expected.ndim >= 3 and not as_stored:
         operators.append("Transpose")
     return ContractCase(label, build(nodes), build(reference_nodes), inputs, tuple(operators),
                         mem_budget=("128" if quantized else "384") if leading else "256" if tiled else "8K",
@@ -419,7 +461,6 @@ def _leading_index_case(kind: str, quantized: bool) -> ContractCase:
     data = ((np.arange(148).reshape(37, 1, 4) % 23) - 11).astype(np.float32) * 0.125
     indices = np.array([[[0, 0]]] if kind == "GatherND" else [0], np.int64)
     initializers = [numpy_helper.from_array(indices, "indices"),
-                    numpy_helper.from_array(np.array([3, 2, 1, 0], np.int64), "order"),
                     numpy_helper.from_array(np.array(shape, np.int64), "expanded_shape"),
                     numpy_helper.from_array(np.array([37, 1, 4], np.int64), "interface_shape")]
     nodes = []
@@ -428,7 +469,7 @@ def _leading_index_case(kind: str, quantized: bool) -> ContractCase:
         initializers += _scalars(x=(0.125, -17), y=(0.125, -17))
         nodes += _qdq("input", "x_s", "x_z", "x")
         source, target = "x", "raw"
-    nodes.append(helper.make_node("Gather", [source, "order"], ["ordered"], axis=2))
+    nodes.append(helper.make_node("ReduceMax", [source], ["ordered"], axes=[1], keepdims=1))
     if quantized:
         nodes += _qdq("ordered", "x_s", "x_z", "ordered_encoded")
     nodes.append(helper.make_node("Reshape", ["ordered_encoded" if quantized else "ordered", "expanded_shape"], ["expanded"]))
@@ -457,7 +498,7 @@ def _leading_index_case(kind: str, quantized: bool) -> ContractCase:
         m.ir_version = 8
         return m
     return ContractCase(f"{kind.lower()}_leading_int8{int(quantized)}", model(nodes), model(reference),
-                        {"input": data}, ("Transpose", "Gather", "Reshape", kind, "Reshape", "Transpose"),
+                        {"input": data}, ("Transpose", "ReduceMax", "Reshape", kind, "Reshape", "Transpose"),
                         mem_budget="128" if quantized else "384",
                         slow_budget="16K", expect_tiled=True, exact_untiled=True, reference_unoptimized=True)
 
@@ -511,7 +552,9 @@ def _runtime_index_case(kind: str, quantized: bool, variant: int = 0, arg: str |
                       helper.make_node("Add", ["update_coords", "clamped_starts"], ["positions"])]
             for node in reversed(prefix):
                 graph.node.insert(0, node)
-    operators = ((arg,) if arg else ()) + case.expected_operators
+    # A computed gather index is in the model's own order, and so is the data.
+    operators = ((arg,) if arg else ()) + (
+        ("Transpose", "Gather", "Transpose") if kind == "Gather" else case.expected_operators)
     return replace(case, name=case.name + "_runtime_" + (arg or "input") + ("_cast" if cast else ""), inputs=inputs,
                    expected_operators=operators, compression=None)
 
