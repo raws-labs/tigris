@@ -202,7 +202,7 @@ def test_single_operator_matches_tflite_micro(model, tmp_path):
 FITS_UNTILED = {
     "arg_max", "arg_max_gather", "arg_min_rows", "batch_matmul", "batch_to_space", "broadcast_to",
     "concat_outer", "concat_rank2", "depth_to_space", "embedding_lookup",
-    "embedding_lookup_runtime", "expand_dims", "expand_dims_op", "float_arg_max",
+    "embedding_lookup_runtime", "expand_dims", "expand_dims_op", "strided_slice_steps", "float_arg_max",
     "float_arg_max_gather", "float_arg_min_rows", "float_broadcast_args", "float_concat_rank2",
     "float_embedding_lookup", "float_embedding_lookup_runtime", "float_fill",
     "float_fully_connected_bias", "float_if", "float_if_if", "float_if_int32", "float_if_through",

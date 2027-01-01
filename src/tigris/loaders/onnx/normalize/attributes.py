@@ -364,18 +364,22 @@ def _mark_untileable_broadcasts(ag: AnalyzedGraph) -> AnalyzedGraph:
         operands = stored_operands(ag, op)
         if operands is None:
             continue
-        untileable = False
-        for position, (name, constant, stored, how) in enumerate(operands):
-            if how == GENERAL:
-                untileable = True
-            elif how == DENSE and constant and ag.weight_data[name].size > 1:
-                # One constant value per element carries no row offset.
-                untileable = True
-            elif how == PERIODIC and not constant and not (
-                    position == 1 and all(dim == 1 for dim in stored[:-1])):
-                untileable = True
-        op.attrs["broadcast_untileable"] = untileable
+        op.attrs["broadcast_untileable"] = not _tiles_every_operand(ag, operands)
     return ag
+
+
+def _tiles_every_operand(ag: AnalyzedGraph, operands) -> bool:
+    """Whether a tile can carry each operand, as `stored_operands` lists them."""
+    for position, (name, constant, stored, how) in enumerate(operands):
+        if how == GENERAL:
+            return False
+        # One constant value per element carries no row offset.
+        if how == DENSE and constant and ag.weight_data[name].size > 1:
+            return False
+        if how == PERIODIC and not constant and not (
+                position == 1 and all(dim == 1 for dim in stored[:-1])):
+            return False
+    return True
 
 
 def _validate_transposes(ag: AnalyzedGraph) -> AnalyzedGraph:

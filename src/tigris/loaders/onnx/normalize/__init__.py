@@ -21,6 +21,7 @@ from tigris.loaders.onnx.normalize.layout import (
 from tigris.loaders.onnx.normalize.movement import (
     _channel_shuffle_to_gather, _narrow_index_casts, _normalize_movement
 )
+from tigris.loaders.onnx.normalize.order import _run_in_neighbor_order
 from tigris.loaders.onnx.normalize.outputs import _restore_output_names
 from tigris.loaders.onnx.normalize.quantization import (
     _fold_qdq, _quantize_float_biases, _quantize_before_layout_steps, _quantize_uniform_constants,
@@ -103,12 +104,13 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _gather_one_index_to_split(ag)
     ag = _normalize_concat_axis(ag)
     ag = _normalize_movement_axes(ag)
-    ag = _mark_untileable_broadcasts(ag)
     ag = _relabel_shape_ops_to_reshape(ag)
     ag = _lower_linear_matmul(ag, transposed)
     ag = _compose_transposes(ag)
     # A fold can take the last reader of an operator, as a folded Shape does.
     ag = _drop_dead_ops(ag)
+    ag = _run_in_neighbor_order(ag)
+    ag = _mark_untileable_broadcasts(ag)
     ag = _drop_unreferenced_weights(ag)
     ag = _restore_output_names(ag, declared_outputs)
     for step, op in enumerate(ag.ops):
