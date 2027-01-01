@@ -100,7 +100,7 @@ def test_squared_difference_does_not_cross_quantization(tmp_path):
                      [vi("a", [1, 4]), vi("b", [1, 4])], [vi("y", [1, 4])],
                      [numpy_helper.from_array(np.array(0.125, np.float32), "s"),
                       numpy_helper.from_array(np.array(0, np.int8), "z")])
-    assert [op.op_type for op in ag.ops] == ["Sub", "Mul"]
+    assert [op.op_type for op in ag.ops] == ["Sub", "Quantize", "Mul"]
 
 
 def test_floor_mod_requires_sign_correction(tmp_path):

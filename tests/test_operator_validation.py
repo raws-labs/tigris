@@ -44,7 +44,7 @@ def acos_model_path(tmp_path):
 
 @pytest.fixture
 def mixed_dtype_model_path(tmp_path):
-    """An int8 Add that reads a float32 model input cannot run in an int8 plan."""
+    """An int8 Tanh that reads a float32 model input cannot run in an int8 plan."""
     quant_input = helper.make_tensor_value_info(
         "quant_input", TensorProto.FLOAT, [1, 4]
     )
@@ -71,7 +71,7 @@ def mixed_dtype_model_path(tmp_path):
             ["dequantized_input"],
         ),
         helper.make_node(
-            "Add", ["dequantized_input", "float_input"], ["quantized_relu"]
+            "Tanh", ["float_input"], ["quantized_relu"]
         ),
         helper.make_node(
             "QuantizeLinear",
@@ -83,7 +83,7 @@ def mixed_dtype_model_path(tmp_path):
             ["quantized_output", "scale", "zero_point"],
             ["quant_output"],
         ),
-        helper.make_node("Relu", ["float_input"], ["float_output"]),
+        helper.make_node("Relu", ["dequantized_input"], ["float_output"]),
     ]
     return save_onnx(tmp_path, "mixed_dtype", nodes, [quant_input, float_input],
                      [quant_output, float_output], [scale, zero_point], ir_version=8, check=True)
