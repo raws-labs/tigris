@@ -803,6 +803,34 @@ def test_operators_between_two_products_run_without_transposes(tmp_path, middle)
         np.testing.assert_allclose(actual.transpose(0, 2, 1), expected, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("kind", ["Add", "MatMul", "Mul"])
+def test_an_operator_with_one_unencoded_operand_runs_in_float(tmp_path, kind):
+    """The quantizer left one operand without a scale: the other is
+    dequantized, the operator runs in float32 and its result is quantized."""
+    import onnxruntime as ort
+    from onnx import TensorProto, helper, numpy_helper
+
+    source = save_onnx(
+        tmp_path, "mixed",
+        [helper.make_node("QuantizeLinear", ["input", "s", "z"], ["q"]),
+         helper.make_node("DequantizeLinear", ["q", "s", "z"], ["x"]),
+         helper.make_node("Softmax", ["x"], ["unencoded"], axis=-1),
+         helper.make_node(kind, ["unencoded", "x"], ["f"]),
+         helper.make_node("QuantizeLinear", ["f", "t", "z"], ["fq"]),
+         helper.make_node("DequantizeLinear", ["fq", "t", "z"], ["output"])],
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [8, 8])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [8, 8])],
+        [numpy_helper.from_array(np.float32(0.02), "s"), numpy_helper.from_array(np.int8(0), "z"),
+         numpy_helper.from_array(np.float32(0.025), "t")], opset=17, ir_version=8)
+    x = np.random.default_rng(8).uniform(-2, 2, (8, 8)).astype(np.float32)
+    expected = ort.InferenceSession(str(source), providers=["CPUExecutionProvider"]).run(None, {"input": x})[0]
+    plan = tmp_path / "mixed.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "64K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    with Session(plan) as session:
+        np.testing.assert_allclose(session.run({"input": x})["output"], expected, rtol=1e-5, atol=1e-6)
+
+
 @pytest.mark.parametrize("form", ["depthwise", "dilated_depthwise", "multiplier", "no_kernel_shape",
                                   "no_kernel_shape_stride_1"])
 def test_one_dimensional_convolutions_match_onnx_runtime(tmp_path, form):
