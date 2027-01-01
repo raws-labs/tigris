@@ -161,6 +161,8 @@ def _reorder(ag: AnalyzedGraph, order: _Order) -> bool:
                 attrs={"perm": [raw.index(axis) for axis in range(len(raw))]}))
         for index in members:
             _turn(ag, ag.ops[index], order, turned)
+        for name in made - left:
+            del ag.tensors[name]
     if not before and not after:
         return False
     ag.ops = [op for index, kept in enumerate(ag.ops)
