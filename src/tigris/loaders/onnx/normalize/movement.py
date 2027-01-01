@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from tigris.analysis.lifetime import _same_quantization
 from tigris.graph.ir import AnalyzedGraph, Layout, OpNode, TensorInfo
 from tigris.loaders.onnx.normalize.common import _fresh_name, _Uses
 
@@ -12,6 +13,45 @@ _MOVEMENT_OPS = frozenset({
 })
 _PREFIXED_MOVEMENT_OPS = frozenset(f"tigris::{kind}" for kind in _MOVEMENT_OPS)
 _GATHER_OPS = frozenset({"Gather", "GatherND", "EmbeddingLookup"})
+
+
+def _channel_shuffle_to_gather(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Run a channel shuffle as one Gather of constant channel indices.
+
+    The model splits the channels of a picture into groups with a Reshape,
+    swaps the two axes that makes and joins them again. As three steps the
+    picture has to be held in the model's order; a Gather takes it as stored.
+    """
+    uses = _Uses(ag)
+    dropped: set[int] = set()
+    for index, op in enumerate(ag.ops):
+        if op.op_type != "Transpose" or list(op.attrs.get("perm", []))[:3] != [0, 2, 1]:
+            continue
+        before = uses.producers.get(op.inputs[0])
+        after = uses.sole_reader(op.outputs[0])
+        if (before is None or after is None or uses.sole_reader(op.inputs[0]) != index
+                or {ag.ops[before].op_type, ag.ops[after].op_type} != {"Reshape"}):
+            continue
+        first, last = ag.ops[before], ag.ops[after]
+        source, split, swapped, result = (
+            ag.tensors[name] for name in (first.inputs[0], op.inputs[0], op.outputs[0], last.outputs[0]))
+        shape, groups = tuple(source.shape), tuple(split.shape)
+        if (len(shape) not in (3, 4) or source.is_constant or tuple(result.shape) != shape
+                or source.dtype not in (1, 3) or list(op.attrs["perm"])[3:] != list(range(3, len(groups)))
+                or groups[:1] != shape[:1] or groups[1] * groups[2] != shape[1]
+                or not all(_same_quantization(source, info) for info in (split, swapped, result))
+                or (source.quant is not None and source.quant.scale.size != 1)):
+            continue
+        name = _fresh_name(ag, f"{op.name}_channels")
+        order = np.arange(shape[1], dtype=np.int32).reshape(groups[1:3]).T.reshape(-1)
+        ag.weight_data[name] = order
+        ag.tensors[name] = TensorInfo(name=name, shape=order.shape, dtype=6, is_constant=True,
+                                      layout=Layout.LINEAR)
+        last.op_type, last.attrs = "Gather", {"axis": 1}
+        last.inputs = [source.name, name]
+        dropped |= {before, index}
+    ag.ops = [op for index, op in enumerate(ag.ops) if index not in dropped]
+    return ag
 
 
 def _normalize_movement(ag: AnalyzedGraph) -> AnalyzedGraph:

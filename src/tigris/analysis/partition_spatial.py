@@ -593,7 +593,8 @@ _ROW_REDUCTIONS = frozenset({"ReduceMean", "ReduceMax", "ReduceMin", "ReduceSum"
                              "CumSum", "ArgMax", "ArgMin"})
 _ROW_MOVEMENT = frozenset({"Gather", "GatherND", "EmbeddingLookup", "StridedSlice",
                           "MirrorPad", "ReverseV2", "DynamicUpdateSlice", "Split", "Concat", "Pad", "Transpose"})
-
+# Operators that band along any axis they leave unchanged.
+_ANY_AXIS_BAND = frozenset({"StridedSlice", "MirrorPad", "ReverseV2", "Gather"})
 
 
 def _height_view(info) -> tuple[int, int, int] | None:
@@ -1554,6 +1555,17 @@ def _solve_resize_height(ag: AnalyzedGraph, stage: Stage, ops: list[OpNode], bud
                     band_axis=1, band_in_output_rows=True)
 
 
+def _solve_leading_band(ag: AnalyzedGraph, stage: Stage, budget: int, mode: int) -> TilePlan:
+    """The band of a one-operator stage for an `_independent_mode` result."""
+    op = ag.ops[stage.op_indices[0]]
+    view = (lambda info: _batch_view(info, op.attrs.get("time_major", False))) \
+        if op.op_type in {"Svdf", "Lstm", "Gru"} else \
+        (lambda info: _leading_view(info, mode == 2, mode - 3 if mode >= 3 else None))
+    return _banded(_solve_row_tile(
+        ag, stage, [op], budget, view, independent=True,
+        band_axis=_leading_band_axis(ag, op, mode)), TILE_BAND_KIND_LEADING, _band_mode(op, mode))
+
+
 def solve_tile_plan(ag: AnalyzedGraph, stage: Stage, budget: int, *,
                     whole_rows: bool = False) -> TilePlan | None:
     """How a stage tiles to hold at most `budget` fast bytes; None for control flow, which holds none.
@@ -1592,20 +1604,24 @@ def solve_tile_plan(ag: AnalyzedGraph, stage: Stage, budget: int, *,
             TILE_BAND_KIND_ROWS)
 
     # The runtime runs this band as a height stripe, so it counts the output's rows.
+    banded = None
     if len(stage_ops) == 1 and _independent_band(ag, stage_ops[0], row_tiled=False):
-        return _banded(_solve_row_tile(
+        banded = _banded(_solve_row_tile(
             ag, stage, stage_ops, budget, _height_view, band_axis=1, output_rows=True),
             TILE_BAND_KIND_STRIPE)
-
-    if len(stage_ops) == 1 and _independent_mode(ag, stage_ops[0]):
+    elif len(stage_ops) == 1 and (mode := _independent_mode(ag, stage_ops[0])):
+        banded = _solve_leading_band(ag, stage, budget, mode)
+    if (len(stage_ops) == 1 and stage_ops[0].op_type in _ANY_AXIS_BAND
+            and not (banded is not None and banded.tileable)):
+        # No such axis, or one step along it is too large; a longer axis has smaller ones.
         op = stage_ops[0]
-        mode = _independent_mode(ag, op)
-        view = (lambda info: _batch_view(info, op.attrs.get("time_major", False))) \
-            if op.op_type in {"Svdf", "Lstm", "Gru"} else \
-            (lambda info: _leading_view(info, mode == 2, mode - 3 if mode >= 3 else None))
-        return _banded(_solve_row_tile(
-            ag, stage, stage_ops, budget, view, independent=True,
-            band_axis=_leading_band_axis(ag, op, mode)), TILE_BAND_KIND_LEADING, _band_mode(op, mode))
+        shape = serialized_shape(ag.tensors[op.inputs[0]].shape, ag.tensors[op.inputs[0]].layout)
+        longest = max((axis for axis in range(len(shape)) if _independent_band(ag, op, leading=axis + 3)),
+                      key=lambda axis: shape[axis], default=None)
+        if longest is not None:
+            banded = _solve_leading_band(ag, stage, budget, longest + 3)
+    if banded is not None:
+        return banded
 
     # A global reduction has no output axis to tile, so the runtime walks
     # its input instead. Like ConvTranspose it stays UNTILEABLE in
