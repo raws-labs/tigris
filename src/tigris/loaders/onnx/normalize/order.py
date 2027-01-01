@@ -84,7 +84,8 @@ def _activations(ag: AnalyzedGraph, names) -> list[str]:
 def _takes(ag: AnalyzedGraph, op: OpNode, order: _Order) -> bool:
     """Whether the operator computes the same in ``order`` and still tiles."""
     rank = len(order.stored)
-    if any(len(ag.tensors[name].shape) != rank for name in _activations(ag, (*op.inputs, *op.outputs))):
+    if any(name not in ag.tensors or len(ag.tensors[name].shape) != rank
+           for name in _activations(ag, (*op.inputs, *op.outputs))):
         return False
     if op.op_type in _ELEMENTWISE:
         return True
