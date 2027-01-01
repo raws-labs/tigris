@@ -360,7 +360,10 @@ def _check(seed: int) -> tuple[int, int, str | None]:
             expected = _outputs(emit_binary_bytes(pipeline.Plans(pipeline.load(str(path))).shared(_ROOMY)),
                                 data, plan_path)
             if single:
-                session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+                options = ort.SessionOptions()
+                # Without it, int8 products saturate on x86 CPUs that lack VNNI.
+                options.add_session_config_entry("session.x64quantprecision", "1")
+                session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
                 for name, reference in zip(expected, session.run(list(expected), {"input": data})):
                     limit = 1.01 * steps[name] if steps[name] else 1e-5 * max(1.0, float(np.abs(reference).max()))
                     if (error := float(np.abs(expected[name] - reference).max())) > limit:
