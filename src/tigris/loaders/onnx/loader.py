@@ -547,18 +547,22 @@ def _topo_sort(graph: onnx.GraphProto) -> list[int]:
     visited = [False] * n
     order: list[int] = []
 
-    def dfs(idx: int) -> None:
-        visited[idx] = True
-        # Visit children in reverse so first child ends up earliest in final order
-        for child in reversed(children[idx]):
-            if not visited[child]:
-                dfs(child)
-        order.append(idx)
-
     # Start from roots (nodes with in_degree 0); in an acyclic graph they reach every node.
-    for r in range(n):
-        if in_degree[r] == 0 and not visited[r]:
-            dfs(r)
+    for root in range(n):
+        if in_degree[root] or visited[root]:
+            continue
+        visited[root] = True
+        # Visit children in reverse so first child ends up earliest in final order
+        stack = [(root, reversed(children[root]))]
+        while stack:
+            idx, rest = stack[-1]
+            child = next((c for c in rest if not visited[c]), None)
+            if child is None:
+                order.append(idx)
+                stack.pop()
+            else:
+                visited[child] = True
+                stack.append((child, reversed(children[child])))
 
     order.reverse()
     return order

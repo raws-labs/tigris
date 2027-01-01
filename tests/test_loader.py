@@ -213,6 +213,14 @@ def test_a_graph_with_a_cycle_is_refused(tmp_path, graph, named):
         f"operator {named} is on a cycle or depends on one, so the graph has no execution order")
 
 
+def test_a_chain_longer_than_the_recursion_limit_loads(tmp_path):
+    names = ["x", *(f"t{i}" for i in range(1, 1200)), "y"]
+    nodes = [helper.make_node("Relu" if i % 2 else "Sigmoid", [read], [written])
+             for i, (read, written) in enumerate(zip(names, names[1:]))]
+    graph = load_model(_save_model(tmp_path, "chain", nodes, [_row("x")], [_row("y")], []))
+    assert [op.outputs[0] for op in graph.ops] == names[1:]
+
+
 def test_a_value_read_inside_a_loop_body_is_produced_before_the_loop(tmp_path):
     """The read sits in a Loop nested in the body, so only the operator's
     subgraphs say it depends on the producer."""
