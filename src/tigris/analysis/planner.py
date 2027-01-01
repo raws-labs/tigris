@@ -189,6 +189,7 @@ class Planner:
                 if tight > self.total:
                     break
             calls += self.call[last]
+            # Only a reshape's shared buffer makes a stage hold more than its peak counts.
             needed = shared.extend(last) if shared else 0
             for name in op.inputs:
                 if self.birth.get(name, first) < first and name not in loaded:
@@ -206,7 +207,8 @@ class Planner:
             in_place = first == 0 and last == self.ops[-1] and not self.body and self._runs_in_place()
             for held in dict.fromkeys((peak, tight)):
                 if held <= self.total:
-                    slow = self._whole_slow(first, last, held, in_place, needed) if self.slow else 0
+                    spilled = shared.spilled(last, held, in_place) if needed > held else 0
+                    slow = self._whole_slow(first, last, spilled, in_place) if self.slow else 0
                     found.append((held, _Unit(
                         last, ((first, last),), calls + (0 if in_place else moved * _BYTE), slow,
                         banded=cost.above(held))))
@@ -241,14 +243,8 @@ class Planner:
         moved = self.size[self._overwritten(step, saved)]
         return (self._bands(step, held, saved, budget)[0] - 1) * self.call[step] + moved * _BYTE
 
-    def _whole_slow(self, first: int, last: int, peak: int, in_place: bool, needed: int) -> int:
-        """Slow bytes held while a stage runs whole. Only a reshape's shared buffer
-        makes a stage hold more than its peak counts, which `needed` tells."""
-        spilled = 0
-        if needed > peak:
-            stage = replace(self.stage(first, last), peak_bytes=peak)
-            spilled = untiled_stage_spill(self.ag, stage, peak, outputs_in_fast=in_place,
-                                          overwrites=self.overwrites)
+    def _whole_slow(self, first: int, last: int, spilled: int, in_place: bool) -> int:
+        """Slow bytes held while a stage runs whole and its operators spill `spilled`."""
         if in_place:
             return spilled
         slow = self.held(first, last) + spilled
@@ -737,7 +733,8 @@ class _StageCost:
 class _SharedCost:
     """The most a stage that runs whole holds when nothing spills and operators
     write over inputs that end with them, counted as untiled_stage_spill does: a
-    reshape that moves no byte shares its source's buffer. Grown one operator at a time."""
+    reshape that moves no byte shares its source's buffer. Grown one operator at a time.
+    With less fast memory than that, `spilled` tells what lands in slow memory."""
 
     def __init__(self, planner: Planner, start: int) -> None:
         self._planner, self._start = planner, start
@@ -745,10 +742,14 @@ class _SharedCost:
         self._saved_at = np.zeros_like(self._bytes_at)
         self._savings: dict[int, dict[str, int]] = {}
         self._until: dict[str, int] = {}   # buffer -> first position it no longer holds
+        self._loaded: dict[str, int] = {}
+        self._runs: dict[int, tuple] = {}  # fast bytes -> how far a run is, what it holds and spilled
 
-    def _hold(self, name: str, begin: int, end: int) -> None:
+    def _hold(self, name: str, begin: int, end: int, at: int) -> None:
         begin = max(begin, self._until.get(name, 0))
         if begin < end:
+            if begin < at or name in self._until and begin == at:
+                self._runs.clear()      # held where the runs had let it go
             self._bytes_at[begin:end] += align_up(self._planner.size[name])
             self._until[name] = end
             if name in self._savings.get(begin - 1, ()):    # held on, so it did not end there
@@ -766,18 +767,52 @@ class _SharedCost:
             if name not in planner.birth:
                 continue
             root, end = planner.alias.get(name, name), at + 1
+            if planner.birth[name] < self._start and name not in self._loaded:
+                self._loaded[name] = align_up(planner.size[name])
+                self._runs.clear()
             if planner.birth[name] >= self._start:
                 end = planner.death[name] - self._start + 1
             elif root != name:
-                self._hold(name, 0, len(self._bytes_at))    # loaded on its own, held to the end
+                self._hold(name, 0, len(self._bytes_at), at)    # loaded on its own, held to the end
                 if root not in self._until:
                     continue
-            self._hold(root, max(planner.birth[root] - self._start, 0), end)
+            self._hold(root, max(planner.birth[root] - self._start, 0), end, at)
         for name, saved in planner.overwrites[step].items():
             root = planner.alias.get(name, name)
             if self._until.get(root) == at + 1:
                 self._save(at, root, saved)
         return int((self._bytes_at - self._saved_at)[:at + 1].max())
+
+    def spilled(self, last: int, held: int, outputs: bool) -> int:
+        """untiled_stage_spill of the stage up to `last` with `held` fast bytes, its outputs
+        counted if `outputs`. Goes on from the last call unless the stage now holds more
+        where that one has been."""
+        planner = self._planner
+        begin, live, used, spills = self._runs.get(held) or (
+            self._start, dict(self._loaded), sum(self._loaded.values()), [])
+        for step in range(begin, last + 1):
+            op, end = planner.ag.ops[step], step - self._start + 1
+            for name in op.outputs:
+                if name not in planner.birth or name in planner.alias:
+                    continue
+                size = align_up(planner.size[name])
+                over = used + size - held
+                if over > 0:
+                    roots = ((planner.alias.get(source, source), saved)
+                             for source, saved in planner.overwrites[step].items())
+                    over -= max((saved for root, saved in roots
+                                 if root in live and self._until[root] == end), default=0)
+                if over > 0:
+                    spills.append((planner.death[name], size))
+                else:
+                    live[name] = size
+                    used += size
+            for name in (*op.inputs, *op.outputs):
+                root = planner.alias.get(name, name)
+                if self._until.get(root) == end:
+                    used -= live.pop(root, 0)
+        self._runs[held] = last + 1, live, used, spills
+        return sum(size for death, size in spills if outputs or death <= last)
 
 
 def _build_stage(
