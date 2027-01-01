@@ -9,7 +9,7 @@ from click.testing import CliRunner
 from onnx import TensorProto, helper, numpy_helper
 
 from conftest import save_onnx
-from tigris.analysis.planner import Planner
+from tigris.analysis.planner import _BYTE, Planner
 from tigris.analysis.validation import (
     operator_overwrites, overwrite_lead, plan_gate, slow_pool_usage, untiled_stage_spill, whole_stage_overwrite,
 )
@@ -227,6 +227,38 @@ def test_a_stage_that_runs_whole_needs_less_fast_memory(tmp_path, require_host_l
             assert session.memory["fast_peak_bytes"] <= graph.stages[0].peak_bytes <= fast
     assert least[1] < least[0]
     assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize("build", [_convs, _skip, _two_inputs])
+def test_bands_take_the_rows_that_fit_and_cost_their_calls(tmp_path, require_host_library, build):
+    """Free fast memory makes the bands of a stage wider. The plan counts as many kernel calls, each
+    with its weights, as the runtime makes, and the stage's peak is what those bands need."""
+    from tigris.runtime import Session
+
+    path, calls = build(tmp_path), []
+    for fast in range(4096, 65537, 1024):
+        graph = plan_model(path, (str(fast), "1M"), overwrite_inputs=True, chains=False)
+        planner = Planner(graph, 1 << 20, 1 << 20, chains=False)
+        unit = next((unit for peak, unit in planner.whole(0) if unit.banded and peak <= fast
+                     and unit.end == planner.ops[-1]), None)
+        if unit is None or len(graph.stages) > 1:
+            continue
+        bands = {step: planner._bands(step, held, saved, fast) for step, held, saved in unit.banded}
+        moved = sum(planner.size[planner._overwritten(step, saved)]
+                    for step, held, saved in unit.banded if held > fast)
+        assert planner._banded(unit, fast)[0].cost == unit.cost + moved * _BYTE + sum(
+            (count - 1) * planner.call[step] for step, (count, _) in bands.items())
+        plan = tmp_path / "model.tgrs"
+        plan.write_bytes(emit_binary_bytes(graph))
+        with Session(plan) as session:
+            _, events, _ = session.trace({item["name"]: np.zeros(item["shape"], np.float32)
+                                          for item in session.inputs})
+        run = [sum(event["kind"] == "op" and event["op"] == step for event in events)
+               for step in planner.ops]
+        if fast < max(held for _, held, _ in unit.banded):
+            assert run == [bands.get(step, (1,))[0] for step in planner.ops], fast
+            calls.append(sum(run))
+    assert calls[0] > calls[-1]
 
 
 def test_compile_and_analyze_take_the_option(tmp_path):

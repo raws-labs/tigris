@@ -6,7 +6,7 @@ import math
 import numpy as np
 
 from tigris import SCHEMA_VERSION_TILE_AXIS, TILE_AXIS_HEIGHT_OR_LENGTH
-from tigris.analysis.memory import align_up
+from tigris.analysis.memory import TENSOR_ALIGN, align_up
 from tigris.analysis.lifetime import compute_lifetimes, last_reads, pure_reinterpretations
 from tigris.analysis.partition_spatial import (
     _ag_weight_shapes,
@@ -1115,11 +1115,9 @@ def overwritten_bytes(ag: AnalyzedGraph, group: list[Stage], last_read: dict[str
     return max(0, align_up(size_in) + size_out - max(size_out, lead + align_up(size_in)))
 
 
-def operator_overwrites(ag: AnalyzedGraph, index: int) -> dict[str, int]:
-    """Fast bytes an operator saves by writing its output over each input that
-    could end with it. The runtime then runs it in bands of rows, one row at
-    the least, so the input starts one more output row above the output.
-    Mirrors place_op_over_input in the runtime."""
+def overwrite_leads(ag: AnalyzedGraph, index: int) -> dict[str, int]:
+    """The overwrite_lead of each input an operator of a stage that runs whole
+    could write its output over, if the input ends with it."""
     op = ag.ops[index]
     names = [name for name in op.inputs if name in ag.tensors and not ag.tensors[name].is_constant]
     if (not ag.overwrite_inputs or not names or len(op.outputs) != 1
@@ -1137,17 +1135,40 @@ def operator_overwrites(ag: AnalyzedGraph, index: int) -> dict[str, int]:
         stride = _window(op, 0, _ag_weight_shapes(ag))[1]
         pad = int((op.attrs.get("pads") or (0,))[0])
     rows_in = max(_serialized_rows(ag.tensors[name]) or 0 for name in names)
-    row_out, size_out = out.size_bytes // rows_out, align_up(out.size_bytes)
+    return {name: overwrite_lead(ag.tensors[name].size_bytes // rows_in, out.size_bytes // rows_out,
+                                 rows_out, stride, pad)
+            for name in names
+            if _serialized_rows(ag.tensors[name]) == rows_in and name not in ag.model_outputs}
+
+
+def operator_overwrites(ag: AnalyzedGraph, index: int) -> dict[str, int]:
+    """Fast bytes an operator saves by writing its output over each input that
+    could end with it. The runtime then runs it in bands of rows, one row at
+    the least, so the input starts one more output row above the output.
+    Mirrors place_op_over_input in the runtime."""
     saved = {}
-    for name in names:
-        info = ag.tensors[name]
-        if _serialized_rows(info) != rows_in or name in ag.model_outputs:
-            continue
-        lead = overwrite_lead(info.size_bytes // rows_in, row_out, rows_out, stride, pad) + row_out
-        size = align_up(info.size_bytes)
-        if (less := size + size_out - max(size_out, align_up(lead) + size)) > 0:
+    for name, lead in overwrite_leads(ag, index).items():
+        size, out = (align_up(ag.tensors[n].size_bytes) for n in (name, ag.ops[index].outputs[0]))
+        if (less := size + out - overwriting_bytes(ag, index, name, lead, 1)) > 0:
             saved[name] = less
     return saved
+
+
+def overwriting_bytes(ag: AnalyzedGraph, index: int, name: str, lead: int, rows: int) -> int:
+    """Fast bytes of an operator's output and the input `name` it writes over in bands of `rows`."""
+    out = ag.tensors[ag.ops[index].outputs[0]]
+    return max(align_up(out.size_bytes), align_up(lead + rows * (out.size_bytes // _serialized_rows(out)))
+               + align_up(ag.tensors[name].size_bytes))
+
+
+def overwriting_bands(ag: AnalyzedGraph, index: int, name: str, lead: int, free: int) -> tuple[int, int]:
+    """How often an operator that writes over the input `name` runs with `free` fast bytes beside
+    its inputs, and the rows of a band that are enough for it. Mirrors place_op_over_input."""
+    out = ag.tensors[ag.ops[index].outputs[0]]
+    rows = _serialized_rows(out)
+    fit = (free // TENSOR_ALIGN * TENSOR_ALIGN - lead) // (out.size_bytes // rows)
+    bands = -(-rows // min(max(fit, 1), rows))
+    return bands, -(-rows // bands)
 
 
 def _serialized_rows(info) -> int | None:
