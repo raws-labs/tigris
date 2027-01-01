@@ -599,6 +599,15 @@ def _compose_transposes(ag: AnalyzedGraph) -> AnalyzedGraph:
         if _is_same_tensor(source, target, perm) and target.name not in ag.model_outputs:
             same[target.name] = source.name
             kept.pop()
+        elif (_is_same_tensor(source, target, perm) and source.name in uses.producers
+                and source.name not in ag.model_outputs):
+            # What writes the source writes the model output instead.
+            same = {name: target.name if kept_as == source.name else kept_as
+                    for name, kept_as in same.items()} | {source.name: target.name}
+            kept.pop()
+            for earlier in kept:
+                earlier.inputs = [same.get(name, name) for name in earlier.inputs]
+                earlier.outputs = [same.get(name, name) for name in earlier.outputs]
         elif (source.layout is target.layout is Layout.LINEAR and _same_quantization(source, target)
                 and _moves_nothing(source, target, perm)):
             op.op_type = "Reshape"

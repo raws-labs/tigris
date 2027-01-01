@@ -763,6 +763,46 @@ def test_one_dimensional_pools_and_transposed_convolutions_match_onnx_runtime(
                                    atol=0.0201 if quantized else 1e-5)
 
 
+@pytest.mark.parametrize("middle", [
+    [("Sigmoid", ["turned"], ["changed"])],
+    [("Sigmoid", ["turned"], ["gate"]), ("Mul", ["turned", "gate"], ["changed"])],
+    [("Mul", ["turned", "scalar"], ["changed"])],
+    [("Add", ["turned", "per_element"], ["changed"])],
+    [("Add", ["turned", "per_row"], ["half"]), ("Abs", ["half"], ["changed"])],
+], ids=lambda nodes: "_".join(node[0] for node in nodes))
+def test_operators_between_two_products_run_without_transposes(tmp_path, middle):
+    """Turned to the other axis order and back by the model, they run on the
+    products' rows as they are; the two Transposes left convert the model's
+    input and output. One value per row would not tile, so that Add stays."""
+    import onnxruntime as ort
+    from onnx import TensorProto, helper, numpy_helper
+
+    rng = np.random.default_rng(5)
+    shapes = {"w1": (6, 6), "w2": (6, 6), "scalar": (), "per_element": (1, 6, 24), "per_row": (1, 24)}
+    source = save_onnx(
+        tmp_path, "between",
+        [helper.make_node("MatMul", ["input", "w1"], ["rows"]),
+         helper.make_node("Transpose", ["rows"], ["turned"], perm=[0, 2, 1]),
+         *(helper.make_node(*node) for node in middle),
+         helper.make_node("Transpose", ["changed"], ["back"], perm=[0, 2, 1]),
+         helper.make_node("MatMul", ["back", "w2"], ["output"])],
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 24, 6])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 24, 6])],
+        [numpy_helper.from_array(np.asarray(rng.normal(size=shape), np.float32), name)
+         for name, shape in shapes.items()], opset=17, ir_version=8)
+    graph = plan_model(str(source), ("64K",))
+    assert [op.op_type for op in graph.ops].count("Transpose") == (4 if "per_row" in middle[0][1] else 2)
+    x = rng.normal(size=(1, 24, 6)).astype(np.float32)
+    expected = ort.InferenceSession(str(source), providers=["CPUExecutionProvider"]).run(None, {"input": x})[0]
+    for budget in ("64K", "1K+64K"):
+        plan = tmp_path / "between.tgrs"
+        result = CliRunner().invoke(cli, ["compile", str(source), "-m", budget, "-o", str(plan)])
+        assert result.exit_code == 0, result.output
+        with Session(plan) as session:
+            actual = session.run({"input": x.transpose(0, 2, 1)})["output"]
+        np.testing.assert_allclose(actual.transpose(0, 2, 1), expected, rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.parametrize("form", ["depthwise", "dilated_depthwise", "multiplier", "no_kernel_shape",
                                   "no_kernel_shape_stride_1"])
 def test_one_dimensional_convolutions_match_onnx_runtime(tmp_path, form):
