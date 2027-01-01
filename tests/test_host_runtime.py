@@ -1384,3 +1384,39 @@ def test_an_if_whose_branches_read_enclosing_values_matches_onnx_runtime(tmp_pat
                                                rtol=0, atol=1)
                 else:
                     np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("kind, attributes", [
+    ("Relu", {}), ("Clip", {}), ("Identity", {}), ("Abs", {}), ("Elu", {}), ("LeakyRelu", {"alpha": 0.25}),
+    ("HardSwish", {}), ("Sigmoid", {}), ("Reshape", {}), ("MaxPool", {"kernel_shape": [1, 1]})])
+def test_int8_results_round_ties_to_even_as_onnx_runtime(kind, attributes, tmp_path):
+    """Every int8 code, at an output scale that puts half of the results on a tie."""
+    import onnxruntime as ort
+    from onnx import TensorProto, helper, numpy_helper
+
+    constants = {"scale": np.float32(0.1), "zero": np.int8(-3), "out_scale": np.float32(0.2),
+                 "out_zero": np.int8(5)}
+    if kind == "Clip":
+        constants.update(low=np.float32(0), high=np.float32(6))
+    elif kind == "Reshape":
+        constants["shape"] = np.array([1, 4, 8, 8])
+    operands = ["real", *list(constants)[4:]]
+    nodes = [helper.make_node("DequantizeLinear", ["x", "scale", "zero"], ["real"]),
+             helper.make_node(kind, operands, ["result"], **attributes),
+             helper.make_node("QuantizeLinear", ["result", "out_scale", "out_zero"], ["y"])]
+    shape = [1, 4, 8, 8] if kind == "Reshape" else [1, 1, 16, 16]
+    source = save_onnx(
+        tmp_path, "ties", nodes, [helper.make_tensor_value_info("x", TensorProto.INT8, [1, 1, 16, 16])],
+        [helper.make_tensor_value_info("y", TensorProto.INT8, shape)],
+        [numpy_helper.from_array(np.asarray(value), name) for name, value in constants.items()],
+        opset=14, ir_version=8)
+    plan = tmp_path / "ties.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "16K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    codes = np.arange(-128, 128).astype(np.int8).reshape(1, 1, 16, 16)
+    expected = ort.InferenceSession(str(source), options).run(None, {"x": codes})[0]
+    with Session(plan) as session:
+        actual = session.run({"x": codes.transpose(0, 2, 3, 1)})["y"]
+    np.testing.assert_array_equal(actual.transpose(0, 3, 1, 2), expected)
