@@ -12,7 +12,7 @@ memory than the slow budget counts its excess.
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
-from itertools import accumulate, repeat
+from itertools import accumulate, repeat, takewhile
 import math
 from typing import NamedTuple
 
@@ -33,8 +33,8 @@ from tigris.analysis.partition_spatial import (
 )
 from tigris.analysis.plan_graph import BUILD_LIMIT_DEFAULTS, _HEIGHT_SPATIAL_OPS
 from tigris.analysis.validation import (
-    io_in_fast, operator_overwrites, overwritten_bytes, runs_whole, streamed_input, untiled_stage_spill,
-    whole_stage_overwrite, written_in_place,
+    io_in_fast, operator_overwrites, overwrite_leads, overwriting_bands, overwriting_bytes, overwritten_bytes,
+    runs_whole, streamed_input, untiled_stage_spill, whole_stage_overwrite, written_in_place,
 )
 from tigris.graph.ir import AnalyzedGraph, Layout, Stage, TilePlan, UnchainedRun
 from tigris.graph.subgraphs import CONTROL_FLOW
@@ -62,7 +62,8 @@ class _Unit(NamedTuple):
     tile_plan: TilePlan | None = None
     chain_rows: int = 0             # output rows of a chain's tile
     missed: bool = False            # needs more fast memory than there is
-    overwrites: bool = False        # operators write over inputs that end with them
+    banded: tuple[tuple[int, int, int], ...] = ()   # the operators that may write over an input that
+                                    # ends with them: each, what it holds without, what that saves
 
 
 @dataclass
@@ -91,6 +92,8 @@ class Planner:
         self.weight_shapes = _ag_weight_shapes(ag)
         self.alias = pure_reinterpretations(ag)
         self.overwrites = [operator_overwrites(ag, i) for i in self.ops]
+        self.leads = cache(partial(overwrite_leads, ag))
+        self.band_cost = cache(self._band_cost)
         self.control = {i for i in self.ops if ag.ops[i].op_type in CONTROL_FLOW}
         # A reshape that moves no byte runs no kernel in a stage.
         self.kernel = [not (op.op_type in RESHAPE_OPS and op.outputs[0] in self.alias) for op in ag.ops]
@@ -204,15 +207,39 @@ class Planner:
             for held in dict.fromkeys((peak, tight)):
                 if held <= self.total:
                     slow = self._whole_slow(first, last, held, in_place, needed) if self.slow else 0
-                    # An operator that writes over its input takes a call for a row at the most.
-                    bands = sum(_rows(ag.tensors[ag.ops[step].outputs[0]]) for step in cost.above(held))
                     found.append((held, _Unit(
-                        last, ((first, last),),
-                        calls + bands * _CALL + (0 if in_place else moved * _BYTE), slow,
-                        overwrites=held < peak)))
+                        last, ((first, last),), calls + (0 if in_place else moved * _BYTE), slow,
+                        banded=cost.above(held))))
             if last in self.control:
                 break
         return found
+
+    def _overwritten(self, step: int, saved: int) -> str:
+        return next(name for name, less in self.overwrites[step].items() if less == saved)
+
+    def _bands(self, step: int, held: int, saved: int, budget: int) -> tuple[int, int]:
+        """How often an operator of a stage that runs whole is called, and the fast bytes that
+        takes: once where the `held` bytes fit, else in bands over the input that saves `saved`."""
+        if held <= budget:
+            return 1, held
+        ag = self.ag
+        name = self._overwritten(step, saved)
+        lead = self.leads(step)[name]
+        size, out = (align_up(ag.tensors[n].size_bytes) for n in (name, ag.ops[step].outputs[0]))
+        bands, rows = overwriting_bands(ag, step, name, lead, budget - held + out)
+        return bands, held - size - out + overwriting_bytes(ag, step, name, lead, rows)
+
+    def _banded(self, unit: _Unit, budget: int) -> tuple[_Unit]:
+        """A stage whose operators write over their inputs, with what their bands cost."""
+        over = takewhile(lambda each: each[1] > budget, unit.banded)
+        return (unit._replace(cost=unit.cost + sum(self.band_cost(each, budget) for each in over)),)
+
+    def _band_cost(self, operator: tuple[int, int, int], budget: int) -> int:
+        """The cost of the calls a banded operator takes beyond one, and of moving the input
+        above its output."""
+        step, held, saved = operator
+        moved = self.size[self._overwritten(step, saved)]
+        return (self._bands(step, held, saved, budget)[0] - 1) * self.call[step] + moved * _BYTE
 
     def _whole_slow(self, first: int, last: int, peak: int, in_place: bool, needed: int) -> int:
         """Slow bytes held while a stage runs whole. Only a reshape's shared buffer
@@ -477,8 +504,14 @@ class Planner:
             for (peak, unit), block in zip(self.whole(first), self.whole_blocks(first) if reserve is not None
                                            else repeat(0)):
                 if peak <= budget and (reserve is None or block <= reserve or unit.end == first):
+                    if unit.banded and unit.banded[0][1] <= budget:
+                        continue        # as the stage that overwrites nothing
                     whole[unit.end] = unit.slow_bytes
-                    yield unit, None
+                    if unit.banded:
+                        least = unit._replace(cost=unit.cost + self.band_cost(unit.banded[0], budget))
+                        yield least, partial(self._banded, unit, budget)
+                    else:
+                        yield unit, None
         chains = self.chains(first) if self.with_chains else ()
         for stages, block in zip(chains, self.chain_blocks(first) if reserve is not None else repeat(0)):
             if reserve is not None and block > reserve or not (rows := self.tiles(stages).largest(budget)):
@@ -555,8 +588,9 @@ class Planner:
             for first, last in unit.stages:
                 cost = _StageCost(ag, first, self.overwrites)
                 peak = max(cost.extend(step) for step in self.ops[first:last + 1])
-                if unit.overwrites:
-                    peak = cost.overwritten_peak()
+                if unit.banded:
+                    # The runtime gives a stage its peak, so it holds what the widest bands take.
+                    peak = max(cost.overwritten_peak(), *(self._bands(*each, budget)[1] for each in unit.banded))
                 stage = _build_stage(ag, len(ag.stages), first, last, self.death, budget, peak)
                 # A refusal names its stage, which has its number only now.
                 stage.tile_plan = solve_tile_plan(ag, stage, budget) if unit.missed else copy(unit.tile_plan)
@@ -591,11 +625,6 @@ class Planner:
                                                 min(run.smallest_chain_bytes, needed))
             else:
                 ag.unchained.append(UnchainedRun([a.stage_id, b.stage_id], passed, needed))
-
-
-def _rows(info) -> int:
-    """Rows of a tensor along its height; one where it has none."""
-    return info.shape[2] if len(info.shape) == 4 else 1
 
 
 class _StageCost:
@@ -697,10 +726,12 @@ class _StageCost:
         """The peak when every operator writes over an input that ends with it."""
         return int((self._bytes_at - self._saved_at).max())
 
-    def above(self, held: int) -> list[int]:
-        """The operators that hold more than `held` bytes beside their inputs."""
-        return [] if held >= self.peak else [
-            self._start + int(at) for at in np.flatnonzero(self._bytes_at > held)]
+    def above(self, held: int) -> tuple[tuple[int, int, int], ...]:
+        """The operators that hold more than `held` bytes beside their inputs, with those bytes
+        and what writing over an input saves, the largest first."""
+        return () if held >= self.peak else tuple(sorted(
+            ((self._start + int(at), int(self._bytes_at[at]), int(self._saved_at[at]))
+             for at in np.flatnonzero(self._bytes_at > held)), key=lambda each: -each[1]))
 
 
 class _SharedCost:
