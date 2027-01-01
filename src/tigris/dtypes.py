@@ -54,7 +54,9 @@ def check_dtype_signatures(tensors, operators, model_inputs, model_outputs, stat
                             and not by_name[n][1]]
             if (float_inputs and all(n in sections for n in float_inputs)
                     and all(n is None or (n in by_name and (by_name[n][0] == 1
-                                or by_name[n][0] in AUXILIARY_DTYPES)) for n in inputs)
+                                or by_name[n][0] in AUXILIARY_DTYPES
+                                # Sizes and indices are constants the plan states as attributes.
+                                or by_name[n][:2] == (7, True))) for n in inputs)
                     and all(n in by_name and (by_name[n][0] == 1
                             or by_name[n][0] in AUXILIARY_DTYPES) for n in outputs)):
                 section_ops.add(index)

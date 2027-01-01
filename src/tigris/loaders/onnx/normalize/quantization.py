@@ -149,6 +149,9 @@ def _quantize_float_biases(ag: AnalyzedGraph) -> AnalyzedGraph:
     return ag
 
 
+# Operators over one activation that fuse with no producer: in int8 they need its scale.
+_NEED_INPUT_SCALE = frozenset({"Elu", "Erf", "Gelu", "HardSwish", "ReduceMax", "ReduceMin",
+                               "ReduceSum", "Sigmoid", "Tanh"})
 _LAYOUT_OPS = frozenset({"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze"})
 
 
@@ -350,7 +353,7 @@ def _float_sections(
     integer_ops = {i for i, op in enumerate(ag.ops)
                    if op.op_type not in _QDQ_TYPES | float_only and any(n in encoded for n in op.outputs)
                    and not _float_constant_boundary(ag, uses, op, float_required)
-                   and not _joins_unencoded_operand(ag, uses, op, encoded)}
+                   and not _reads_unencoded_operand(ag, uses, op, encoded)}
     pending = list(integer_ops)
     while pending:
         for name in ag.ops[pending.pop()].inputs:
@@ -358,7 +361,7 @@ def _float_sections(
             if (parent is not None and parent not in integer_ops
                     and ag.ops[parent].op_type not in _QDQ_TYPES | float_only
                     and not _float_constant_boundary(ag, uses, ag.ops[parent], float_required)
-                    and not _joins_unencoded_operand(ag, uses, ag.ops[parent], encoded)):
+                    and not _reads_unencoded_operand(ag, uses, ag.ops[parent], encoded)):
                 integer_ops.add(parent)
                 pending.append(parent)
     float_ops: set[int] = set()
@@ -395,21 +398,21 @@ def _from_activation_dequantize(ag: AnalyzedGraph, uses: _Uses, op: OpNode) -> b
     return False
 
 
-def _joins_unencoded_operand(ag: AnalyzedGraph, uses: _Uses, op: OpNode, encoded: set[str]) -> bool:
-    """Whether ``op`` reads several activations and one of them, behind any
-    layout steps, has no scale, so that no int8 operator can take it."""
+def _reads_unencoded_operand(ag: AnalyzedGraph, uses: _Uses, op: OpNode, encoded: set[str]) -> bool:
+    """Whether ``op`` reads an activation that, behind any layout steps, has no
+    scale, and is an operator that cannot fuse with the one computing it, so
+    that no int8 operator can take it."""
     operands = [name for name in op.inputs if name and name not in ag.weight_data and not (
         (maker := uses.producer(name)) is not None and maker.op_type == "DequantizeLinear"
         and maker.inputs[0] in ag.weight_data)]
-    if len(operands) < 2:
-        return False
+    fuses = len(operands) < 2 and op.op_type not in _NEED_INPUT_SCALE
     for name in operands:
         producer = uses.producer(name)
         while name not in encoded and producer is not None and producer.op_type in _LAYOUT_OPS:
             name = producer.inputs[0]
             producer = uses.producer(name)
         if (name not in encoded and name in ag.tensors and ag.tensors[name].dtype == 1
-                and (producer is None or producer.op_type != "DequantizeLinear")):
+                and (producer is None or not fuses and producer.op_type != "DequantizeLinear")):
             return True
     return False
 

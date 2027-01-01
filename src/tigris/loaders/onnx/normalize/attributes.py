@@ -257,12 +257,6 @@ def _normalize_reduction_axes(ag: AnalyzedGraph) -> AnalyzedGraph:
         if axes is None or not axes or rank == 0 or any(int(a) < -rank or int(a) >= rank for a in axes):
             raise ValueError(f"{op.op_type} requires explicit constant axes within the input rank")
         op.attrs["axes"] = sorted({int(a) % rank for a in axes})
-        if op.op_type == "ReduceMax" and ag.is_quantized and op.outputs:
-            output = ag.tensors.get(op.outputs[0])
-            if (source.quant is None or output is None or output.quant is None
-                    or source.quant.scale.size != 1 or source.quant.zero_point.size != 1
-                    or not source.quant.same_scale_and_zero_point(output.quant)):
-                raise ValueError("ReduceMax requires identical input and output quantization")
     return ag
 
 
