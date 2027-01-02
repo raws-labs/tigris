@@ -47,11 +47,6 @@ DYNAMIC_QUANTIZATION_OP_TYPES = frozenset({
 })
 _INTEGER_OP_TYPES = QOPERATOR_OP_TYPES | DYNAMIC_QUANTIZATION_OP_TYPES
 
-# One binding pass plus one fold usually resolves a stock export.  A fold can
-# expose shapes that let the next fold proceed, so iterate a few times and stop
-# as soon as a round changes nothing.
-_MAX_RESOLVE_ROUNDS = 4
-
 
 def _extract_shape(type_proto: onnx.TypeProto, tensor_name: str) -> tuple[int, ...]:
     """Extract a fully concrete deployment shape from an ONNX TypeProto.
@@ -111,7 +106,9 @@ def resolve_shapes(
     for value_info in model.graph.output:
         value_info.type.tensor_type.ClearField("shape")
     model.CopyFrom(_infer(model))
-    for _ in range(_MAX_RESOLVE_ROUNDS):
+    # A fold exposes the shapes the next one reads: a ShuffleNet settles one channel
+    # shuffle a round. Every round but the last folds an operator or corrects a pool.
+    for _ in range(len(model.graph.node) + 1):
         if fold_shape_subgraph(model) == 0 and not _correct_ceil_pools(model):
             break
         model.CopyFrom(_infer(model))

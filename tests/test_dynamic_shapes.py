@@ -173,6 +173,25 @@ def test_folded_model_loads_end_to_end(tmp_path):
     assert graph.tensors["output"].shape == (1, 16)
 
 
+def test_each_shape_may_follow_from_the_one_before(tmp_path):
+    """A network of channel shuffles reads the shape each shuffle leaves."""
+    nodes, value = [], "x"
+    for i in range(9):
+        nodes += [helper.make_node("Shape", [value], [f"s{i}"]),
+                  helper.make_node("Gather", [f"s{i}", "one"], [f"c{i}"], axis=0),
+                  helper.make_node("Concat", ["batch", f"c{i}", "rest"], [f"to{i}"], axis=0),
+                  helper.make_node("Reshape", [value, f"to{i}"], [f"r{i}"]),
+                  helper.make_node("Relu", [f"r{i}"], [f"v{i}"])]
+        value = f"v{i}"
+    constants = [numpy_helper.from_array(np.asarray(v, np.int64), n)
+                 for n, v in (("one", [1]), ("batch", [1]), ("rest", [-1]))]
+    path = save_onnx(tmp_path, "shuffles", nodes, [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["n", 6, 4])],
+                     [helper.make_tensor_value_info(value, TensorProto.FLOAT, ["n", 6, 4])], constants)
+    graph = load_model(path)
+    assert graph.tensors[value].shape == (1, 6, 4)
+    assert {op.op_type for op in graph.ops} == {"Reshape", "Relu"}
+
+
 def test_pads_built_from_a_constant_of_shape_are_folded(tmp_path):
     """The chain PyTorch's exporter writes for a reflect pad of (0, 2) on a rank-3 tensor."""
     ints = {"given": [0, 2], "missing": [4], "pairs": [-1, 2], "flat": [-1],
