@@ -26,7 +26,7 @@ def test_constant_subtrahend_becomes_an_added_negation(tmp_path):
 
     assert [op.op_type for op in ag.ops] == ["Add"]
     assert np.allclose(
-        ag.weight_data["constant"].reshape(-1), [-0.5, 1.0, -2.0, -0.25])
+        ag.weight_data[ag.ops[0].inputs[1]].reshape(-1), [-0.5, 1.0, -2.0, -0.25])
 
 
 def test_two_activations_stay_a_subtraction(tmp_path):

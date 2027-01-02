@@ -16,7 +16,7 @@ from tigris.loaders.onnx.normalize.fusion import (
 from tigris.loaders.onnx.normalize.layout import (
     _align_state_layouts, _assign_tensor_layouts, _compose_transposes, _concat_as_rows, _constant_parts_to_tensors,
     _gather_one_index_to_split, _lower_linear_matmul, _normalize_concat_axis, _normalize_movement_axes,
-    _relabel_shape_ops_to_reshape
+    _relabel_shape_ops_to_reshape, _separate_shared_constants
 )
 from tigris.loaders.onnx.normalize.movement import (
     _channel_shuffle_to_gather, _narrow_index_casts, _normalize_movement, _slice_deep_tensors_in_runs
@@ -24,7 +24,7 @@ from tigris.loaders.onnx.normalize.movement import (
 from tigris.loaders.onnx.normalize.order import _run_in_neighbor_order
 from tigris.loaders.onnx.normalize.outputs import _restore_output_names
 from tigris.loaders.onnx.normalize.quantization import (
-    _float_layer_norm_weights, _fold_qdq, _quantize_float_biases, _quantize_before_layout_steps, _quantize_uniform_constants,
+    _float_normalization_weights, _fold_qdq, _quantize_float_biases, _quantize_before_layout_steps, _quantize_uniform_constants,
     _transpose_quantized_weights
 )
 from tigris.loaders.onnx.normalize.recurrent import _lower_recurrent
@@ -63,6 +63,7 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _quantize_before_layout_steps(ag)
     ag = _transpose_quantized_weights(ag)
     ag = _fold_qdq(ag, subgraph)
+    ag = _float_normalization_weights(ag)
     ag = _fold_float_square(ag)
     ag = _fold_gemm_scalars(ag)
     ag = _relabel_matmul_to_gemm(ag, transposed)
@@ -76,7 +77,6 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _fold_channel_bias_add(ag)
     # After the folds that scale a bias or move one onto its product.
     ag = _quantize_float_biases(ag)
-    ag = _float_layer_norm_weights(ag)
     ag = _explicit_kernel_shape(ag)
     ag = _explicit_auto_pad(ag)
     ag = _ceil_mode_as_padding(ag)
@@ -117,6 +117,7 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     # A fold can take the last reader of an operator, as a folded Shape does.
     ag = _drop_dead_ops(ag)
     ag = _run_in_neighbor_order(ag)
+    ag = _separate_shared_constants(ag)
     ag = _mark_untileable_broadcasts(ag)
     ag = _drop_unreferenced_weights(ag)
     ag = _restore_output_names(ag, declared_outputs)

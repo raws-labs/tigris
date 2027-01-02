@@ -262,8 +262,9 @@ def _fold_sub_constant_to_add(ag: AnalyzedGraph) -> AnalyzedGraph:
     constant on the right has an exact commutative equivalent, x + (-c), which
     the Add path already carries, including folding it into a producer's bias.
     A constant on the left has no such equivalent and is left for validation to
-    reject.
+    reject. The negation is a constant of its own, as a reciprocal is below.
     """
+    negations: dict[str, str] = {}
     for op in ag.ops:
         if op.op_type != "Sub" or len(op.inputs) != 2:
             continue
@@ -273,7 +274,12 @@ def _fold_sub_constant_to_add(ag: AnalyzedGraph) -> AnalyzedGraph:
         constant = ag.weight_data[subtrahend]
         if constant.dtype != np.float32:
             continue
-        ag.weight_data[subtrahend] = np.ascontiguousarray(-constant)
+        name = negations.get(subtrahend)
+        if name is None:
+            name = negations[subtrahend] = _fresh_name(ag, f"{subtrahend}_negated")
+            ag.weight_data[name] = np.ascontiguousarray(-constant)
+            ag.tensors[name] = replace(ag.tensors[subtrahend], name=name)
+        op.inputs[1] = name
         op.op_type = "Add"
     return ag
 

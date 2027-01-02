@@ -742,6 +742,8 @@ def _fold_channel_bias_add(ag: AnalyzedGraph) -> AnalyzedGraph:
         if constant.dtype == np.int32:
             if len(producer.inputs) == 3 or not _at_accumulator_scale(ag, producer, const_name):
                 continue
+            if constant.ndim > 1:
+                const_name = _own_constant(ag, op, op.inputs.index(const_name), uses.reads)
             ag.weight_data[const_name] = constant.reshape(-1)
             info = ag.tensors[const_name]
             info.shape = (channels,)
@@ -753,10 +755,12 @@ def _fold_channel_bias_add(ag: AnalyzedGraph) -> AnalyzedGraph:
                 continue
             if existing.reshape(-1).size != channels:
                 continue
-            ag.weight_data[producer.inputs[2]] = (
+            ag.weight_data[_own_constant(ag, producer, 2, uses.reads)] = (
                 existing.reshape(-1).astype(np.float32) + constant.reshape(-1).astype(np.float32)
             )
         else:
+            if constant.ndim > 1:
+                const_name = _own_constant(ag, op, op.inputs.index(const_name), uses.reads)
             ag.weight_data[const_name] = constant.reshape(-1).astype(np.float32)
             if const_name in ag.tensors:
                 ag.tensors[const_name].shape = (channels,)
