@@ -7,7 +7,7 @@ import numpy as np
 from tigris.analysis.broadcast import BINARY_OPS, DENSE, GENERAL, PERIODIC, is_constant, padded, stored_operands
 from tigris.frontends.qdq import quantize_int8
 from tigris.graph.ir import AnalyzedGraph, OpNode, TensorInfo
-from tigris.loaders.onnx.normalize.common import _fresh_name
+from tigris.loaders.onnx.normalize.common import _fresh_name, _pad_fill
 
 
 def _explicit_kernel_shape(ag: AnalyzedGraph) -> AnalyzedGraph:
@@ -128,13 +128,11 @@ def _lift_pad_operands(ag: AnalyzedGraph) -> AnalyzedGraph:
         if op.op_type != "Pad" or len(op.inputs) < 2 or len(op.outputs) != 1:
             continue
         amounts = ag.weight_data.get(op.inputs[1])
-        fill_name = op.inputs[2] if len(op.inputs) > 2 and op.inputs[2] else None
-        fill = ag.weight_data.get(fill_name) if fill_name else None
-        if amounts is None or (fill_name and fill is None):
+        value = _pad_fill(ag, op)
+        if amounts is None or value is None:
             continue
         op.attrs["pad_amounts"] = [int(v) for v in amounts.reshape(-1)]
         op.inputs = [op.inputs[0]]
-        value = float(fill.reshape(-1)[0]) if fill is not None and fill.size else 0.0
         if value == 0.0:
             continue
         output = ag.tensors.get(op.outputs[0])

@@ -1922,3 +1922,117 @@ def test_int8_results_round_ties_to_even_as_onnx_runtime(kind, attributes, tmp_p
     with Session(plan) as session:
         actual = session.run({"x": codes.transpose(0, 2, 3, 1)})["y"]
     np.testing.assert_array_equal(actual.transpose(0, 3, 1, 2), expected)
+
+
+def _runs_as_onnx_runtime(tmp_path, nodes, x, output_shape, initializers, atol):
+    """Compile, run on an input of rank 4 and compare; return the plan's operators."""
+    import onnxruntime as ort
+    from onnx import TensorProto, helper
+
+    source = save_onnx(tmp_path, "model", nodes,
+                       [helper.make_tensor_value_info("input", TensorProto.FLOAT, x.shape)],
+                       [helper.make_tensor_value_info("output", TensorProto.FLOAT, output_shape)],
+                       initializers, opset=17, ir_version=8)
+    expected = ort.InferenceSession(str(source), providers=["CPUExecutionProvider"]).run(None, {"input": x})[0]
+    plan = tmp_path / "model.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "64K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    with Session(plan) as session:
+        actual = session.run({"input": x.transpose(0, 2, 3, 1)})["output"]
+    if len(output_shape) == 4:
+        expected = expected.transpose(0, 2, 3, 1)
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=atol)
+    return [op.op_type for op in plan_model(source, ["64K"]).ops]
+
+
+@pytest.mark.parametrize("keepdims", [0, 1])
+def test_a_spatial_mean_of_a_channels_last_graph_runs_as_a_global_pool(tmp_path, keepdims):
+    """The model turns its maps to [N, H, W, C] and means over axes 1 and 2."""
+    from onnx import helper
+
+    nodes = [helper.make_node("Transpose", ["input"], ["turned"], perm=[0, 2, 3, 1]),
+             helper.make_node("Relu", ["turned"], ["map"]),
+             helper.make_node("ReduceMean", ["map"], ["mean"], axes=[1, 2], keepdims=keepdims),
+             helper.make_node("Sigmoid", ["mean"], ["output"])]
+    x = np.random.default_rng(4).uniform(-1, 1, (1, 6, 5, 7)).astype(np.float32)
+    kinds = _runs_as_onnx_runtime(tmp_path, nodes, x, [1, 1, 1, 6] if keepdims else [1, 6], [], 1e-6)
+    assert "GlobalAveragePool" in kinds
+
+
+def test_a_bilinear_resize_of_a_reshaped_map_reads_its_rows_and_columns(tmp_path):
+    from onnx import helper, numpy_helper
+
+    nodes = [helper.make_node("Reshape", ["input", "tokens"], ["t"]),
+             helper.make_node("Softmax", ["t"], ["s"], axis=-1),
+             helper.make_node("Reshape", ["s", "map"], ["m"]),
+             helper.make_node("Resize", ["m", "", "scales"], ["output"], mode="linear",
+                              coordinate_transformation_mode="half_pixel")]
+    initializers = [numpy_helper.from_array(np.array(v, t), n) for n, v, t in (
+        ("tokens", [1, 6, 20], np.int64), ("map", [1, 6, 4, 5], np.int64), ("scales", [1, 1, 2, 2], np.float32))]
+    x = np.random.default_rng(5).uniform(-1, 1, (1, 6, 4, 5)).astype(np.float32)
+    assert "ResizeLinear" in _runs_as_onnx_runtime(tmp_path, nodes, x, [1, 6, 8, 10], initializers, 1e-6)
+
+
+def _encoded(nodes, initializers, name, scale, zero, result):
+    from onnx import helper, numpy_helper
+
+    initializers += [numpy_helper.from_array(np.float32(scale), f"{result}_s"),
+                     numpy_helper.from_array(np.int8(zero), f"{result}_z")]
+    nodes += [helper.make_node("QuantizeLinear", [name, f"{result}_s", f"{result}_z"], [f"{result}_q"]),
+              helper.make_node("DequantizeLinear", [f"{result}_q", f"{result}_s", f"{result}_z"], [result])]
+
+
+@pytest.mark.parametrize("read_by", ["output", "Conv"])
+@pytest.mark.parametrize("code, scale, zero", [
+    (127, 1 / 255, -128), (-128, 1 / 255, -128), (0, 1 / 255, -128), (127, 3 / 255, -128)],
+    ids=["one", "zero", "code_0", "beyond_the_input"])
+def test_an_int8_pad_writes_the_number_its_coded_fill_stands_for(tmp_path, code, scale, zero, read_by):
+    from onnx import helper, numpy_helper
+
+    initializers = [numpy_helper.from_array(np.array([0, 0, 1, 1, 0, 0, 1, 1], np.int64), "pads"),
+                    numpy_helper.from_array(np.int8(code), "f"), numpy_helper.from_array(np.float32(scale), "fs"),
+                    numpy_helper.from_array(np.int8(zero), "fz")]
+    nodes = []
+    _encoded(nodes, initializers, "input", 2 / 127, 0, "x")
+    nodes += [helper.make_node("DequantizeLinear", ["f", "fs", "fz"], ["fill"]),
+              helper.make_node("Pad", ["x", "pads", "fill"], ["padded"])]
+    _encoded(nodes, initializers, "padded", 5 / 255, -26, "output" if read_by == "output" else "p")
+    shape = [1, 3, 6, 7]
+    if read_by == "Conv":
+        weight = np.random.default_rng(7).integers(-127, 128, (2, 3, 3, 3)).astype(np.int8)
+        initializers += [numpy_helper.from_array(weight, "wq"), numpy_helper.from_array(np.float32(0.01), "ws"),
+                         numpy_helper.from_array(np.int8(0), "wz")]
+        nodes += [helper.make_node("DequantizeLinear", ["wq", "ws", "wz"], ["w"]),
+                  helper.make_node("Conv", ["p", "w"], ["c"])]
+        _encoded(nodes, initializers, "c", 0.1, 0, "output")
+        shape = [1, 2, 4, 5]
+    x = np.random.default_rng(6).uniform(-2, 2, (1, 3, 4, 5)).astype(np.float32)
+    _runs_as_onnx_runtime(tmp_path, nodes, x, shape, initializers, 1e-6 if read_by == "output" else 0.101)
+
+
+def test_an_int8_division_by_zero_saturates_as_onnx_runtime_does(tmp_path):
+    from onnx import helper, numpy_helper
+
+    initializers = [numpy_helper.from_array(np.float32(0), "nothing")]
+    nodes = []
+    _encoded(nodes, initializers, "input", 1 / 32, 3, "x")
+    nodes.append(helper.make_node("Relu", ["x"], ["r"]))
+    _encoded(nodes, initializers, "r", 1 / 32, -128, "d")
+    nodes.append(helper.make_node("Div", ["x", "d"], ["y"]))
+    _encoded(nodes, initializers, "y", 1 / 16, 8, "output")
+    x = np.float32([-2, -1, 0, 0, 1, 2, 3, -3]).reshape(1, 2, 2, 2)
+    assert "Div" in _runs_as_onnx_runtime(tmp_path, nodes, x, [1, 2, 2, 2], initializers, 1e-6)
+
+
+def test_a_matrix_product_that_broadcasts_its_batches_is_refused_by_name(tmp_path):
+    from onnx import TensorProto, helper
+
+    source = save_onnx(tmp_path, "product", [helper.make_node("MatMul", ["a", "b"], ["output"], name="attention")],
+                       [helper.make_tensor_value_info("a", TensorProto.FLOAT, [1, 4, 6, 8]),
+                        helper.make_tensor_value_info("b", TensorProto.FLOAT, [1, 1, 8, 5])],
+                       [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 4, 6, 5])],
+                       [], opset=17, ir_version=8)
+    result = CliRunner().invoke(cli, ["compile", str(source), "-m", "64K", "-o", str(tmp_path / "p.tgrs")])
+    assert result.exit_code == 1
+    assert ("attention (MatMul: both operands need the same batch axes, and "
+            "1x4x6x8 by 1x1x8x5 broadcasts them)") in result.output

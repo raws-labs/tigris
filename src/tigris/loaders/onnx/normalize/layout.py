@@ -34,6 +34,7 @@ _SPATIAL_LAYOUT_OPS = frozenset({
     "GlobalAveragePool",
     "GlobalMaxPool",
     "Resize",
+    "ResizeLinear",
 })
 
 

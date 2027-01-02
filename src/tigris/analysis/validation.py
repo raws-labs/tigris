@@ -380,6 +380,12 @@ def validate_operator_support(ag: AnalyzedGraph) -> OperatorSupportValidation:
                 for n in (*op.inputs[:1], *op.outputs[:1])):
             reasons.append(f"{op.op_type} needs rank-{spatial_rank} input and output")
 
+        if op.op_type == "MatMul" and len(op.inputs) == 2 and all(n in ag.tensors for n in op.inputs):
+            left, right = (ag.tensors[n].shape for n in op.inputs)
+            if len(left) != len(right) or left[:-2] != right[:-2]:
+                reasons.append("both operands need the same batch axes, and "
+                               f"{'x'.join(map(str, left))} by {'x'.join(map(str, right))} broadcasts them")
+
         if op.op_type in {"Conv", "Conv1D"}:
             # Depthwise grouping was relabeled already; any other grouping
             # has no kernel.

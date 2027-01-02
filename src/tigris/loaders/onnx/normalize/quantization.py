@@ -110,6 +110,8 @@ def _encode_behind_moves(ag: AnalyzedGraph) -> AnalyzedGraph:
 
     A quantizer drops a Relu and lets the next QuantizeLinear clip in its place,
     so the result of a Transpose can be encoded differently than its operand.
+    A Pad adds a fill that only the result's encoding has to cover, so its
+    operand is encoded first.
     """
     ops: list[OpNode] = []
     for op in ag.ops:
@@ -120,6 +122,13 @@ def _encode_behind_moves(ag: AnalyzedGraph) -> AnalyzedGraph:
         for position, name in enumerate(op.outputs):
             result = ag.tensors.get(name)
             if result is None or result.quant is None or _same_quantization(source, result):
+                continue
+            if op.op_type == "Pad":
+                encoded = _fresh_name(ag, f"{op.inputs[0]}_encoded")
+                ag.tensors[encoded] = replace(source, name=encoded, quant=result.quant)
+                ops.insert(-1, OpNode(name=f"{name}_encode", op_type="Quantize", inputs=[op.inputs[0]],
+                                      outputs=[encoded], attrs={}))
+                op.inputs[0] = encoded
                 continue
             moved = _fresh_name(ag, f"{name}_moved")
             ag.tensors[moved] = replace(result, name=moved, quant=source.quant)
@@ -419,6 +428,9 @@ def _refuse_unread_encodings(ag: AnalyzedGraph) -> None:
                 constant_codes if name in ag.weight_data else codes):
             dtype = onnx.TensorProto.DataType.Name(ag.tensors[name].dtype).lower()
             raise ValueError(f"operator {op.name} has {dtype} codes; TiGrIS ingests int8 and uint8")
+        scale = ag.weight_data.get(op.inputs[1]) if len(op.inputs) > 1 else None
+        if scale is not None and not np.all(np.isfinite(scale)):
+            raise ValueError(f"operator {op.name} has a scale that is not finite")
 
 
 def _float_sections(
