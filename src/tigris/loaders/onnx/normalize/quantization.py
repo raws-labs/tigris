@@ -8,6 +8,7 @@ import onnx
 
 from tigris.capabilities import effective_operators
 from tigris.frontends.qdq import quantize_int8
+from tigris.analysis.lifetime import _same_quantization
 from tigris.graph.ir import AnalyzedGraph, OpNode, QuantParam, TensorInfo, weight_output_axis
 from tigris.loaders.onnx.normalize.common import _fresh_name, _own_constant, _Uses
 
@@ -96,6 +97,34 @@ def _transpose_quantized_weights(ag: AnalyzedGraph) -> AnalyzedGraph:
         removed.add(index)
     if removed:
         ag.ops = [op for i, op in enumerate(ag.ops) if i not in removed]
+    return ag
+
+
+# Operators the runtime runs by moving bytes, so a value keeps its encoding.
+_MOVE_BYTES = frozenset({"Transpose", "Slice", "Split", "Gather", "GatherND", "Pad", "ReverseSequence"})
+
+
+def _encode_behind_moves(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Move int8 elements at the encoding they have, then encode the result.
+
+    A quantizer drops a Relu and lets the next QuantizeLinear clip in its place,
+    so the result of a Transpose can be encoded differently than its operand.
+    """
+    ops: list[OpNode] = []
+    for op in ag.ops:
+        ops.append(op)
+        source = ag.tensors.get(op.inputs[0]) if op.op_type in _MOVE_BYTES and op.inputs else None
+        if source is None or source.quant is None or source.is_constant:
+            continue
+        for position, name in enumerate(op.outputs):
+            result = ag.tensors.get(name)
+            if result is None or result.quant is None or _same_quantization(source, result):
+                continue
+            moved = _fresh_name(ag, f"{name}_moved")
+            ag.tensors[moved] = replace(result, name=moved, quant=source.quant)
+            op.outputs[position] = moved
+            ops.append(OpNode(name=f"{name}_encode", op_type="Quantize", inputs=[moved], outputs=[name], attrs={}))
+    ag.ops = ops
     return ag
 
 
