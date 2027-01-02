@@ -344,14 +344,16 @@ def _build_weight_op_map(ag: AnalyzedGraph) -> dict[str, str]:
 
 
 def _binary_constant_layouts(ag: AnalyzedGraph) -> dict[str, tuple]:
-    """The output layout and rank each binary operator's constant is stored in.
+    """The output layout and rank a binary operator's or Concat's constant is stored in.
 
     The runtime reads a constant against the output, so it is aligned to the
     output's rank and held in the output's axis order.
     """
     layouts = {}
     for op in ag.ops:
-        if op.op_type not in BINARY_OPS or len(op.inputs) != (3 if op.op_type == "Where" else 2) or len(op.outputs) != 1:
+        if op.op_type != "Concat" and (
+                op.op_type not in BINARY_OPS or len(op.inputs) != (3 if op.op_type == "Where" else 2)
+                or len(op.outputs) != 1):
             continue
         constants = [name for name in op.inputs if name in ag.weight_data]
         output = ag.tensors.get(op.outputs[0])

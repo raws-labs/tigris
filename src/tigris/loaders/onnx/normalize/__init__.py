@@ -14,7 +14,7 @@ from tigris.loaders.onnx.normalize.fusion import (
     _fold_split_into_its_weight
 )
 from tigris.loaders.onnx.normalize.layout import (
-    _align_state_layouts, _assign_tensor_layouts, _compose_transposes, _concat_as_rows,
+    _align_state_layouts, _assign_tensor_layouts, _compose_transposes, _concat_as_rows, _constant_parts_to_tensors,
     _gather_one_index_to_split, _lower_linear_matmul, _normalize_concat_axis, _normalize_movement_axes,
     _relabel_shape_ops_to_reshape
 )
@@ -104,6 +104,7 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _absorb_activations(ag)
     # Reaches MatMul and the transB=0 Gemms that _relabel_matmul_to_gemm skipped.
     ag = _fold_split_into_its_weight(ag)
+    ag = _constant_parts_to_tensors(ag)
     ag = _concat_as_rows(ag)
     ag = _assign_tensor_layouts(ag)
     ag = _align_state_layouts(ag)

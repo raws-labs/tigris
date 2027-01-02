@@ -126,7 +126,7 @@ OPERATOR_CONSTRAINTS: dict[str, tuple[str, ...]] = {
     "Concat": (
         "rank-3 and rank-4 concatenation on any stored axis but the batch "
         "axis, tiled only on the last one; a constant part only as the "
-        "leading operand of a float concatenation on the last stored axis",
+        "leading operand of a concatenation on the last stored axis",
     ),
     "DepthwiseConv": (
         "one group per input channel with a channel multiplier",

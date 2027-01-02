@@ -229,6 +229,9 @@ def _required_layout(ag: AnalyzedGraph, op: OpNode) -> Layout | None:
             return Layout.LINEAR
     if op.op_type in _MOVEMENT_OPS:
         return None if _movement_in_storage_order(ag, op) else Layout.LINEAR
+    if op.op_type == "Concat" and ag.tensors[op.inputs[0]].is_constant:
+        rank = len(ag.tensors[op.outputs[0]].shape)
+        return Layout.SPATIAL if int(op.attrs.get("axis", 0)) % rank == 1 else Layout.LINEAR
     if op.op_type in ("If", "While"):
         # A subgraph holds its inputs and outputs as a graph boundary does,
         # and the operands are copied in byte for byte.
@@ -717,6 +720,81 @@ def _gather_one_index_to_split(ag: AnalyzedGraph) -> AnalyzedGraph:
     for index, rewritten in reversed(replacements):
         ag.ops[index:index + 1] = rewritten
     return ag
+
+
+def _constant_parts_to_tensors(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Give every constant part of a Concat a form the runtime has.
+
+    The runtime joins one constant, in front, along the last stored axis. Any
+    other constant becomes a tensor: joined in that form in front of the
+    smallest part that is one, then cut off again. In an int8 Concat the
+    constant is restated at the encoding of the result.
+    """
+    ops: list[OpNode] = []
+    for op in ag.ops:
+        ops.append(op)
+        constants = [name for name in op.inputs if name in ag.weight_data]
+        parts = [name for name in op.inputs if name not in ag.weight_data]
+        if op.op_type != "Concat" or not constants or not parts:
+            continue
+        result = ag.tensors[op.outputs[0]]
+        rank = len(result.shape)
+        axis = int(op.attrs.get("axis", 0)) % rank
+        if result.quant is not None:
+            constants = [_restated(ag, name, result) for name in constants]
+            named = iter(constants)
+            op.inputs = [next(named) if name in ag.weight_data else name for name in op.inputs]
+        joinable = rank in (3, 4) and axis in (1, rank - 1)
+        if joinable and op.inputs[:1] == constants:
+            continue
+
+        def tensor(name: str, shape: tuple[int, ...], **fields) -> str:
+            made = _fresh_name(ag, name)
+            ag.tensors[made] = replace(result, name=made, shape=shape, **fields)
+            return made
+
+        def block(shape: tuple[int, ...]) -> tuple[int, ...]:
+            return shape if joinable else (1, 1, math.prod(shape))
+
+        along = axis if joinable else 2
+        carrier = min(parts, key=lambda name: math.prod(ag.tensors[name].shape))
+        pieces = [*constants, carrier]
+        front = np.concatenate([ag.weight_data[n].reshape(block(ag.weight_data[n].shape)) for n in constants], along)
+        constant = tensor(f"{op.name}_constants", front.shape, is_constant=True)
+        ag.weight_data[constant] = front
+        source, before, after = carrier, [], []
+        made = {name: tensor(f"{name}_part", ag.tensors[name].shape) for name in pieces}
+        cut = list(made.values())
+        if not joinable:
+            source = tensor(f"{carrier}_row", block(ag.tensors[carrier].shape), quant=ag.tensors[carrier].quant)
+            before = [OpNode(name=source, op_type="Reshape", inputs=[carrier], outputs=[source], attrs={})]
+            cut = [tensor(f"{name}_row", block(ag.tensors[name].shape)) for name in pieces]
+            after = [OpNode(name=name, op_type="Reshape", inputs=[row], outputs=[name], attrs={})
+                     for row, name in zip(cut, made.values())]
+        shape = list(block(ag.tensors[carrier].shape))
+        shape[along] += front.shape[along]
+        joined = tensor(f"{op.name}_joined", tuple(shape))
+        ops[-1:] = [
+            *before,
+            OpNode(name=f"{op.name}_join", op_type="Concat", inputs=[constant, source], outputs=[joined],
+                   attrs={"axis": along}),
+            OpNode(name=f"{op.name}_cut", op_type="Split", inputs=[joined], outputs=cut, attrs={"axis": along}),
+            *after, op]
+        op.inputs = [made.get(name, name) for name in op.inputs]
+    ag.ops = ops
+    return ag
+
+
+def _restated(ag: AnalyzedGraph, name: str, result: TensorInfo) -> str:
+    """The constant as int8 codes at the encoding of ``result``."""
+    info, values = ag.tensors[name], ag.weight_data[name]
+    if info.quant is not None:
+        values = (values.astype(np.float64) - float(info.quant.zero_point[0])) * float(info.quant.scale[0])
+    codes = np.rint(values / float(result.quant.scale[0])) + float(result.quant.zero_point[0])
+    made = _fresh_name(ag, f"{name}_restated")
+    ag.tensors[made] = replace(info, name=made, dtype=result.dtype, quant=result.quant)
+    ag.weight_data[made] = np.clip(codes, -128, 127).astype(np.int8)
+    return made
 
 
 def _concat_as_rows(ag: AnalyzedGraph) -> AnalyzedGraph:
