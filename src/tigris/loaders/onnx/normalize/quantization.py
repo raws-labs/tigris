@@ -99,6 +99,22 @@ def _transpose_quantized_weights(ag: AnalyzedGraph) -> AnalyzedGraph:
     return ag
 
 
+def _float_layer_norm_weights(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Restate a quantized scale and bias of a LayerNormalization as the float32
+    values they stand for, which its kernel reads in an int8 plan too."""
+    for op in ag.ops:
+        for slot in range(1, len(op.inputs)) if op.op_type == "LayerNormalization" else ():
+            info, data = ag.tensors.get(op.inputs[slot]), ag.weight_data.get(op.inputs[slot])
+            if data is None or info is None or info.quant is None or data.dtype.kind != "i":
+                continue
+            name = _fresh_name(ag, f"{op.inputs[slot]}_float")
+            zero, scale = info.quant.zero_point.astype(np.int64), info.quant.scale.astype(np.float32)
+            ag.weight_data[name] = (data.astype(np.int64) - zero).astype(np.float32) * scale
+            ag.tensors[name] = TensorInfo(name=name, shape=info.shape, dtype=1, is_constant=True)
+            op.inputs[slot] = name
+    return ag
+
+
 def _quantize_float_biases(ag: AnalyzedGraph) -> AnalyzedGraph:
     """Restate a float32 bias of an int8 Conv, ConvTranspose, Gemm or MatMul as int32.
 

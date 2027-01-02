@@ -24,7 +24,7 @@ from tigris.loaders.onnx.normalize.movement import (
 from tigris.loaders.onnx.normalize.order import _run_in_neighbor_order
 from tigris.loaders.onnx.normalize.outputs import _restore_output_names
 from tigris.loaders.onnx.normalize.quantization import (
-    _fold_qdq, _quantize_float_biases, _quantize_before_layout_steps, _quantize_uniform_constants,
+    _float_layer_norm_weights, _fold_qdq, _quantize_float_biases, _quantize_before_layout_steps, _quantize_uniform_constants,
     _transpose_quantized_weights
 )
 from tigris.loaders.onnx.normalize.recurrent import _lower_recurrent
@@ -76,6 +76,7 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _fold_channel_bias_add(ag)
     # After the folds that scale a bias or move one onto its product.
     ag = _quantize_float_biases(ag)
+    ag = _float_layer_norm_weights(ag)
     ag = _explicit_kernel_shape(ag)
     ag = _explicit_auto_pad(ag)
     ag = _ceil_mode_as_padding(ag)
