@@ -505,8 +505,6 @@ def validate_operator_support(ag: AnalyzedGraph) -> OperatorSupportValidation:
                     "a constant Concat part is only expressible along the "
                     "last stored axis"
                 )
-            elif rank == 4:
-                pass
             elif any(
                 name in ag.weight_data
                 for name in op.inputs[1:]
@@ -514,12 +512,6 @@ def validate_operator_support(ag: AnalyzedGraph) -> OperatorSupportValidation:
                 reasons.append(
                     "a constant Concat operand is only expressible as the "
                     "leading part"
-                )
-            elif op.inputs[0] in ag.weight_data and (
-                ag.tensors[op.outputs[0]].quant is not None
-            ):
-                reasons.append(
-                    "a quantized Concat carries no scale for a constant part"
                 )
 
         if op.op_type == "Split":
