@@ -1,5 +1,7 @@
 """Data movement operators: their indices and bounds as the metadata the runtime reads."""
 
+import math
+
 import numpy as np
 
 from tigris.analysis.lifetime import _same_quantization
@@ -51,6 +53,55 @@ def _channel_shuffle_to_gather(ag: AnalyzedGraph) -> AnalyzedGraph:
         last.inputs = [source.name, name]
         dropped |= {before, index}
     ag.ops = [op for index, op in enumerate(ag.ops) if index not in dropped]
+    return ag
+
+
+def _slice_deep_tensors_in_runs(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Run a Slice of more than four axes as slices of [outer, run], one per axis.
+
+    An attention layer that computes query, key and value together takes them
+    apart so: each is one index of the leading axis of five. Steps other than
+    one stay, and are refused.
+    """
+    ops: list[OpNode] = []
+    for op in ag.ops:
+        source = ag.tensors.get(op.inputs[0]) if op.op_type == "Slice" else None
+        bounds = [ag.weight_data.get(name) for name in op.inputs[1:] if name]
+        if source is None or len(source.shape) <= 4 or len(bounds) < 2 or any(b is None for b in bounds):
+            ops.append(op)
+            continue
+        starts, ends = (value.reshape(-1).tolist() for value in bounds[:2])
+        given = dict(zip(("axes", "steps"), op.inputs[3:]))
+        axes, steps = (ag.weight_data[given[key]].reshape(-1).tolist() if given.get(key) else default
+                       for key, default in (("axes", list(range(len(starts)))), ("steps", [1] * len(starts))))
+        shape, value = list(source.shape), op.inputs[0]
+        if any(step != 1 for step in steps):
+            ops.append(op)
+            continue
+
+        def step(kind: str, inputs: list[str], target: tuple, suffix: str) -> str:
+            name = _fresh_name(ag, f"{op.outputs[0]}_{suffix}")
+            ag.tensors[name] = TensorInfo(name=name, shape=target, dtype=source.dtype, quant=source.quant)
+            ops.append(OpNode(name=f"{op.name}_{suffix}", op_type=kind, inputs=inputs, outputs=[name], attrs={}))
+            return name
+
+        for axis, start, end in zip(axes, starts, ends):
+            axis %= len(shape)
+            start, end, _ = slice(start, end).indices(shape[axis])
+            if (start, end) == (0, shape[axis]):
+                continue
+            outer, run = math.prod(shape[:axis]), math.prod(shape[axis + 1:])
+            value = step("Reshape", [value], (outer, shape[axis] * run), f"rows{axis}")
+            limits = []
+            for key, bound in (("start", start * run), ("end", end * run), ("axis", 1)):
+                name = _fresh_name(ag, f"{op.outputs[0]}_{key}{axis}")
+                ag.weight_data[name] = np.asarray([bound], np.int64)
+                ag.tensors[name] = TensorInfo(name=name, shape=(1,), dtype=7, is_constant=True)
+                limits.append(name)
+            value = step("Slice", [value, *limits], (outer, (end - start) * run), f"run{axis}")
+            shape[axis] = end - start
+        ops.append(OpNode(name=op.name, op_type="Reshape", inputs=[value], outputs=list(op.outputs), attrs={}))
+    ag.ops = ops
     return ag
 
 
