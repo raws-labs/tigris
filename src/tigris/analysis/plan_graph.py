@@ -95,7 +95,8 @@ def graph_from_plan(plan: dict, fast_reserve: int = 0) -> AnalyzedGraph:
             op = OpNode(name=f"op{index}", op_type=OP_TYPE_BY_CODE[record["op_type"]],
                         inputs=[names[i] for i in record["inputs"]],
                         outputs=[names[i] for i in record["outputs"]], step=step)
-            if op.op_type in _HEIGHT_SPATIAL_OPS or op.op_type == "Conv1D":
+            # Concat and Split keep their axis in the window.
+            if op.op_type in _HEIGHT_SPATIAL_OPS or op.op_type in {"Conv1D", "Concat", "Split"}:
                 window = record["spatial"]
                 op.attrs.update(
                     kernel_shape=[window["kernel_h"], window["kernel_w"]],
