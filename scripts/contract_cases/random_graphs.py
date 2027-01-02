@@ -276,6 +276,13 @@ def _normalization(g: _Graph, x: str, shape, quant) -> None:
     g.keep(g.node("LayerNormalization", [x, scale, offset], axis=-1), shape)
 
 
+def _batch_normalization(g: _Graph, x: str, shape, quant) -> None:
+    channels = shape[0]
+    values = (g.rng.uniform(-1.5, 1.5, channels), g.rng.normal(size=channels) * 0.3,
+              g.rng.normal(size=channels) * 0.3, g.rng.uniform(0.5, 2, channels))
+    g.keep(g.node("BatchNormalization", [x, *(g.constant(value.astype(np.float32)) for value in values)]), shape)
+
+
 def _sequence_transpose(g: _Graph, x: str, shape, quant) -> None:
     g.keep(g.node("Transpose", [x], perm=[0, 2, 1]), shape[::-1], quant)
 
@@ -315,7 +322,7 @@ def _mean(g: _Graph, x: str, shape, quant) -> None:
 
 _OPERATORS = (_convolution, _convolution, _convolution, _transposed_convolution, _pool, _pool, _binary, _shared_constant,
               _channel_gate, _concat, _activation, _softmax, _resize, _pad, _slice, _matrix_product, _reshape,
-              _transpose)
+              _transpose, _batch_normalization)
 _SEQUENCE_OPERATORS = (_sequence_product, _sequence_product, _attention, _attention, _sequence_convolution,
                        _sequence_convolution, _binary, _shared_constant, _activation, _softmax, _normalization,
                        _sequence_transpose, _sequence_slice, _sequence_concat, _gather, _mean)
