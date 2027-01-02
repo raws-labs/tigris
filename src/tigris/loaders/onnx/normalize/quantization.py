@@ -168,8 +168,8 @@ def _quantize_float_biases(ag: AnalyzedGraph) -> AnalyzedGraph:
 # Operators over one activation that fuse with no producer: in int8 they need its scale.
 _NEED_INPUT_SCALE = frozenset({"Elu", "Erf", "Gelu", "HardSwish", "ReduceMax", "ReduceMin",
                                "ReduceSum", "Sigmoid", "Tanh"})
-# Operators that move or copy elements and change none.
-_LAYOUT_OPS = frozenset({"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Tile", "Expand"})
+# Operators that move, copy or pick elements and change none.
+_LAYOUT_OPS = frozenset({"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Tile", "Expand", "MaxPool"})
 
 
 def _quantize_before_layout_steps(ag: AnalyzedGraph) -> AnalyzedGraph:

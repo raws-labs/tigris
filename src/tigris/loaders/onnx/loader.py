@@ -14,6 +14,7 @@ from tigris.frontends.tflite import (
     QUANTIZE_SCALING_KEY, STATE_KEY)
 from tigris.graph.ir import AnalyzedGraph, OpNode, StatePort, TensorInfo
 from tigris.graph.subgraphs import CONTROL_FLOW, all_graphs
+from tigris.loaders.onnx.qoperator import qoperators_to_qdq
 from tigris.loaders.onnx.shapes import (
     bind_free_dims, bodies, body_reads, constant_value, fold_shape_subgraph, outer_reads)
 
@@ -251,6 +252,7 @@ def load_model(
                          + " or ".join(repr(name) for name in QUANTIZE_SCALING))
     if channels_last and input_shapes:
         input_shapes = _file_shapes_only(model, input_shapes)
+    qoperators_to_qdq(model)
     _refuse_integer_ops(model.graph)
     # Checked before shape resolution, which can fail on a cycle or fold one of its edges away.
     _refuse_unordered(model.graph)
