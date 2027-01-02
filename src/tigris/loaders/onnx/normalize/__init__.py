@@ -19,7 +19,7 @@ from tigris.loaders.onnx.normalize.layout import (
     _relabel_shape_ops_to_reshape
 )
 from tigris.loaders.onnx.normalize.movement import (
-    _channel_shuffle_to_gather, _narrow_index_casts, _normalize_movement
+    _channel_shuffle_to_gather, _narrow_index_casts, _normalize_movement, _slice_deep_tensors_in_runs
 )
 from tigris.loaders.onnx.normalize.order import _run_in_neighbor_order
 from tigris.loaders.onnx.normalize.outputs import _restore_output_names
@@ -93,6 +93,7 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _resolve_resize_conventions(ag)
     ag = _extract_resize_scales(ag)
     ag = _channel_shuffle_to_gather(ag)
+    ag = _slice_deep_tensors_in_runs(ag)
     ag = _normalize_movement(ag)
     ag = _lift_pad_operands(ag)
     ag = _strip_metadata_inputs(ag)

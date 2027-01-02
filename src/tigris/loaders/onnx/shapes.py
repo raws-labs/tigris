@@ -111,7 +111,11 @@ _ARITHMETIC = frozenset({"Add", "Sub", "Mul", "Div", "Pow"})
 # exporter does to the gate weights of a recurrent layer, so the result is never
 # larger than those operands and is folded at any size.
 _REARRANGING = frozenset({"Concat", "Unsqueeze", "Squeeze", "Reshape", "Slice", "Transpose"})
-_COMPUTED = _ARITHMETIC | _REARRANGING | {"Cast", "Sqrt", "Reciprocal", "Neg", "Min", "Max", "Gather",
+# The runtime has no kernel that reads these from a constant, so the result is
+# folded at any size too: an initial state repeated over the batch, a position
+# bias looked up from its table.
+_COPYING = frozenset({"Expand", "Tile", "GatherND"})
+_COMPUTED = _ARITHMETIC | _REARRANGING | _COPYING | {"Cast", "Sqrt", "Reciprocal", "Neg", "Min", "Max", "Gather",
                                           "ConstantOfShape"}
 
 
@@ -161,7 +165,7 @@ def static_value(
     if result is None:
         return None
     result = np.asarray(result, order="C")
-    return None if result.size > MAX_FOLDED_ELEMENTS and kind not in _REARRANGING else result
+    return None if result.size > MAX_FOLDED_ELEMENTS and kind not in _REARRANGING | _COPYING else result
 
 
 def _ints(attrs: dict, values: list, name: str, index: int) -> list[int] | None:
@@ -214,6 +218,13 @@ def _compute(kind: str, attrs: dict, values: list) -> np.ndarray | None:
         return np.full(extents, fill.item(), fill.dtype)
     if kind == "Gather":
         return np.take(first, values[1], axis=int(attrs.get("axis", 0)))
+    if kind == "Expand":
+        return np.broadcast_to(first, np.broadcast_shapes(first.shape, [int(extent) for extent in values[1]]))
+    if kind == "Tile":
+        return np.tile(first, [int(count) for count in values[1]])
+    if kind == "GatherND":
+        index = values[1]
+        return first[tuple(np.moveaxis(index, -1, 0))] if not attrs.get("batch_dims", 0) else None
     if kind == "Unsqueeze":
         axes = _ints(attrs, values, "axes", 1)
         return None if axes is None else np.expand_dims(first, tuple(axes))

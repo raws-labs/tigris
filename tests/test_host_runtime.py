@@ -886,6 +886,41 @@ def test_the_loader_refuses_a_rank_6_broadcast_inside_an_operand(tmp_path, monke
     assert "the runtime loader refuses the plan: operator contract is not executable" in result.output
 
 
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("bounds", [
+    ((0,), (1,), (0,)), ((2,), (9,), (0,)), ((1,), (3,), (2,)), ((-1,), (99,), (-1,)),
+    ((1, 0), (3, 1), (0, 3)), ((0, 1, 1), (2, 2, 3), (1, 2, 4))])
+def test_slices_of_five_axes_match_onnx_runtime(tmp_path, bounds, quantized):
+    """Query, key and value of an attention layer are slices of the leading axis of five."""
+    import onnx
+    import onnxruntime as ort
+    from onnx import TensorProto, helper, numpy_helper
+
+    shape = (3, 2, 4, 2, 5)
+    ints = [numpy_helper.from_array(np.asarray(v, np.int64), n) for n, v in zip(("start", "end", "axes"), bounds)]
+    ints += [numpy_helper.from_array(np.float32(0.05), "s"), numpy_helper.from_array(np.int8(3), "z")]
+    pair = lambda name, made: [helper.make_node("QuantizeLinear", [name, "s", "z"], [name + "_q"]),  # noqa: E731
+                               helper.make_node("DequantizeLinear", [name + "_q", "s", "z"], [made])]
+    nodes = [*(pair("a", "x") if quantized else [helper.make_node("Relu", ["a"], ["x"])]),
+             helper.make_node("Slice", ["x", "start", "end", "axes"], ["part" if quantized else "y"]),
+             *(pair("part", "y") if quantized else [])]
+    model = helper.make_model(helper.make_graph(
+        nodes, "slice", [helper.make_tensor_value_info("a", TensorProto.FLOAT, shape)],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)], ints),
+        opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+    model = onnx.shape_inference.infer_shapes(model)
+    data = np.random.default_rng(1).normal(size=shape).astype(np.float32)
+    expected, = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"a": data})
+    onnx.save(model, tmp_path / "slice.onnx")
+    plan = tmp_path / "slice.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(tmp_path / "slice.onnx"), "-m", "16K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    with Session(plan) as session:
+        actual, = session.run({"a": data}).values()
+    assert np.allclose(actual, expected, atol=1e-6)
+
+
 def _repeat(name, source, shape, axis, count):
     """Nodes, constants and result shape of repeating each element along ``axis`` ``count`` times."""
     from onnx import helper, numpy_helper
