@@ -3,7 +3,7 @@
 from tigris.graph.ir import AnalyzedGraph
 from tigris.loaders.onnx.normalize.adoption import _adopt_compiler_ops, detection_scratch_bytes
 from tigris.loaders.onnx.normalize.attributes import (
-    _ceil_mode_as_padding, _explicit_auto_pad, _explicit_kernel_shape, _extract_resize_scales,
+    _align_operand_ranks, _ceil_mode_as_padding, _explicit_auto_pad, _explicit_kernel_shape, _extract_resize_scales,
     _lift_pad_operands, _mark_untileable_broadcasts, _normalize_arg_outputs,
     _normalize_reduction_axes, _order_broadcast_operands, _resolve_resize_conventions,
     _strip_metadata_inputs, _validate_transposes
@@ -14,7 +14,7 @@ from tigris.loaders.onnx.normalize.fusion import (
     _fold_split_into_its_weight
 )
 from tigris.loaders.onnx.normalize.layout import (
-    _align_state_layouts, _assign_tensor_layouts, _compose_transposes, _concat_leading_axis_as_rows,
+    _align_state_layouts, _assign_tensor_layouts, _compose_transposes, _concat_as_rows,
     _gather_one_index_to_split, _lower_linear_matmul, _normalize_concat_axis, _normalize_movement_axes,
     _relabel_shape_ops_to_reshape
 )
@@ -98,11 +98,12 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _lift_pad_operands(ag)
     ag = _strip_metadata_inputs(ag)
     ag = _validate_transposes(ag)
+    ag = _align_operand_ranks(ag)
     ag = _order_broadcast_operands(ag)
     ag = _absorb_activations(ag)
     # Reaches MatMul and the transB=0 Gemms that _relabel_matmul_to_gemm skipped.
     ag = _fold_split_into_its_weight(ag)
-    ag = _concat_leading_axis_as_rows(ag)
+    ag = _concat_as_rows(ag)
     ag = _assign_tensor_layouts(ag)
     ag = _align_state_layouts(ag)
     ag = _gather_one_index_to_split(ag)

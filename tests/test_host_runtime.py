@@ -921,6 +921,60 @@ def test_slices_of_five_axes_match_onnx_runtime(tmp_path, bounds, quantized):
     assert np.allclose(actual, expected, atol=1e-6)
 
 
+def _float_model(nodes, inputs, result, tmp_path, name):
+    """A float model of `nodes` over named shapes: its path, inputs and ONNX Runtime's output."""
+    import onnx
+    import onnxruntime as ort
+    from onnx import TensorProto, helper
+
+    graph = helper.make_graph(
+        [helper.make_node(*node, **attrs) for *node, attrs in nodes], name,
+        [helper.make_tensor_value_info(k, TensorProto.FLOAT, s) for k, s in inputs.items()],
+        [helper.make_tensor_value_info(result, TensorProto.FLOAT, None)])
+    model = onnx.shape_inference.infer_shapes(
+        helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8))
+    onnx.save(model, tmp_path / f"{name}.onnx")
+    rng = np.random.default_rng(1)
+    feeds = {k: rng.normal(size=s).astype(np.float32) for k, s in inputs.items()}
+    session = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+    return tmp_path / f"{name}.onnx", feeds, session.run(None, feeds)[0]
+
+
+def _assert_runs_as(path, feeds, expected):
+    """Ranks 3 and 4 pass the boundary channels-last, unless the plan keeps the model's order."""
+    plan = path.with_suffix(".tgrs")
+    result = CliRunner().invoke(cli, ["compile", str(path), "-m", "16K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    last = lambda x: np.moveaxis(x, 1, -1) if x.ndim in (3, 4) else x  # noqa: E731
+    with Session(plan) as session:
+        given = {i["name"]: feeds[i["name"]] if i["shape"] == feeds[i["name"]].shape else last(feeds[i["name"]])
+                 for i in session.inputs}
+        actual, = session.run(given).values()
+    expected = expected if actual.shape == expected.shape else last(expected)
+    assert np.allclose(actual, expected, atol=1e-5)
+
+
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("rank,axis", [(rank, axis) for rank in (1, 2, 3, 4, 5) for axis in range(rank)])
+def test_a_concat_on_any_axis_matches_onnx_runtime(tmp_path, rank, axis, batch):
+    """Joined feature vectors in front of a dense layer are rank 2."""
+    first = [batch, 3, 5, 7, 2][:rank]
+    second = [extent + (a == axis) for a, extent in enumerate(first)]
+    _assert_runs_as(*_float_model([
+        ("Relu", ["a"], ["x"], {}), ("Tanh", ["b"], ["z"], {}),
+        ("Concat", ["x", "z"], ["y"], {"axis": axis})], {"a": first, "b": second}, "y", tmp_path, "concat"))
+
+
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("kind", ["Add", "Sub", "Div", "Max"])
+@pytest.mark.parametrize("shape", [(5,), (4, 5), (4, 1), (3, 4, 5), (3, 1, 1)])
+def test_an_operand_of_fewer_axes_matches_onnx_runtime(tmp_path, kind, shape):
+    _assert_runs_as(*_float_model([
+        ("Relu", ["a"], ["x"], {}), ("Exp", ["b"], ["z"], {}), (kind, ["x", "z"], ["y"], {})],
+        {"a": [2, 3, 4, 5], "b": shape}, "y", tmp_path, "operands"))
+
+
 def _repeat(name, source, shape, axis, count):
     """Nodes, constants and result shape of repeating each element along ``axis`` ``count`` times."""
     from onnx import helper, numpy_helper

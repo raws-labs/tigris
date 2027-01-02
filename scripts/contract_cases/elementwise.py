@@ -369,7 +369,7 @@ def _bool_case(kind: str, quantized: bool = False, tiled: bool = False, variant:
     label = f"bool_{kind.lower()}_s8{int(quantized)}_tiled{int(tiled)}_v{variant}"
     model = _model(label, nodes, infos, [helper.make_tensor_value_info("output", dtype, shape)], initializers, opset=17)
     return ContractCase(label, model, copy.deepcopy(model), values,
-                        (("Transpose",) * (3 if kind == "Where" else 2) + (kind,)) if variant == 2 else (kind,),
+                        ("Reshape", kind) if variant == 2 else (kind,),
                         mem_budget="512" if tiled else "4K", slow_budget="32K" if tiled else None,
                         expect_tiled=tiled, reference_unoptimized=True, exact=True)
 

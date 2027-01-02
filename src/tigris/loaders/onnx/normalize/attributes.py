@@ -1,8 +1,10 @@
 """Attributes and operands restated in the form the emitter and the runtime read."""
 
+from dataclasses import replace
+
 import numpy as np
 
-from tigris.analysis.broadcast import DENSE, GENERAL, PERIODIC, stored_operands
+from tigris.analysis.broadcast import BINARY_OPS, DENSE, GENERAL, PERIODIC, is_constant, padded, stored_operands
 from tigris.frontends.qdq import quantize_int8
 from tigris.graph.ir import AnalyzedGraph, OpNode, TensorInfo
 from tigris.loaders.onnx.normalize.common import _fresh_name
@@ -170,6 +172,25 @@ def _strip_metadata_inputs(ag: AnalyzedGraph) -> AnalyzedGraph:
                 break
         else:
             del op.inputs[first:]
+    return ag
+
+
+def _align_operand_ranks(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Reshape a binary operator's tensor operand of fewer axes to the output's
+    rank, which the runtime reads each operand at."""
+    ops: list[OpNode] = []
+    for op in ag.ops:
+        output = ag.tensors.get(op.outputs[0]) if op.op_type in BINARY_OPS and len(op.outputs) == 1 else None
+        for slot, name in enumerate(op.inputs if output is not None else []):
+            info = ag.tensors.get(name)
+            if info is None or is_constant(ag, name) or not 0 < len(info.shape) < len(output.shape):
+                continue
+            aligned = _fresh_name(ag, f"{name}_aligned")
+            ag.tensors[aligned] = replace(info, name=aligned, shape=padded(info.shape, len(output.shape)))
+            ops.append(OpNode(name=f"{op.name}_{aligned}", op_type="Reshape", inputs=[name], outputs=[aligned], attrs={}))
+            op.inputs[slot] = aligned
+        ops.append(op)
+    ag.ops = ops
     return ag
 
 

@@ -1,5 +1,6 @@
 """Tensor layouts, and the rewrites that depend on the order the runtime stores."""
 
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -675,10 +676,14 @@ def _gather_one_index_to_split(ag: AnalyzedGraph) -> AnalyzedGraph:
         if tuple(result.shape) != expected:
             continue
 
+        rows = int(source.shape[axis])
+        if rows == 1:
+            replacements.append((index, [OpNode(name=op.name, op_type="Reshape", inputs=op.inputs[:1],
+                                                outputs=list(op.outputs), attrs={})]))
+            continue
         rest = 1
         for dim in source.shape[axis + 1:]:
             rest *= int(dim)
-        rows = int(source.shape[axis])
         flat_name = _fresh_name(ag, f"{op.inputs[0]}_rows")
         ag.tensors[flat_name] = replace(
             ag.tensors[op.inputs[0]], name=flat_name, shape=(rows, rest),
@@ -714,12 +719,14 @@ def _gather_one_index_to_split(ag: AnalyzedGraph) -> AnalyzedGraph:
     return ag
 
 
-def _concat_leading_axis_as_rows(ag: AnalyzedGraph) -> AnalyzedGraph:
-    """Restate a Concat on the outermost axis as one along axis 1 of rows.
+def _concat_as_rows(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Restate a Concat the runtime has no form for over [1, rows, run].
 
-    Joining on the outermost axis appends each part's elements, as a stacked
-    recurrent layer's final states are joined. Each part becomes a single
-    [1, extent, rest] row block and the joined rows take the result's shape.
+    It joins ranks 3 and 4 on any axis but the outermost. Where nothing larger
+    than one precedes the axis, the parts' elements follow each other, as
+    joined feature vectors or a stacked recurrent layer's final states do, and
+    each part is a [1, extent, rest] block. Otherwise each part is
+    [1, outer, run], joined along the run.
     """
     replacements: list[tuple[int, list[OpNode]]] = []
     for index, op in enumerate(ag.ops):
@@ -735,21 +742,26 @@ def _concat_leading_axis_as_rows(ag: AnalyzedGraph) -> AnalyzedGraph:
         axis = int(op.attrs.get("axis", 0))
         if axis < 0:
             axis += rank
-        if axis != 0:
+        if axis != 0 and rank in (3, 4):
             continue
-        rest = int(np.prod(result.shape[1:], dtype=np.int64))
+        outer = math.prod(result.shape[:axis])
+
+        def block(info: TensorInfo) -> tuple[int, int, int]:
+            rest = math.prod(info.shape[axis + 1:])
+            return (1, info.shape[axis], rest) if outer == 1 else (1, outer, info.shape[axis] * rest)
+
         rewritten: list[OpNode] = []
         rows: list[str] = []
         for name, part in zip(op.inputs, parts):
             row = _fresh_name(ag, f"{name}_rows")
-            ag.tensors[row] = replace(part, name=row, shape=(1, int(part.shape[0]), rest))
+            ag.tensors[row] = replace(part, name=row, shape=block(part))
             rewritten.append(OpNode(name=f"{op.name}_{row}", op_type="Reshape",
                                     inputs=[name], outputs=[row], attrs={}))
             rows.append(row)
         joined = _fresh_name(ag, f"{op.outputs[0]}_rows")
-        ag.tensors[joined] = replace(result, name=joined, shape=(1, int(result.shape[0]), rest))
+        ag.tensors[joined] = replace(result, name=joined, shape=block(result))
         rewritten.append(OpNode(name=f"{op.name}_rows", op_type="Concat", inputs=rows,
-                                outputs=[joined], attrs={"axis": 1}))
+                                outputs=[joined], attrs={"axis": 1 if outer == 1 else 2}))
         rewritten.append(OpNode(name=op.name, op_type="Reshape", inputs=[joined],
                                 outputs=[op.outputs[0]], attrs={}))
         replacements.append((index, rewritten))
