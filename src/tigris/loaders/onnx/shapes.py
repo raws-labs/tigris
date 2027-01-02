@@ -115,8 +115,8 @@ _REARRANGING = frozenset({"Concat", "Unsqueeze", "Squeeze", "Reshape", "Slice", 
 # folded at any size too: an initial state repeated over the batch, a position
 # bias looked up from its table.
 _COPYING = frozenset({"Expand", "Tile", "GatherND"})
-_COMPUTED = _ARITHMETIC | _REARRANGING | _COPYING | {"Cast", "Sqrt", "Reciprocal", "Neg", "Min", "Max", "Gather",
-                                          "ConstantOfShape"}
+_COMPUTED = _ARITHMETIC | _REARRANGING | _COPYING | {"Cast", "Ceil", "Equal", "Floor", "Gather", "Max", "Min", "Mod",
+                                          "Neg", "Reciprocal", "Sqrt", "Where", "ConstantOfShape"}
 
 
 def constant_value(attrs: dict) -> np.ndarray | None:
@@ -185,6 +185,16 @@ def _compute(kind: str, attrs: dict, values: list) -> np.ndarray | None:
         return np.reciprocal(first)
     if kind == "Neg":
         return np.negative(first)
+    if kind in ("Ceil", "Floor"):
+        return np.ceil(first) if kind == "Ceil" else np.floor(first)
+    if kind == "Equal":
+        return np.equal(first, values[1])
+    if kind == "Where":
+        return np.where(first, values[1], values[2])
+    if kind == "Mod":
+        if np.issubdtype(first.dtype, np.integer) and np.any(values[1] == 0):
+            return None
+        return np.fmod(first, values[1]) if attrs.get("fmod", 0) else np.mod(first, values[1])
     if kind in ("Min", "Max"):
         combine = np.minimum if kind == "Min" else np.maximum
         result = first
