@@ -1933,7 +1933,10 @@ def _runs_as_onnx_runtime(tmp_path, nodes, x, output_shape, initializers, atol):
                        [helper.make_tensor_value_info("input", TensorProto.FLOAT, x.shape)],
                        [helper.make_tensor_value_info("output", TensorProto.FLOAT, output_shape)],
                        initializers, opset=17, ir_version=8)
-    expected = ort.InferenceSession(str(source), providers=["CPUExecutionProvider"]).run(None, {"input": x})[0]
+    options = ort.SessionOptions()
+    # Without it, int8 products saturate on x86 CPUs that lack VNNI.
+    options.add_session_config_entry("session.x64quantprecision", "1")
+    expected = ort.InferenceSession(str(source), options, providers=["CPUExecutionProvider"]).run(None, {"input": x})[0]
     plan = tmp_path / "model.tgrs"
     result = CliRunner().invoke(cli, ["compile", str(source), "-m", "64K", "-o", str(plan)])
     assert result.exit_code == 0, result.output
