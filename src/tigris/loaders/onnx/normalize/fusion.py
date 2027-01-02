@@ -6,7 +6,7 @@ import numpy as np
 
 from tigris.frontends.qdq import quantize_int8
 from tigris.graph.ir import AnalyzedGraph, OpNode, QuantParam, TensorInfo
-from tigris.loaders.onnx.normalize.common import _forget_unread, _fresh_name, _own_constant, _Uses
+from tigris.loaders.onnx.normalize.common import _forget_unread, _fresh_name, _own_constant, _pad_fill, _Uses
 from tigris.loaders.onnx.normalize.quantization import (
     _fold_affine_into_quantized_conv, _fold_bn_into_quantized_conv
 )
@@ -942,8 +942,7 @@ def _fold_pad_into_conv(ag: AnalyzedGraph) -> AnalyzedGraph:
         amounts = ag.weight_data.get(op.inputs[1])
         if amounts is None:
             continue
-        fill = ag.weight_data.get(op.inputs[2]) if len(op.inputs) > 2 else None
-        if fill is not None and fill.size and float(fill.reshape(-1)[0]) != 0.0:
+        if _pad_fill(ag, op) != 0.0:
             continue
         source = ag.tensors.get(op.inputs[0])
         if source is None or len(source.shape) != 4:

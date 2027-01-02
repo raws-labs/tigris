@@ -1260,3 +1260,13 @@ def test_blocked_scales_are_refused(tmp_path, constant, operator):
     path = _qdq_graph(tmp_path, TensorProto.INT8, block_size=2, constant=constant)
     with pytest.raises(ValueError, match=f"^operator {operator} has block_size 2; "):
         load_model(path)
+
+
+def test_a_scale_that_is_not_finite_is_refused(tmp_path):
+    """ONNX Runtime calibrates a Pad with minus infinity to an infinite scale."""
+    path = _qdq_graph(tmp_path, TensorProto.INT8)
+    model = onnx.load(path)
+    model.graph.initializer[0].CopyFrom(numpy_helper.from_array(np.float32(np.inf), "s"))
+    onnx.save(model, path)
+    with pytest.raises(ValueError, match="^operator quantize has a scale that is not finite$"):
+        load_model(path)

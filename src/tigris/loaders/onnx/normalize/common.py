@@ -17,6 +17,20 @@ def _fresh_name(ag: AnalyzedGraph, base: str, taken: Collection[str] = ()) -> st
     return name
 
 
+def _pad_fill(ag: AnalyzedGraph, op: OpNode) -> float | None:
+    """The real number a Pad writes, also when the model states it in int8 codes.
+    None when it is computed."""
+    name = op.inputs[2] if len(op.inputs) > 2 else ""
+    if not name:
+        return 0.0
+    data = ag.weight_data.get(name)
+    if data is None:
+        return None
+    value = float(data.reshape(-1)[0]) if data.size else 0.0
+    quant = ag.tensors[name].quant if name in ag.tensors else None
+    return value if quant is None else (value - int(quant.zero_point[0])) * float(quant.scale[0])
+
+
 class _Uses:
     """Which operator writes each name and which operand positions read it.
 

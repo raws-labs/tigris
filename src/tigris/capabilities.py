@@ -196,7 +196,8 @@ OPERATOR_CONSTRAINTS: dict[str, tuple[str, ...]] = {
     "Rsqrt": ("int8 requires nonnegative centered inputs and reference shifts in range",),
     "Div": (
         f"{_BROADCAST}; {_CONSTANT_OPERAND}; int8 requires per-tensor quantization",
-        "int8 rejects zero centered denominators and negative rounding exponents; "
+        "int8 division by zero gives the code of the numerator's infinity, 0 / 0 the lowest code; "
+        "int8 rejects negative rounding exponents; "
         "rounding exponents >= 32 use wide mask/remainder/threshold arithmetic",
     ),
     "SquaredDifference": (

@@ -686,26 +686,37 @@ def _reduce_mean_to_gap(ag: AnalyzedGraph) -> AnalyzedGraph:
         # opset-18 model states them as an input.
         op.attrs["axes"] = sorted(axes_norm)
 
-        # Only a rank-4 mean over both spatial axes is the global pool. The
-        # axes read the same in either order the graph may state them.
+        # Only a rank-4 mean over both spatial axes is the global pool.
         if rank != 4 or axes_norm not in ({2, 3}, {1, 2}):
             continue
 
         kept = int(op.attrs.get("keepdims", 1)) == 1
         if op.op_type == "ReduceMax" and (axes_norm != {2, 3} or not kept):
             continue
+        # A graph that holds its maps channels-last reduces axes 1 and 2. The
+        # pool reads axes 2 and 3, so a Transpose puts the channels before them.
+        channels_last = axes_norm == {1, 2}
+        if channels_last:
+            turned = _fresh_name(ag, f"{op.inputs[0]}_channels_first")
+            n, h, w, c = source.shape
+            source = ag.tensors[turned] = TensorInfo(name=turned, shape=(n, c, h, w),
+                                                     dtype=source.dtype, quant=source.quant)
+            ops.insert(-1, OpNode(name=f"{op.name}_channels_first", op_type="Transpose",
+                                  inputs=[op.inputs[0]], outputs=[turned], attrs={"perm": [0, 3, 1, 2]}))
+            op.inputs[0] = turned
         op.op_type = reductions[op.op_type]
         op.attrs = {}
-        if not kept:
-            # The pool keeps rank 4; with both reduced axes at 1, a Flatten
-            # from axis 1 gives the [N, C] the reduction produced.
+        if not kept or channels_last:
+            # The pool gives [N, C, 1, 1]. A Flatten from axis 1 makes it the
+            # [N, C] of a reduction that drops its axes, a Transpose the
+            # [N, 1, 1, C] of a channels-last one that keeps them.
             result = ag.tensors[op.outputs[0]]
             pooled = _fresh_name(ag, f"{op.outputs[0]}_pooled")
-            shape = tuple(1 if axis in axes_norm else dim for axis, dim in enumerate(source.shape))
-            ag.tensors[pooled] = TensorInfo(name=pooled, shape=shape, dtype=result.dtype,
-                                            quant=result.quant)
-            ops.append(OpNode(name=f"{op.name}_flatten", op_type="Flatten", inputs=[pooled],
-                              outputs=[op.outputs[0]], attrs={"axis": 1}))
+            ag.tensors[pooled] = TensorInfo(name=pooled, shape=(*source.shape[:2], 1, 1),
+                                            dtype=result.dtype, quant=result.quant)
+            kind, attrs = ("Transpose", {"perm": [0, 2, 3, 1]}) if kept else ("Flatten", {"axis": 1})
+            ops.append(OpNode(name=f"{op.name}_{kind.lower()}", op_type=kind, inputs=[pooled],
+                              outputs=[op.outputs[0]], attrs=attrs))
             op.outputs = [pooled]
 
         # Remove axes input and clean up axes tensor

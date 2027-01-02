@@ -312,7 +312,7 @@
     {
       "constraints": [
         "each operand has the output's shape or broadcasts to it, a tensor operand at the output's rank; tiled only when every operand is dense, a repeating constant, or one value per channel as the second operand; a constant operand, on either side, float or per-tensor int8; one per element runs untiled; int8 requires per-tensor quantization",
-        "int8 rejects zero centered denominators and negative rounding exponents; rounding exponents >= 32 use wide mask/remainder/threshold arithmetic"
+        "int8 division by zero gives the code of the numerator's infinity, 0 / 0 the lowest code; int8 rejects negative rounding exponents; rounding exponents >= 32 use wide mask/remainder/threshold arithmetic"
       ],
       "opcode": 19,
       "operator": "Div",
