@@ -803,6 +803,105 @@ def test_operators_between_two_products_run_without_transposes(tmp_path, middle)
         np.testing.assert_allclose(actual.transpose(0, 2, 1), expected, rtol=1e-5, atol=1e-5)
 
 
+def _repeat(name, source, shape, axis, count):
+    """Nodes, constants and result shape of repeating each element along ``axis`` ``count`` times."""
+    from onnx import helper, numpy_helper
+
+    opened = [*shape[:axis + 1], 1, *shape[axis + 1:]]
+    copies = [count if a == axis + 1 else 1 for a in range(len(opened))]
+    closed = [extent * count if a == axis else extent for a, extent in enumerate(shape)]
+    return ([helper.make_node("Reshape", [source, f"{name}_open"], [f"{name}_o"]),
+             helper.make_node("Tile", [f"{name}_o", f"{name}_copies"], [f"{name}_t"]),
+             helper.make_node("Reshape", [f"{name}_t", f"{name}_close"], [name])],
+            [numpy_helper.from_array(np.array(value, np.int64), f"{name}_{what}")
+             for what, value in (("open", opened), ("copies", copies), ("close", closed))], closed)
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("form", ["picture", "channels_last", "signal", "resize_1d", "tile", "expand"])
+def test_copies_match_onnx_runtime(tmp_path, form, quantized):
+    """Repeated rows and columns run as one Resize between two convolutions;
+    a Tile of whole runs and an Expand run as copies."""
+    import onnxruntime as ort
+    from onnx import TensorProto, helper, numpy_helper
+
+    from tigris.emitters.binary.defs import OP_TYPE_MAP
+    from tigris.emitters.binary.reader import read_binary_plan
+
+    rng = np.random.default_rng(21)
+    shape = [1, 6, 10] if form in ("signal", "resize_1d") else [1, 6, 10, 8]
+    spatial = len(shape) - 2
+    constant = lambda name, value: numpy_helper.from_array(np.asarray(value), name)  # noqa: E731
+    initializers = [constant("s", np.float32(0.02)), constant("z", np.int8(3))]
+    nodes = []
+
+    def conv(source, name):
+        weight, bias = (rng.uniform(-0.3, 0.3, size).astype(np.float32)
+                        for size in ((6, 6, *[3] * spatial), 6))
+        initializers.extend([constant(f"{name}_b", bias), constant(f"{name}_ws", np.float32(0.003)),
+                             constant(f"{name}_wz", np.int8(0)),
+                             constant(f"{name}_w", np.round(weight / 0.003).astype(np.int8) if quantized else weight)])
+        if quantized:
+            nodes.append(helper.make_node(
+                "DequantizeLinear", [f"{name}_w", f"{name}_ws", f"{name}_wz"], [f"{name}_wf"]))
+        nodes.append(helper.make_node("Conv", [source, f"{name}_wf" if quantized else f"{name}_w", f"{name}_b"],
+                                      [name], pads=[1] * 2 * spatial))
+        return encoded(name)
+
+    def encoded(name):
+        if not quantized:
+            return name
+        nodes.extend([helper.make_node("QuantizeLinear", [name, "s", "z"], [f"{name}_q"]),
+                      helper.make_node("DequantizeLinear", [f"{name}_q", "s", "z"], [f"{name}_f"])])
+        return f"{name}_f"
+
+    value = conv(encoded("input") if quantized else "input", "first")
+    if form in ("picture", "channels_last", "signal"):
+        held = shape
+        if form == "channels_last":
+            nodes.append(helper.make_node("Transpose", [value], ["last"], perm=[0, 2, 3, 1]))
+            value, held = "last", [1, 10, 8, 6]
+        first = 1 if form == "channels_last" else 2
+        for step, count in enumerate((2, 3)[:spatial]):
+            made, constants, held = _repeat(f"up{step}", value, held, first + step, count)
+            nodes.extend(made)
+            initializers.extend(constants)
+            value = f"up{step}"
+        if form == "channels_last":
+            nodes.append(helper.make_node("Transpose", [value], ["up"], perm=[0, 3, 1, 2]))
+            value = "up"
+    elif form == "resize_1d":
+        initializers.append(constant("scales", np.array([1, 1, 2], np.float32)))
+        nodes.append(helper.make_node("Resize", [value, "", "scales"], ["up"], mode="nearest",
+                                      coordinate_transformation_mode="asymmetric", nearest_mode="floor"))
+        value = "up"
+    elif form == "tile":
+        initializers.append(constant("copies", np.array([1, 1, 2, 3], np.int64)))
+        nodes.append(helper.make_node("Tile", [value, "copies"], ["up"]))
+        value = "up"
+    else:
+        initializers.append(constant("whole", np.array([1, 6, 5, 8], np.int64)))
+        nodes.append(helper.make_node("MaxPool", [value], ["row"], kernel_shape=[10, 1]))
+        nodes.append(helper.make_node("Expand", [encoded("row"), "whole"], ["up"]))
+        value = "up"
+    result = conv(encoded(value) if value != "first" else value, "second")
+    nodes.append(helper.make_node("Identity", [result], ["output"]))
+    source = save_onnx(tmp_path, form, nodes, [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
+                       [helper.make_tensor_value_info("output", TensorProto.FLOAT, None)],
+                       initializers, opset=17, ir_version=8)
+    x = rng.uniform(-1, 1, shape).astype(np.float32)
+    expected = ort.InferenceSession(str(source), providers=["CPUExecutionProvider"]).run(None, {"input": x})[0]
+    plan = tmp_path / "copies.tgrs"
+    compiled = CliRunner().invoke(cli, ["compile", str(source), "-m", "64K", "-o", str(plan)])
+    assert compiled.exit_code == 0, compiled.output
+    kinds = [op["op_type"] for op in read_binary_plan(plan.read_bytes())["ops"]]
+    if form in ("picture", "channels_last"):
+        assert kinds == [OP_TYPE_MAP[kind] for kind in ("Conv", "Resize", "Conv")]
+    with Session(plan) as session:
+        actual = session.run({"input": np.moveaxis(x, 1, -1).copy()})["output"]
+    np.testing.assert_allclose(np.moveaxis(actual, -1, 1), expected, atol=0.021 if quantized else 1e-5)
+
+
 @pytest.mark.parametrize("kind", ["Split", "ReduceMax"])
 def test_a_split_and_a_maximum_run_in_a_float_section(tmp_path, kind):
     """Neither needs a scale in float32, and the sizes of a Split are int64."""

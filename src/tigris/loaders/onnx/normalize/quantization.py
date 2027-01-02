@@ -152,7 +152,8 @@ def _quantize_float_biases(ag: AnalyzedGraph) -> AnalyzedGraph:
 # Operators over one activation that fuse with no producer: in int8 they need its scale.
 _NEED_INPUT_SCALE = frozenset({"Elu", "Erf", "Gelu", "HardSwish", "ReduceMax", "ReduceMin",
                                "ReduceSum", "Sigmoid", "Tanh"})
-_LAYOUT_OPS = frozenset({"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze"})
+# Operators that move or copy elements and change none.
+_LAYOUT_OPS = frozenset({"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Tile", "Expand"})
 
 
 def _quantize_before_layout_steps(ag: AnalyzedGraph) -> AnalyzedGraph:
@@ -171,7 +172,7 @@ def _quantize_before_layout_steps(ag: AnalyzedGraph) -> AnalyzedGraph:
     """
     uses = _Uses(ag)
     inserted: dict[int, list[OpNode]] = {}
-    integer = effective_operators("s8_ref") - _TYPED_OPS
+    integer = (effective_operators("s8_ref") | _LAYOUT_OPS) - _TYPED_OPS
     results = [op.outputs[0] for op in ag.ops
                if op.op_type in integer and len(op.outputs) == 1 and op.outputs[0] in ag.tensors]
     for name in [*ag.model_inputs, *results]:

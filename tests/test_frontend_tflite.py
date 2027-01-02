@@ -176,6 +176,36 @@ def test_quantize_rounds_ties_away_from_zero_as_tflite_micro(tmp_path):
     assert not plan["quantize_ties_even"] and plan["flags"] == 0
 
 
+@pytest.mark.usefixtures("require_host_library")
+def test_repeated_rows_and_columns_are_one_resize(tmp_path):
+    """Keras writes a nearest UpSampling2D as a TILE behind each axis, which
+    TFLite Micro does not have."""
+    from test_tflite_export import _Builder
+
+    from tigris.emitters.binary.defs import OP_TYPE_MAP
+
+    b = _Builder(5)
+    x = value = b.activation([1, 5, 4, 3])
+    for opened, count, closed in (([1, 5, 1, 4, 3], 2, [1, 10, 4, 3]), ([1, 10, 4, 1, 3], 3, [1, 10, 12, 3])):
+        axis = opened[1:].index(1) + 1
+        copies = [count if a == axis else 1 for a in range(5)]
+        ints = lambda values: b.constant(np.array(values, np.int32), 2)  # noqa: E731
+        value = b.operator("RESHAPE", [value, ints(opened)], b.activation(opened))
+        value = b.operator("TILE", [value, ints(copies)],
+                           b.activation([extent * c for extent, c in zip(opened, copies)]))
+        value = b.operator("RESHAPE", [value, ints(closed)], b.activation(closed))
+    model = tmp_path / "upsampling.tflite"
+    model.write_bytes(b.model(x, value))
+    plan = tmp_path / "upsampling.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(model), "-m", "16K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    assert [op["op_type"] for op in read_binary_plan(plan.read_bytes())["ops"]] == [OP_TYPE_MAP["Resize"]]
+    picture = np.random.default_rng(6).integers(-128, 128, (1, 5, 4, 3)).astype(np.int8)
+    with Session(plan) as session:
+        (actual,) = session.run({session.inputs[0]["name"]: picture}).values()
+    assert np.array_equal(actual, picture.repeat(2, axis=1).repeat(3, axis=2))
+
+
 def _golden(model: Path):
     """The recorded outputs for `model`, from the set that matches the running libm."""
     return np.load(model.with_name(model.stem + golden_suffix(model.stem) + ".npz"))

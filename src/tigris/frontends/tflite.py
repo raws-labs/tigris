@@ -580,7 +580,7 @@ _ELEMENTWISE_BINARY = ("DIV", "MAXIMUM", "MINIMUM", "SQUARED_DIFFERENCE", "FLOOR
                        "FLOOR_MOD")
 # Data movement built from Split, Concat, Reshape and Transpose.
 _DATA_MOVEMENT = ("SLICE", "STRIDED_SLICE", "GATHER", "PACK", "UNPACK", "SPACE_TO_DEPTH",
-                  "DEPTH_TO_SPACE", "SPACE_TO_BATCH_ND", "BATCH_TO_SPACE_ND", "BROADCAST_TO",
+                  "DEPTH_TO_SPACE", "SPACE_TO_BATCH_ND", "BATCH_TO_SPACE_ND", "BROADCAST_TO", "TILE",
                   "GATHER_ND", "MIRROR_PAD", "REVERSE_V2", "EMBEDDING_LOOKUP",
                   "DYNAMIC_UPDATE_SLICE")
 # Comparisons write bool; the logical operators read and write it.
@@ -616,7 +616,7 @@ _CONSTANT_OPERANDS = {"MEAN": (1,), "TRANSPOSE": (1,), "SPLIT": (0,), "SPLIT_V":
                       "RESIZE_NEAREST_NEIGHBOR": (1,), "RESIZE_BILINEAR": (1,),
                       "TRANSPOSE_CONV": (0,), "SLICE": (1, 2), "STRIDED_SLICE": (1, 2, 3),
                       "GATHER": (1,), "SPACE_TO_BATCH_ND": (1, 2), "BATCH_TO_SPACE_ND": (1, 2),
-                      "BROADCAST_TO": (1,), "PRELU": (1,), "REDUCE_MAX": (1,),
+                      "BROADCAST_TO": (1,), "TILE": (1,), "PRELU": (1,), "REDUCE_MAX": (1,),
                       "REDUCE_MIN": (1,), "SUM": (1,), "CUMSUM": (1,), "GATHER_ND": (1,),
                       "MIRROR_PAD": (1,), "REVERSE_V2": (1,), "EMBEDDING_LOOKUP": (0,),
                       "DYNAMIC_UPDATE_SLICE": (2,), "ARG_MAX": (1,), "ARG_MIN": (1,),
@@ -633,7 +633,7 @@ _OPERANDS = {
     **dict.fromkeys((*_CONSTANT_MATH, *_ELEMENTWISE_BINARY, *_COMPARISONS, "LOGICAL_AND",
                      "LOGICAL_OR", "PRELU", "BATCH_MATMUL", "MEAN", *_REDUCTIONS, *_INDEX,
                      "TRANSPOSE", "RESHAPE", "EXPAND_DIMS", "GATHER", "GATHER_ND",
-                     "BROADCAST_TO", "MIRROR_PAD", "REVERSE_V2", "EMBEDDING_LOOKUP", "PAD",
+                     "BROADCAST_TO", "TILE", "MIRROR_PAD", "REVERSE_V2", "EMBEDDING_LOOKUP", "PAD",
                      "SPLIT", "RESIZE_NEAREST_NEIGHBOR", "RESIZE_BILINEAR", "CUMSUM", "FILL",
                      "BROADCAST_ARGS"), (2, 1)),
     **dict.fromkeys(("SLICE", "SPACE_TO_BATCH_ND", "BATCH_TO_SPACE_ND", "DYNAMIC_UPDATE_SLICE",
@@ -1723,6 +1723,10 @@ class _Converter:
             y = b.node("Identity", [y], tag)
         return y
 
+    def _tile(self, op: _Operator, tag: str) -> str:
+        counts = self.b.constant(np.asarray(_onnx_shape(self.ints(op.inputs[1])), np.int64), tag + "_copies")
+        return self.b.node("Tile", [self.value(op.inputs[0]), counts], tag)
+
     def _batch_matmul(self, op: _Operator, tag: str) -> str:
         """The matrices are the last two TFLite axes, so the product runs in
         TFLite's own axis order."""
@@ -2327,6 +2331,7 @@ _KINDS: dict[str, _Kind] = {
     **{kind: _Kind(_Converter._batch_space, late=_MOVEMENT)
        for kind in ("SPACE_TO_BATCH_ND", "BATCH_TO_SPACE_ND")},
     "BROADCAST_TO": _Kind(_Converter._broadcast_to, late=_MOVEMENT),
+    "TILE": _Kind(_Converter._tile, late=_MOVEMENT),
     "REVERSE_V2": _Kind(_Converter._reverse, late=_MOVEMENT),
     "PAD": _Kind(_Converter._pad),
     "PADV2": _Kind(_Converter._pad),
