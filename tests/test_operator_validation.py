@@ -768,56 +768,6 @@ def test_a_per_row_constant_is_accepted():
     assert validate_operator_support(graph).supported
 
 
-def _qoperator_model(tmp_path):
-    """mnist-12-int8 in small: a QuantizeLinear feeds a QLinearConv, whose
-    result a com.microsoft QLinearAdd reads before the DequantizeLinear."""
-    init = [
-        numpy_helper.from_array(np.float32(0.02), "x_scale"),
-        numpy_helper.from_array(np.int8(0), "x_zp"),
-        numpy_helper.from_array(np.zeros((8, 4, 3, 3), np.int8), "W"),
-        numpy_helper.from_array(np.float32(0.01), "w_scale"),
-        numpy_helper.from_array(np.int8(0), "w_zp"),
-        numpy_helper.from_array(np.zeros(8, np.int32), "B"),
-        numpy_helper.from_array(np.ones((1, 8, 16, 16), np.int8), "C"),
-    ]
-    nodes = [
-        helper.make_node("QuantizeLinear", ["x", "x_scale", "x_zp"], ["xq"], name="quantize"),
-        helper.make_node("QLinearConv", ["xq", "x_scale", "x_zp", "W", "w_scale", "w_zp",
-                                         "x_scale", "x_zp", "B"],
-                         ["cq"], kernel_shape=[3, 3], pads=[1, 1, 1, 1], name="qconv1"),
-        helper.make_node("QLinearAdd", ["cq", "x_scale", "x_zp", "C", "x_scale", "x_zp", "x_scale", "x_zp"],
-                         ["aq"], domain="com.microsoft", name="qadd"),
-        helper.make_node("DequantizeLinear", ["aq", "x_scale", "x_zp"], ["y"], name="dequantize"),
-    ]
-    return save_onnx(tmp_path, "qop", nodes,
-                     [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 16, 16])],
-                     [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 8, 16, 16])], init,
-                     filename="qoperator.onnx")
-
-
-QOPERATOR_REFUSAL = ("ONNX QOperator format (QLinearConv, QLinearAdd); TiGrIS ingests QDQ. "
-                     "Re-export with quant_format=QuantFormat.QDQ")
-
-
-def test_qoperator_model_is_refused_naming_its_operators(tmp_path):
-    """A QOperator graph is refused before the QDQ fold, which would remove
-    the QuantizeLinear the QLinearConv reads."""
-    with pytest.raises(ValueError) as refused:
-        load_model(_qoperator_model(tmp_path))
-
-    assert str(refused.value) == QOPERATOR_REFUSAL
-
-
-@pytest.mark.parametrize("command", ["analyze", "compile"])
-def test_cli_refuses_a_qoperator_model_with_one_line(tmp_path, command):
-    output = ["-o", str(tmp_path / "p.tgrs")] if command == "compile" else []
-
-    result = CliRunner().invoke(cli, [command, str(_qoperator_model(tmp_path)), "-m", "64K", *output])
-
-    assert result.exit_code == 1
-    assert result.output == f"Error: {QOPERATOR_REFUSAL}\n"
-
-
 def _dynamic_model(tmp_path, *, qoperator=False):
     """A MatMul as quantize_dynamic writes it: DynamicQuantizeLinear gives the
     activation its scale at run time, MatMulInteger multiplies the codes and

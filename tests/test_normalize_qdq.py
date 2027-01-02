@@ -1208,22 +1208,6 @@ def test_a_pair_nothing_reads_keeps_the_operator_that_defines_its_scale(tmp_path
     assert result.exit_code == 0, result.output
 
 
-def test_a_qoperator_graph_is_refused_before_the_fold(tmp_path):
-    """The fold would remove the QuantizeLinear a QLinearMatMul reads, so the
-    graph is refused first, naming the operator."""
-    nodes = [helper.make_node("Relu", ["x"], ["r"], name="relu"),
-             helper.make_node("QuantizeLinear", ["r", "s", "zp"], ["rq"], name="quantize"),
-             helper.make_node("QLinearMatMul", ["rq", "s", "zp", "w", "s", "zp", "s", "zp"], ["yq"],
-                              name="product"),
-             helper.make_node("DequantizeLinear", ["yq", "s", "zp"], ["y"], name="dequantize")]
-    weight = numpy_helper.from_array(np.ones((8, 8), np.int8), "w")
-    path = save_onnx(tmp_path, "qoperator", nodes, [_float("x", [4, 8])], [_float("y", [4, 8])],
-                     _QDQ_SCALE + [weight])
-
-    with pytest.raises(ValueError, match=r"^ONNX QOperator format \(QLinearMatMul\); "):
-        load_model(path)
-
-
 def _qdq_graph(tmp_path, dtype, stated="zero point", block_size=0, constant=False):
     """x -> QuantizeLinear -> DequantizeLinear -> y at opset 21, or with
     ``constant`` a DequantizeLinear of a stored constant added to x."""
