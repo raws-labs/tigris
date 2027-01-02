@@ -6,9 +6,10 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import onnx
 
+from tigris.analysis.broadcast import COMPARISONS
+from tigris.analysis.lifetime import _same_quantization
 from tigris.capabilities import effective_operators
 from tigris.frontends.qdq import quantize_int8
-from tigris.analysis.lifetime import _same_quantization
 from tigris.graph.ir import AnalyzedGraph, OpNode, QuantParam, TensorInfo, weight_output_axis
 from tigris.loaders.onnx.normalize.common import _fresh_name, _own_constant, _Uses
 
@@ -124,6 +125,52 @@ def _encode_behind_moves(ag: AnalyzedGraph) -> AnalyzedGraph:
             ag.tensors[moved] = replace(result, name=moved, quant=source.quant)
             op.outputs[position] = moved
             ops.append(OpNode(name=f"{name}_encode", op_type="Quantize", inputs=[moved], outputs=[name], attrs={}))
+    ag.ops = ops
+    return ag
+
+
+def _encode_where_operands(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Bring both values of an int8 Where to its result's encoding, which choosing between them
+    does not change, and encode the one number an int8 comparison reads."""
+    ops: list[OpNode] = []
+    for op in ag.ops:
+        result = ag.tensors.get(op.outputs[0]) if op.outputs else None
+        operands = [ag.tensors.get(name) for name in op.inputs]
+        if op.op_type == "Where" and result is not None and result.quant is not None and None not in operands:
+            quant = result.quant
+            for position, value in enumerate(operands[1:], 1):
+                name = op.inputs[position]
+                if value.quant is not None and _same_quantization(value, result):
+                    continue
+                own = _fresh_name(ag, f"{name}_{op.outputs[0]}_encoded")
+                if value.is_constant:
+                    data = ag.weight_data[name]
+                    if value.quant is not None:
+                        if value.quant.scale.size != 1:
+                            continue
+                        data = (data.astype(np.float64) - value.quant.zero_point[0]) * value.quant.scale[0]
+                    ag.weight_data[own] = quantize_int8(
+                        data, quant.scale[0], quant.zero_point[0], ag.quantize_ties_even, ag.quantize_reciprocal)
+                elif value.quant is not None:
+                    ops.append(OpNode(name=own, op_type="Quantize", inputs=[name], outputs=[own], attrs={}))
+                else:
+                    continue
+                ag.tensors[own] = replace(value, name=own, dtype=3, quant=quant)
+                op.inputs[position] = own
+        elif op.op_type in COMPARISONS and None not in operands:
+            for position, value in enumerate(operands):
+                other, name = operands[1 - position], op.inputs[position]
+                number = ag.weight_data.get(name)
+                if (other.quant is None or value.quant is not None or number is None or number.size != 1
+                        or number.dtype != np.float32 or not abs(float(number.reshape(-1)[0])) < 127):
+                    continue
+                size = abs(float(number.reshape(-1)[0]))
+                own = _fresh_name(ag, f"{name}_{op.outputs[0]}_encoded")
+                ag.weight_data[own] = (127 * np.sign(number)).astype(np.int8)
+                ag.tensors[own] = replace(value, name=own, dtype=3, quant=QuantParam(
+                    np.float32([size / 127]) if size else other.quant.scale, np.zeros(1, np.int32)))
+                op.inputs[position] = own
+        ops.append(op)
     ag.ops = ops
     return ag
 

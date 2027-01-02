@@ -24,7 +24,8 @@ from tigris.loaders.onnx.normalize.movement import (
 from tigris.loaders.onnx.normalize.order import _run_in_neighbor_order
 from tigris.loaders.onnx.normalize.outputs import _restore_output_names
 from tigris.loaders.onnx.normalize.quantization import (
-    _encode_behind_moves, _float_normalization_weights, _fold_qdq, _quantize_float_biases, _quantize_before_layout_steps, _quantize_uniform_constants,
+    _encode_behind_moves, _encode_where_operands, _float_normalization_weights, _fold_qdq,
+    _quantize_before_layout_steps, _quantize_float_biases, _quantize_uniform_constants,
     _transpose_quantized_weights
 )
 from tigris.loaders.onnx.normalize.recurrent import _lower_recurrent
@@ -64,6 +65,7 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _transpose_quantized_weights(ag)
     ag = _fold_qdq(ag, subgraph)
     ag = _encode_behind_moves(ag)
+    ag = _encode_where_operands(ag)
     ag = _float_normalization_weights(ag)
     ag = _fold_float_square(ag)
     ag = _fold_gemm_scalars(ag)
