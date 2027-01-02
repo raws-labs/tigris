@@ -77,40 +77,54 @@ def _fold_float_square(ag: AnalyzedGraph) -> AnalyzedGraph:
 
 
 def _standalone_bn_as_affine(ag: AnalyzedGraph) -> AnalyzedGraph:
-    """Run a float BatchNormalization no convolution absorbed as Mul then Add.
+    """Run a BatchNormalization no convolution absorbed as Mul then Add, or in
+    int8 as a 1x1 depthwise convolution.
 
     Inference-time batch normalization is y = x * a + c per channel, with
     a = gamma / sqrt(var + eps) and c = beta - mean * a; pre-activation networks
-    place it after an Add, where no weight can take it. An int8 one would need
-    per-channel int8 constants and stays refused.
+    place it after an Add, where no weight can take it. In int8 each channel has
+    one weight, whose scale makes it the largest code.
     """
-    if ag.is_quantized:
-        return ag
     rewritten: list[OpNode] = []
     for op in ag.ops:
         source = ag.tensors.get(op.inputs[0]) if op.inputs else None
         params = [ag.weight_data.get(n) for n in op.inputs[1:5]]
         if (op.op_type != "BatchNormalization" or len(op.inputs) < 5 or source is None
-                or source.quant is not None or any(v is None for v in params) or len(source.shape) < 2):
+                or any(v is None for v in params) or len(source.shape) < 2
+                or source.quant is None and ag.is_quantized
+                or source.quant is not None and len(source.shape) not in (3, 4)):
             rewritten.append(op)
             continue
         gamma, beta, mean, var = (np.asarray(v, dtype=np.float32).reshape(-1) for v in params)
         eps = np.float32(op.attrs.get("epsilon", 1e-5))
         scale = (gamma / np.sqrt(var + eps)).astype(np.float32)
         shift = (beta - mean * scale).astype(np.float32)
-        broadcast = (scale.size, *[1] * (len(source.shape) - 2))
-        names = []
-        for label, value in (("scale", scale), ("shift", shift)):
+        spatial = [1] * (len(source.shape) - 2)
+
+        def constant(label: str, value: np.ndarray, quant: QuantParam | None = None) -> str:
             name = _fresh_name(ag, f"{op.name or op.outputs[0]}_{label}")
-            ag.weight_data[name] = value.reshape(broadcast)
-            ag.tensors[name] = TensorInfo(name=name, shape=broadcast, dtype=1, is_constant=True)
-            names.append(name)
+            ag.weight_data[name] = value
+            ag.tensors[name] = TensorInfo(name=name, shape=value.shape, dtype=1 if quant is None else 3,
+                                          is_constant=True, quant=quant)
+            return name
+
+        if source.quant is not None:
+            # No finer than the shift, an int32 at input scale times weight scale, has room for.
+            step = np.maximum(np.abs(scale) / 127, np.abs(shift) / (source.quant.scale[0] * 2.0 ** 30))
+            step = np.where(step > 0, step, 1).astype(np.float32)
+            codes = np.rint(scale / step).astype(np.int8).reshape(-1, 1, *spatial)
+            weight = constant("scale", codes, QuantParam(step, np.zeros(step.size, np.int32), axis=0))
+            rewritten.append(OpNode(
+                name=op.name, op_type="Conv", inputs=[op.inputs[0], weight, constant("shift", shift)],
+                outputs=list(op.outputs[:1]), attrs={"group": scale.size, "kernel_shape": spatial}))
+            continue
+        broadcast = (scale.size, *spatial)
         scaled = _fresh_name(ag, f"{op.outputs[0]}_scaled")
         ag.tensors[scaled] = replace(ag.tensors[op.outputs[0]], name=scaled)
-        rewritten.append(OpNode(name=f"{op.name}_scale", op_type="Mul", inputs=[op.inputs[0], names[0]],
-                                outputs=[scaled]))
-        rewritten.append(OpNode(name=op.name, op_type="Add", inputs=[scaled, names[1]],
-                                outputs=list(op.outputs[:1])))
+        rewritten.append(OpNode(name=f"{op.name}_scale", op_type="Mul", outputs=[scaled],
+                                inputs=[op.inputs[0], constant("scale", scale.reshape(broadcast))]))
+        rewritten.append(OpNode(name=op.name, op_type="Add", outputs=list(op.outputs[:1]),
+                                inputs=[scaled, constant("shift", shift.reshape(broadcast))]))
     ag.ops = rewritten
     return ag
 

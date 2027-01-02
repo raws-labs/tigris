@@ -126,3 +126,32 @@ def test_quantized_batch_normalization_folds_by_value(tmp_path):
     # The step behind the convolution is folded away, half a step of its own scale.
     assert np.ptp(expected) > 30
     assert np.abs(actual - np.moveaxis(expected, 1, -1)).max() <= 2.01
+
+
+@pytest.mark.parametrize("budget", ["64K", "1K+64K"])
+@pytest.mark.parametrize("shape", [(1, 6, 40), (1, 6, 24, 11)], ids=["rank3", "rank4"])
+def test_quantized_batch_normalization_runs_alone(tmp_path, shape, budget):
+    """No convolution in front takes it: one channel has scale 0, one a shift far above its scale."""
+    scale, offset = _RNG.normal(size=6).astype(np.float32), _RNG.normal(size=6).astype(np.float32)
+    scale[2], scale[4], offset[4] = 0, 1e-9, 1.5
+    constants = {"g": scale, "o": offset, "mean": _RNG.normal(size=6).astype(np.float32),
+                 "var": np.linspace(0.5, 2, 6, dtype=np.float32), "xs": np.float32(0.03), "ys": np.float32(0.04),
+                 "z": np.int8(3)}
+    one = helper.make_node
+    nodes = [one("QuantizeLinear", ["x", "xs", "z"], ["xq"]), one("DequantizeLinear", ["xq", "xs", "z"], ["a"]),
+             one("LeakyRelu", ["a"], ["b"], alpha=0.5),
+             one("QuantizeLinear", ["b", "xs", "z"], ["bq"]), one("DequantizeLinear", ["bq", "xs", "z"], ["c"]),
+             one("BatchNormalization", ["c", "g", "o", "mean", "var"], ["n"]),
+             one("QuantizeLinear", ["n", "ys", "z"], ["nq"]), one("DequantizeLinear", ["nq", "ys", "z"], ["y"])]
+    graph = helper.make_graph(nodes, "bn", [helper.make_tensor_value_info("x", TensorProto.FLOAT, shape)],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
+                              [numpy_helper.from_array(np.asarray(v), n) for n, v in constants.items()])
+    path, plan = tmp_path / "bn.onnx", tmp_path / "bn.tgrs"
+    onnx.save(helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)]), path)
+    data = _RNG.normal(size=shape).astype(np.float32)
+    expected, = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"]).run(None, {"x": data})
+    result = CliRunner().invoke(cli, ["compile", str(path), "-m", budget, "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    with Session(plan) as session:
+        actual, = session.run({"x": np.moveaxis(data, 1, -1)}).values()
+    assert np.abs(actual - np.moveaxis(expected, 1, -1)).max() <= 0.0401
