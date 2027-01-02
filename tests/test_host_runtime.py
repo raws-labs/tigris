@@ -803,6 +803,89 @@ def test_operators_between_two_products_run_without_transposes(tmp_path, middle)
         np.testing.assert_allclose(actual.transpose(0, 2, 1), expected, rtol=1e-5, atol=1e-5)
 
 
+def _mul_model(full, shape, constant, quantized):
+    """a * b with b of `shape`, a constant or an input, in float or int8."""
+    from onnx import TensorProto, helper, numpy_helper
+
+    rng = np.random.default_rng(1)
+    values = rng.integers(-100, 100, shape)
+    nodes, initializers, operands = [], [], []
+    inputs = [helper.make_tensor_value_info("a", TensorProto.FLOAT, full)]
+    if constant:
+        initializers.append(numpy_helper.from_array(values.astype(np.int8 if quantized else np.float32), "b"))
+    else:
+        inputs.append(helper.make_tensor_value_info("b", TensorProto.FLOAT, shape))
+    for name, scale, zero in (("a", 0.05, 3), ("b", 0.03, 0), ("y", 0.1, 1)):
+        initializers += [numpy_helper.from_array(np.float32(scale), name + "_s"),
+                         numpy_helper.from_array(np.int8(zero), name + "_z")]
+    for name in "ab":
+        held = name
+        if quantized and name not in [i.name for i in initializers]:
+            held = name + "_q"
+            nodes.append(helper.make_node("QuantizeLinear", [name, name + "_s", name + "_z"], [held]))
+        if quantized:
+            nodes.append(helper.make_node("DequantizeLinear", [held, name + "_s", name + "_z"], [name + "_f"]))
+        operands.append(name + "_f" if quantized else name)
+    nodes.append(helper.make_node("Mul", operands, ["product" if quantized else "y"]))
+    if quantized:
+        nodes += [helper.make_node("QuantizeLinear", ["product", "y_s", "y_z"], ["y_q"]),
+                  helper.make_node("DequantizeLinear", ["y_q", "y_s", "y_z"], ["y"])]
+    graph = helper.make_graph(nodes, "broadcast", inputs,
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, full)], initializers)
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+    return model, {i.name: rng.normal(size=[d.dim_value for d in i.type.tensor_type.shape.dim]).astype(np.float32)
+                   for i in inputs}
+
+
+@pytest.mark.usefixtures("require_host_library")
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("constant", [False, True])
+def test_every_rank_5_broadcast_matches_onnx_runtime(tmp_path, constant, quantized):
+    """Each set of repeated axes in the second operand."""
+    import itertools
+
+    import onnx
+    import onnxruntime as ort
+
+    full = (2, 3, 2, 3, 4)
+    for kept in itertools.product((False, True), repeat=5):
+        shape = tuple(extent if keep else 1 for extent, keep in zip(full, kept))
+        model, feeds = _mul_model(full, shape, constant, quantized)
+        expected, = ort.InferenceSession(model.SerializeToString(),
+                                         providers=["CPUExecutionProvider"]).run(None, feeds)
+        plan = tmp_path / "broadcast.tgrs"
+        onnx.save(model, tmp_path / "broadcast.onnx")
+        result = CliRunner().invoke(cli, ["compile", str(tmp_path / "broadcast.onnx"), "-m", "16K", "-o", str(plan)])
+        assert result.exit_code == 0, result.output
+        with Session(plan) as session:
+            actual, = session.run({i["name"]: feeds[i["name"]] for i in session.inputs}).values()
+        assert np.allclose(actual, expected, atol=0.1001 if quantized else 1e-5), shape
+
+
+def test_a_rank_6_broadcast_inside_an_operand_is_refused(tmp_path):
+    import onnx
+
+    for shape, accepted in (((1, 1, 1, 2, 3, 2), True), ((2, 1, 1, 2, 3, 2), False)):
+        model, _ = _mul_model((2, 2, 3, 2, 3, 2), shape, False, False)
+        onnx.save(model, tmp_path / "broadcast.onnx")
+        result = CliRunner().invoke(cli, ["compile", str(tmp_path / "broadcast.onnx"), "-m", "16K",
+                                          "-o", str(tmp_path / "broadcast.tgrs")])
+        assert (result.exit_code == 0) == accepted, result.output
+        assert accepted or "broadcasting inside an operand needs an output of rank at most 5" in result.output
+
+
+@pytest.mark.usefixtures("require_host_library")
+def test_the_loader_refuses_a_rank_6_broadcast_inside_an_operand(tmp_path, monkeypatch):
+    import onnx
+
+    monkeypatch.setattr("tigris.analysis.broadcast.MAX_RANK", 6)
+    model, _ = _mul_model((2, 2, 3, 2, 3, 2), (2, 1, 1, 2, 3, 2), False, False)
+    onnx.save(model, tmp_path / "broadcast.onnx")
+    result = CliRunner().invoke(cli, ["compile", str(tmp_path / "broadcast.onnx"), "-m", "16K",
+                                      "-o", str(tmp_path / "broadcast.tgrs")])
+    assert "the runtime loader refuses the plan: operator contract is not executable" in result.output
+
+
 def _repeat(name, source, shape, axis, count):
     """Nodes, constants and result shape of repeating each element along ``axis`` ``count`` times."""
     from onnx import helper, numpy_helper

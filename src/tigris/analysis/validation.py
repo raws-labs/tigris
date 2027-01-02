@@ -22,7 +22,8 @@ from tigris.analysis.partition_spatial import (
     op_category,
 )
 from tigris.emitters.binary.defs import TILE_BAND_KIND_LEADING, TILE_BAND_KIND_RESHAPE, TILE_BAND_KIND_STRIPE
-from tigris.analysis.broadcast import COMPARISONS, DENSE, LOGICAL_BINARY, PERIODIC, is_constant, stored_operands
+from tigris.analysis.broadcast import (COMPARISONS, DENSE, LOGICAL_BINARY, MAX_RANK, PERIODIC, is_constant,
+                                       stored_operands, too_deep)
 from tigris.capabilities import effective_operators
 from tigris.operator_contract import (
     MOVEMENT_OPERATORS, OPERATOR_CONTRACT, operand_count_reasons, takes_table_operand)
@@ -45,6 +46,7 @@ _FLOAT32 = 1
 _INT8 = 3
 _INT32 = 6
 _BOOL = 9
+_TOO_DEEP = f"broadcasting inside an operand needs an output of rank at most {MAX_RANK}"
 
 
 def _per_tensor(quant: QuantParam | None) -> bool:
@@ -278,6 +280,8 @@ def validate_operator_support(ag: AnalyzedGraph) -> OperatorSupportValidation:
                     count == 2 and any(how is None for *_, how in stored_operands(ag, op) or [(None,)])):
                 reasons.append("each operand must broadcast to the output, a tensor "
                                "operand at the output's rank")
+            elif count == 2 and too_deep(stored_operands(ag, op)):
+                reasons.append(_TOO_DEEP)
             elif quantized_op:
                 if not all(_per_tensor(t.quant) for t in tensors):
                     reasons.append("elementwise int8 requires per-tensor quantization")
@@ -617,6 +621,8 @@ def validate_operator_support(ag: AnalyzedGraph) -> OperatorSupportValidation:
                         "each operand must broadcast to the output, a tensor "
                         "operand at the output's rank"
                     )
+                elif too_deep(operands):
+                    reasons.append(_TOO_DEEP)
                 elif per_channel:
                     stage = _stage_of(ag, op)
                     # One row high, a per-channel operand is loaded whole
@@ -1431,8 +1437,8 @@ def _bool_and_sum_reasons(ag: AnalyzedGraph, op: OpNode) -> list[str]:
             return ["runtime supports at most one constant operand"]
         if operands is None or any(how is None for *_, how in operands):
             return ["each operand must broadcast to the output"]
-        if any(how == "general" for *_, how in operands) and len(output.shape) > (5 if kind == "Where" else 4):
-            return ["broadcast rank exceeds the reference kernel limit"]
+        if too_deep(operands):
+            return [_TOO_DEEP]
     for t in tensors:
         if t.dtype == _BOOL and t.quant is not None:
             return ["bool tensors cannot carry quantization"]
