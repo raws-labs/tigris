@@ -177,6 +177,21 @@ def test_quantize_rounds_ties_away_from_zero_as_tflite_micro(tmp_path):
 
 
 @pytest.mark.usefixtures("require_host_library")
+def test_a_fully_connected_layer_of_two_activations_matches_tflite_micro(tmp_path):
+    """A converter writes a product with a transposed second operand so."""
+    from test_tflite_export import _Builder
+
+    b = _Builder(7)
+    x = b.activation([5, 8], 0.05, -3)
+    model = tmp_path / "product.tflite"
+    model.write_bytes(b.model(x, b.operator("FULLY_CONNECTED", [x, x, -1], b.activation([5, 5], 0.4, 2), 8,
+                                            {0: ("b", 0)})))
+    rows = np.random.default_rng(8).integers(-128, 128, (5, 8)).astype(np.int8)
+    expected = _run_tflite_micro(model, rows)
+    _assert_matches_tflite_micro(model, {"input_0": rows[None], "output_0": expected[None]}, "16K", tmp_path)
+
+
+@pytest.mark.usefixtures("require_host_library")
 def test_repeated_rows_and_columns_are_one_resize(tmp_path):
     """Keras writes a nearest UpSampling2D as a TILE behind each axis, which
     TFLite Micro does not have."""
@@ -204,6 +219,22 @@ def test_repeated_rows_and_columns_are_one_resize(tmp_path):
     with Session(plan) as session:
         (actual,) = session.run({session.inputs[0]["name"]: picture}).values()
     assert np.array_equal(actual, picture.repeat(2, axis=1).repeat(3, axis=2))
+
+
+def test_a_variable_without_a_value_is_refused(tmp_path):
+    """A conversion that left the weights out reads variables nothing assigns,
+    which would run as zeros."""
+    from test_tflite_export import _Builder
+
+    b = _Builder(5)
+    x = b.tensor([1, 4], 0)
+    handle = b.operator("VAR_HANDLE", [], b.tensor([1], 13), 111, {1: ("s", b"dense/kernel")})
+    weight = b.operator("READ_VARIABLE", [handle], b.tensor([1, 4], 0))
+    model = tmp_path / "unset.tflite"
+    model.write_bytes(b.model(x, b.operator("MUL", [x, weight], b.tensor([1, 4], 0), 21, {0: ("b", 0)})))
+    assert tflite.unsupported(model.read_bytes()) == [
+        "the file holds no value for 1 variable (dense/kernel); convert with "
+        "TFLiteConverter.from_keras_model or freeze the variables first"]
 
 
 def _golden(model: Path):
