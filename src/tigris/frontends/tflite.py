@@ -390,6 +390,12 @@ def _reasons(graphs) -> list[str]:
     `_narrow_index_inputs`."""
     reasons = []
     init = _initializer_subgraphs(graphs)
+    unset = _unset_variables(graphs, init)
+    if unset:
+        # Every weight is such a variable, so the operators' own reasons would only repeat this one.
+        return [f"the file holds no value for {len(unset)} variable{'s' * (len(unset) > 1)} "
+                f"({unset[0]}{', ...' if len(unset) > 1 else ''}); convert with "
+                "TFLiteConverter.from_keras_model or freeze the variables first"]
     branches = _branch_subgraphs(graphs)
     for position in range(1, len(graphs)):
         if position in branches:
@@ -564,6 +570,19 @@ def _variable_initials(graphs, positions):
             else:
                 return None
     return initials
+
+
+def _unset_variables(graphs, initializers) -> list[str]:
+    """The variables the main graph reads and nothing assigns, in the order it reads them."""
+    operators = graphs[0][4] if graphs else []
+    handles = {op.outputs[0]: _var_name(op) for op in operators if op.kind == "VAR_HANDLE"}
+    initials = _variable_initials(graphs, initializers)
+    if initials is None:
+        return []
+    assigned = {handles.get(op.inputs[0]) for op in operators if op.kind == "ASSIGN_VARIABLE"}
+    read = dict.fromkeys(handles[op.inputs[0]] for op in operators
+                         if op.kind == "READ_VARIABLE" and op.inputs[0] in handles)
+    return [name.strip("/") for name in read if name not in initials and name not in assigned]
 
 
 def _activation(code: int) -> str:
@@ -857,6 +876,8 @@ def _weights_reason(op: _Operator, ins: list, outs: list[_Tensor]) -> "str | Non
     source, position, bias_position = _WEIGHTED[op.kind]
     weights = ins[position]
     bias = ins[bias_position] if bias_position < len(ins) else None
+    if op.kind == "FULLY_CONNECTED" and not _is_constant(weights) and bias is None:
+        return None if weights.type == ins[source].type else "operands of different dtypes"
     if ins[source].type == "FLOAT32":
         if weights.type != "FLOAT32" or not _is_constant(weights):
             reason = "weights of a float32 operator must be constant float32"
@@ -2180,16 +2201,21 @@ class _Converter:
     def _fully_connected(self, op: _Operator, tag: str) -> str:
         source, weights_tensor = self.tensors[op.inputs[0]], self.tensors[op.inputs[1]]
         out = self.tensors[op.outputs[0]]
-        w = self.weights(weights_tensor, weights_tensor.array(), 0)
-        bias = self._bias(op, 2, tag) or self.b.constant(
-            np.zeros(weights_tensor.shape[0], np.float32), out.name + "_bias")
         x = self.value(op.inputs[0])
         rows = int(np.prod(source.shape)) // weights_tensor.shape[1]
         flat = [rows, weights_tensor.shape[1]]
         if list(source.shape) != flat:
             x = self.held(self.reshape(x, source.shape, flat, tag + "_rows", op.inputs[0]),
                           op.inputs[0], tag + "_rows_q")
-        y = self.b.node("Gemm", [x, w, bias], tag, transB=1)
+        if _is_constant(weights_tensor):
+            w = self.weights(weights_tensor, weights_tensor.array(), 0)
+            bias = self._bias(op, 2, tag) or self.b.constant(
+                np.zeros(weights_tensor.shape[0], np.float32), out.name + "_bias")
+            y = self.b.node("Gemm", [x, w, bias], tag, transB=1)
+        else:
+            # The converter's form of a product of two activations, the second transposed.
+            w = self.b.node("Transpose", [self.value(op.inputs[1])], tag + "_operand", perm=[1, 0])
+            y = self.b.node("MatMul", [x, self.held(w, op.inputs[1], tag + "_operand_q")], tag)
         if list(out.shape) != [rows, weights_tensor.shape[0]]:
             # Held again so a fused activation after the reshape reads int8.
             y = self.held(self.reshape(self.held(y, op.outputs[0], tag + "_q"),
