@@ -436,10 +436,11 @@ def _fold_bn(ag: AnalyzedGraph) -> AnalyzedGraph:
         # The BN goes with the fold, so its reads no longer count.
         reads.subtract(op.inputs)
         # Quantized weights: fold the BN into the per-channel weight scale and
-        # the int32 bias. A BN the fold cannot express stays in the graph, and
-        # validation rejects it as unsupported.
+        # the int32 bias. A Conv result with an encoding of its own clips there, as a
+        # quantizer that drops a Relu relies on, so that BN and one the fold cannot
+        # express run on their own.
         if W.dtype in (np.int8, np.int32):
-            if not _fold_bn_into_quantized_conv(
+            if ag.tensors[bn_input].quant is not None or not _fold_bn_into_quantized_conv(
                     ag, conv_op, gamma, beta, mean, var, eps, reads):
                 reads.update(op.inputs)
                 continue

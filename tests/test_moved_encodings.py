@@ -55,3 +55,34 @@ def test_a_moved_value_is_encoded_anew(tmp_path, move, shape, scale, zero):
         actual, = session.run({"x": held}).values()
     expected = expected if actual.shape == expected.shape else np.moveaxis(expected, 1, -1)
     assert np.abs(actual - expected).max() <= 1.01 * scale
+
+
+def test_a_normalization_reads_what_the_encoding_before_it_clips(tmp_path):
+    """A quantizer that drops the Relu between a convolution and a BatchNormalization clips in the
+    convolution's encoding instead, so the normalization does not fold into the convolution."""
+    rng, one = np.random.default_rng(5), helper.make_node
+    constants = {"w": rng.integers(-127, 128, (6, 4, 1, 1)).astype(np.int8), "ws": np.float32(0.01), "wz": np.int8(0),
+                 "xs": np.float32(0.03), "xz": np.int8(4), "rs": np.float32(0.02), "rz": np.int8(-128),
+                 "ys": np.float32(0.05), "yz": np.int8(0), "g": rng.uniform(-2, 2, 6).astype(np.float32),
+                 "o": rng.normal(size=6).astype(np.float32), "m": rng.normal(size=6).astype(np.float32),
+                 "v": np.ones(6, np.float32)}
+    nodes = [one("QuantizeLinear", ["x", "xs", "xz"], ["xq"]), one("DequantizeLinear", ["xq", "xs", "xz"], ["a"]),
+             one("DequantizeLinear", ["w", "ws", "wz"], ["wf"]), one("Conv", ["a", "wf"], ["c"]),
+             one("QuantizeLinear", ["c", "rs", "rz"], ["cq"]), one("DequantizeLinear", ["cq", "rs", "rz"], ["r"]),
+             one("BatchNormalization", ["r", "g", "o", "m", "v"], ["n"]),
+             one("QuantizeLinear", ["n", "ys", "yz"], ["nq"]), one("DequantizeLinear", ["nq", "ys", "yz"], ["y"])]
+    graph = helper.make_graph(nodes, "clipped", [helper.make_tensor_value_info("x", TensorProto.FLOAT, (1, 4, 9, 7))],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
+                              [numpy_helper.from_array(np.asarray(value), name) for name, value in constants.items()])
+    path, plan = tmp_path / "clipped.onnx", tmp_path / "clipped.tgrs"
+    onnx.save(helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)]), path)
+    data = rng.normal(size=(1, 4, 9, 7)).astype(np.float32)
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    expected, = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"]).run(None, {"x": data})
+    result = CliRunner().invoke(cli, ["compile", str(path), "-m", "16K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    with Session(plan) as session:
+        actual, = session.run({"x": np.moveaxis(data, 1, -1)}).values()
+    # One step each from the convolution, times a slope of up to 2, and the normalization.
+    assert np.abs(actual - np.moveaxis(expected, 1, -1)).max() <= 2.01 * 0.05
