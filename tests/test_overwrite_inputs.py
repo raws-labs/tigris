@@ -9,6 +9,7 @@ from click.testing import CliRunner
 from onnx import TensorProto, helper, numpy_helper
 
 from conftest import save_onnx
+from tigris.analysis.plan_graph import graph_from_plan
 from tigris.analysis.planner import _BYTE, Planner
 from tigris.analysis.validation import (
     operator_overwrites, overwrite_lead, plan_gate, slow_pool_usage, untiled_stage_spill, whole_stage_overwrite,
@@ -270,3 +271,17 @@ def test_compile_and_analyze_take_the_option(tmp_path):
         assert read_binary_plan(plan.read_bytes())["overwrite_inputs"] is expected
     result = runner.invoke(cli, ["analyze", str(path), "-m", "8K+1M", "--allow-input-overwrite"])
     assert result.exit_code == 0, result.output
+
+
+def test_a_plan_read_back_keeps_the_concat_axis(tmp_path):
+    """A Concat of attention heads joins rows inside the heads; the plan names that axis."""
+    path = save_onnx(tmp_path, "heads", [helper.make_node("MatMul", ["x", "k"], ["a"]),
+                                         helper.make_node("Concat", ["u", "a"], ["c"], axis=2),
+                                         helper.make_node("MatMul", ["c", "k"], ["y"])],
+                     [_value("x", [1, 3, 32, 16]), _value("u", [1, 3, 1, 16]), _value("k", [1, 3, 16, 16])],
+                     [_value("y", [1, 3, 33, 16])], [])
+    graph = plan_model(path, ("64K",), overwrite_inputs=True)
+    back = graph_from_plan(read_binary_plan(emit_binary_bytes(graph)))
+    concat = next(op for op in back.ops if op.op_type == "Concat")
+    assert concat.attrs["kernel_shape"][0] == 2
+    assert slow_pool_usage(back) == slow_pool_usage(graph)
