@@ -56,8 +56,10 @@ class _Graph:
         return self.node("DequantizeLinear", [self.node("QuantizeLinear", [name, scale, zero]), scale, zero])
 
     def keep(self, name: str, shape, quant=None) -> str:
-        """Offer an operator's output to later operators, quantized as `quant` or at random."""
+        """Offer an operator's output to later operators, quantized as `quant` or at random, and now and
+        then at random where the operator keeps its input's encoding."""
         if self.quantized:
+            quant = quant if self.pick(0, 6) else None
             quant = quant or (float(self.rng.uniform(0.01, 0.08)), self.pick(-60, 61))
             name = self.requantize(name, quant)
         self.tensors.append((name, tuple(shape), quant))
@@ -146,6 +148,19 @@ def _constant_operand(g: _Graph, x: str, shape) -> None:
     _combine(g, x, other, shape)
 
 
+def _shared_constant(g: _Graph, x: str, shape, quant) -> None:
+    """Two operators read one constant, the second behind a product that holds its rows in the model's order."""
+    extents = (1, *shape) if g.pick(0, 2) else (1, shape[0], *[1] * (len(shape) - 1))
+    other = g.constant(np.float32(g.rng.normal(size=extents)))
+    if g.quantized:
+        other = g.requantize(other, (0.03, g.pick(-20, 20)))
+    _combine(g, x, other, shape)
+    x, _, quant = g.tensors[-1]
+    if g.pick(0, 2):
+        (_matrix_product if len(shape) == 3 else _sequence_product)(g, x, shape, quant, shape[-1])
+    _combine(g, g.tensors[-1][0], other, shape)
+
+
 def _combine(g: _Graph, x: str, other: str, shape) -> None:
     operands = [x, other] if g.pick(0, 2) else [other, x]
     g.keep(g.node(("Add", "Sub", "Mul")[g.pick(0, 3)], operands), shape)
@@ -194,9 +209,9 @@ def _slice(g: _Graph, x: str, shape, quant) -> None:
     g.keep(g.node("Slice", [x, *(g.constant(np.array([v])) for v in (start, end, 2))]), (c, end - start, w), quant)
 
 
-def _matrix_product(g: _Graph, x: str, shape, quant) -> None:
+def _matrix_product(g: _Graph, x: str, shape, quant, out: int = 0) -> None:
     c, h, w = shape
-    out = g.pick(1, 24)
+    out = out or g.pick(1, 24)
     g.keep(g.node("MatMul", [x, *g.weights((w, out), 1, w, quant)]), (c, h, out))
 
 
@@ -213,9 +228,9 @@ def _transpose(g: _Graph, x: str, shape, quant) -> None:
     g.keep(g.node("Transpose", [x], perm=order), [(1, *shape)[axis] for axis in order[1:]], quant)
 
 
-def _sequence_product(g: _Graph, x: str, shape, quant) -> None:
+def _sequence_product(g: _Graph, x: str, shape, quant, out: int = 0) -> None:
     *leading, width = shape
-    out = g.pick(1, 5) * g.pick(1, 9)
+    out = out or g.pick(1, 5) * g.pick(1, 9)
     g.keep(g.node("MatMul", [x, *g.weights((width, out), 1, width, quant)]), (*leading, out))
 
 
@@ -298,11 +313,11 @@ def _mean(g: _Graph, x: str, shape, quant) -> None:
     g.keep(g.node("ReduceMean", [x], axes=[axis + 1], keepdims=1), result)
 
 
-_OPERATORS = (_convolution, _convolution, _convolution, _transposed_convolution, _pool, _pool, _binary, _binary,
+_OPERATORS = (_convolution, _convolution, _convolution, _transposed_convolution, _pool, _pool, _binary, _shared_constant,
               _channel_gate, _concat, _activation, _softmax, _resize, _pad, _slice, _matrix_product, _reshape,
               _transpose)
 _SEQUENCE_OPERATORS = (_sequence_product, _sequence_product, _attention, _attention, _sequence_convolution,
-                       _sequence_convolution, _binary, _binary, _activation, _softmax, _normalization,
+                       _sequence_convolution, _binary, _shared_constant, _activation, _softmax, _normalization,
                        _sequence_transpose, _sequence_slice, _sequence_concat, _gather, _mean)
 
 
@@ -359,15 +374,23 @@ def _check(seed: int) -> tuple[int, int, str | None]:
         try:
             expected = _outputs(emit_binary_bytes(pipeline.Plans(pipeline.load(str(path))).shared(_ROOMY)),
                                 data, plan_path)
-            if single:
-                options = ort.SessionOptions()
-                # Without it, int8 products saturate on x86 CPUs that lack VNNI.
-                options.add_session_config_entry("session.x64quantprecision", "1")
-                session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
-                for name, reference in zip(expected, session.run(list(expected), {"input": data})):
-                    limit = 1.01 * steps[name] if steps[name] else 1e-5 * max(1.0, float(np.abs(reference).max()))
-                    if (error := float(np.abs(expected[name] - reference).max())) > limit:
-                        return 0, 0, f"{name} differs from ONNX Runtime by {error:.3g}, more than {limit:.3g}"
+            options = ort.SessionOptions()
+            # Without it, int8 products saturate on x86 CPUs that lack VNNI.
+            options.add_session_config_entry("session.x64quantprecision", "1")
+            if not single:
+                # Its optimized int8 Softmax gives 0 instead of 1 over one element.
+                options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+            session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+            for name, reference in zip(expected, session.run(list(expected), {"input": data})):
+                difference, largest = np.abs(expected[name] - reference), max(1.0, float(np.abs(reference).max()))
+                if single:
+                    error, limit = float(difference.max()), 1.01 * steps[name] if steps[name] else 1e-5 * largest
+                else:
+                    # Rounding adds up over the operators; values in a wrong place differ nearly everywhere.
+                    error = float(difference.mean())
+                    limit = max(1.01 * steps[name], 0.1 * largest) if steps[name] else 1e-4 * largest
+                if error > limit:
+                    return 0, 0, f"{name} differs from ONNX Runtime by {error:.3g}, more than {limit:.3g}"
             plans = pipeline.Plans(pipeline.load(str(path), overwrite_inputs=seed % 2 == 0))
             fast, slow = plans.smallest()
             budgets = [(fast + slow, None, None), (int((fast + slow) * rng.uniform(1, 2.5)), None, None)]
