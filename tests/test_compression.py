@@ -328,10 +328,14 @@ def test_constants_of_a_later_stage_are_in_that_stage_block(tmp_path):
     _assert_reads_in_stage_blocks(plain_data, read_binary_plan(plain_data), packed)
 
 
-def test_a_listed_constant_shared_across_stages_is_refused(tmp_path):
+def test_a_listed_constant_two_stages_read_is_in_the_block_of_each(tmp_path):
     ag = _svdf_after(tmp_path, "Add", "bias")
-    with pytest.raises(ValueError, match=f"Weight {list(ag.weight_data).index('bias')} shared across stages"):
-        emit_binary_bytes(ag, compress="lz4")
+    reserve_weights(ag)
+    packed = read_binary_plan(emit_binary_bytes(ag, compress="lz4"))
+    assert [block["stage_idx"] for block in packed["weight_blocks"]] == [0, 1]
+    assert len(packed["weights"]) == len(ag.weight_data) + 1
+    bias = ag.weight_data["bias"].astype(np.float32).tobytes()
+    assert all(bias in block["decompressed"] for block in packed["weight_blocks"])
 
 
 def test_a_weight_no_stage_reads_is_refused(conv_relu_chain_path):
