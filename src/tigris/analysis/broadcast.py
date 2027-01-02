@@ -14,6 +14,7 @@ COMPARISONS = frozenset({"Equal", "Less", "LessOrEqual", "Greater", "GreaterOrEq
 LOGICAL_BINARY = frozenset({"And", "Or"})
 
 DENSE, PERIODIC, GENERAL = "dense", "periodic", "general"
+MAX_RANK = 5  # of an output an operand is read by coordinate for
 
 
 def padded(shape, rank: int) -> tuple[int, ...]:
@@ -41,6 +42,11 @@ def access(stored, stored_output) -> str | None:
     while start > 0 and stored[start - 1] == stored_output[start - 1]:
         start -= 1
     return PERIODIC if all(dim == 1 for dim in stored[:start]) else GENERAL
+
+
+def too_deep(operands) -> bool:
+    """Whether an operand is read by coordinate for an output beyond MAX_RANK."""
+    return any(how == GENERAL and len(stored) > MAX_RANK for _, _, stored, how in operands)
 
 
 def is_constant(ag: AnalyzedGraph, name: str) -> bool:
