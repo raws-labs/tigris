@@ -330,36 +330,33 @@ def _pack_spatial_attrs(
 # Weight processing
 
 
-def _build_weight_op_map(ag: AnalyzedGraph) -> dict[str, str]:
-    """Map each serialized weight to the operator that determines its layout."""
-    result: dict[str, str] = {}
+def constant_placements(ag: AnalyzedGraph) -> dict[str, list[tuple[OpNode, int, tuple]]]:
+    """Every reader of each constant: the operator, the operand position and
+    the placement ``stored_constant`` takes, which says what order it reads."""
+    readers: dict[str, list[tuple[OpNode, int, tuple]]] = {}
+    flattened = _build_fc_layout_permutations(ag)
     for op in ag.ops:
-        if op.op_type in {"Add", "Mul"}:
-            for input_name in op.inputs:
-                if input_name in ag.weight_data:
-                    result[input_name] = op.op_type
-        elif len(op.inputs) >= 2 and op.inputs[1] in ag.weight_data:
-            result[op.inputs[1]] = op.op_type
-    return result
+        constants = {name for name in op.inputs if name in ag.weight_data}
+        output = ag.tensors.get(op.outputs[0]) if op.outputs else None
+        # Read against the output: aligned to its rank and held in its axis order.
+        aligned = (output.layout, len(output.shape)) if (
+            len(constants) == 1 and output is not None and (op.op_type == "Concat" or (
+                op.op_type in BINARY_OPS and len(op.outputs) == 1
+                and len(op.inputs) == (3 if op.op_type == "Where" else 2)))) else None
+        for position, name in enumerate(op.inputs):
+            if name in constants:
+                filters = op.op_type if position == 1 and aligned is None else None
+                columns = flattened.get(op.outputs[0]) if position == 1 and op.op_type == "Gemm" else None
+                readers.setdefault(name, []).append((op, position, (aligned, filters, columns)))
+    return readers
 
 
-def _binary_constant_layouts(ag: AnalyzedGraph) -> dict[str, tuple]:
-    """The output layout and rank a binary operator's or Concat's constant is stored in.
-
-    The runtime reads a constant against the output, so it is aligned to the
-    output's rank and held in the output's axis order.
-    """
-    layouts = {}
-    for op in ag.ops:
-        if op.op_type != "Concat" and (
-                op.op_type not in BINARY_OPS or len(op.inputs) != (3 if op.op_type == "Where" else 2)
-                or len(op.outputs) != 1):
-            continue
-        constants = [name for name in op.inputs if name in ag.weight_data]
-        output = ag.tensors.get(op.outputs[0])
-        if len(constants) == 1 and output is not None:
-            layouts[constants[0]] = (output.layout, len(output.shape))
-    return layouts
+def stored_constant(arr: np.ndarray, placement: tuple) -> np.ndarray:
+    """A constant in the order the operator of ``placement`` reads it."""
+    aligned, filters, columns = placement
+    arr = _transpose_weight_nhwc(arr, filters) if aligned is None else _stored_like(arr, aligned)
+    # Preserve ONNX flatten/reshape order across the internal layout change.
+    return arr if columns is None else _permute_fc_weight_for_nhwc(arr, columns)
 
 
 def _stored_like(arr: np.ndarray, placement) -> np.ndarray:
@@ -402,7 +399,7 @@ def _build_fc_layout_permutations(
     The runtime holds those tensors as NHWC/NLC, so the FC weight columns must
     be permuted to keep the model's observable result unchanged.
 
-    Returns: weight_name -> pre-flatten NCHW shape (for column permutation).
+    Returns: FC output -> pre-flatten NCHW shape (for column permutation).
     """
     result: dict[str, tuple[int, ...]] = {}
     # Build output->op map
@@ -446,9 +443,8 @@ def _build_fc_layout_permutations(
         if len(shape) == 4 and shape[2] == 1 and shape[3] == 1:
             continue
         # Store the pre-flatten shape for column permutation
-        weight_name = op.inputs[1]
-        if weight_name in ag.weight_data:
-            result[weight_name] = shape
+        if op.inputs[1] in ag.weight_data:
+            result[op.outputs[0]] = shape
 
     return result
 
@@ -483,21 +479,15 @@ def _serialized_weights(
 
     Returns (name->weight index map, [(raw bytes, name string offset)]).
     """
-    weight_op_map = _build_weight_op_map(ag)
-    fc_layout_shapes = _build_fc_layout_permutations(ag)
-    binary_layouts = _binary_constant_layouts(ag)
+    readers = constant_placements(ag)
 
     weight_idx: dict[str, int] = {}
     weights: list[tuple[bytes, int]] = []
     for idx, (name, arr) in enumerate(ag.weight_data.items()):
         weight_idx[name] = idx
-        if name in binary_layouts:
-            arr = _stored_like(arr, binary_layouts[name])
-        else:
-            arr = _transpose_weight_nhwc(arr, weight_op_map.get(name))
-        # Preserve ONNX flatten/reshape order across the internal layout change.
-        if name in fc_layout_shapes:
-            arr = _permute_fc_weight_for_nhwc(arr, fc_layout_shapes[name])
+        if name in readers:
+            # Every reader takes one order: normalization separates those that differ.
+            arr = stored_constant(arr, readers[name][0][2])
         weights.append((serialized_weight_bytes(arr), strings.add(name)))
     return weight_idx, weights
 

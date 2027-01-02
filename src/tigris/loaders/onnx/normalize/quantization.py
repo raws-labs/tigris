@@ -99,11 +99,12 @@ def _transpose_quantized_weights(ag: AnalyzedGraph) -> AnalyzedGraph:
     return ag
 
 
-def _float_layer_norm_weights(ag: AnalyzedGraph) -> AnalyzedGraph:
-    """Restate a quantized scale and bias of a LayerNormalization as the float32
-    values they stand for, which its kernel reads in an int8 plan too."""
+def _float_normalization_weights(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Restate the quantized parameters of a normalization as the float32 values
+    they stand for: a LayerNormalization kernel reads them in an int8 plan too,
+    and a BatchNormalization folds into its producer by value."""
     for op in ag.ops:
-        for slot in range(1, len(op.inputs)) if op.op_type == "LayerNormalization" else ():
+        for slot in range(1, len(op.inputs)) if op.op_type in ("LayerNormalization", "BatchNormalization") else ():
             info, data = ag.tensors.get(op.inputs[slot]), ag.weight_data.get(op.inputs[slot])
             if data is None or info is None or info.quant is None or data.dtype.kind != "i":
                 continue

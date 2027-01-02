@@ -722,6 +722,33 @@ def _gather_one_index_to_split(ag: AnalyzedGraph) -> AnalyzedGraph:
     return ag
 
 
+def _separate_shared_constants(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """Give readers that take one constant in different orders a copy each.
+
+    The plan stores a constant once, in the order its reader wants: a filter
+    channels-last, an addend as its sum is held. Runs once layouts are final.
+    """
+    from tigris.emitters.binary.writer import constant_placements, stored_constant
+
+    for name, readers in constant_placements(ag).items():
+        orders: list[tuple[np.ndarray, str]] = []
+        seen: dict[tuple, str] = {}
+        for op, position, placement in readers:
+            if placement not in seen:
+                stored = stored_constant(ag.weight_data[name], placement) if len(readers) > 1 else None
+                same = next((held for order, held in orders if np.array_equal(order.ravel(), stored.ravel())), None)
+                if same is None:
+                    same = name
+                    if orders:
+                        same = _fresh_name(ag, name)
+                        ag.weight_data[same] = ag.weight_data[name]
+                        ag.tensors[same] = replace(ag.tensors[name], name=same)
+                    orders.append((stored, same))
+                seen[placement] = same
+            op.inputs[position] = seen[placement]
+    return ag
+
+
 def _constant_parts_to_tensors(ag: AnalyzedGraph) -> AnalyzedGraph:
     """Give every constant part of a Concat a form the runtime has.
 
@@ -789,7 +816,11 @@ def _restated(ag: AnalyzedGraph, name: str, result: TensorInfo) -> str:
     """The constant as int8 codes at the encoding of ``result``."""
     info, values = ag.tensors[name], ag.weight_data[name]
     if info.quant is not None:
-        values = (values.astype(np.float64) - float(info.quant.zero_point[0])) * float(info.quant.scale[0])
+        along = [1] * values.ndim
+        if info.quant.scale.size > 1:
+            along[info.quant.axis] = -1
+        values = ((values.astype(np.float64) - info.quant.zero_point.reshape(along))
+                  * info.quant.scale.astype(np.float64).reshape(along))
     codes = np.rint(values / float(result.quant.scale[0])) + float(result.quant.zero_point[0])
     made = _fresh_name(ag, f"{name}_restated")
     ag.tensors[made] = replace(info, name=made, dtype=result.dtype, quant=result.quant)
