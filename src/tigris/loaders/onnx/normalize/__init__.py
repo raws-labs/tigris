@@ -34,6 +34,7 @@ from tigris.loaders.onnx.normalize.relabels import (
     _relabel_conv1d, _relabel_depthwise, _relabel_matmul_to_gemm, _split_grouped_convs,
     _split_long_kernels, _standalone_bn_as_affine, _whole_map_average_pool_to_gap
 )
+from tigris.loaders.onnx.normalize.repeat import _copies_to_concat, _repeats_to_resize
 from tigris.loaders.onnx.normalize.static import (
     _drop_dead_ops, _drop_inference_identities, _drop_unreferenced_weights, _fold_static_subgraphs
 )
@@ -82,6 +83,8 @@ def normalize(ag: AnalyzedGraph, subgraph: bool = False) -> AnalyzedGraph:
     ag = _relabel_depthwise(ag)
     ag = _split_grouped_convs(ag)
     ag = _split_long_kernels(ag)
+    ag = _repeats_to_resize(ag)
+    ag = _copies_to_concat(ag)
     ag = _relabel_conv1d(ag)
     ag = _clip_to_relu6(ag)
     ag = _normalize_reduction_axes(ag)

@@ -511,12 +511,12 @@ def _kernel_parts(ag: AnalyzedGraph, op: OpNode) -> list[tuple[int, range, tuple
 
 # 1D operators without a kernel of their own; Conv1D has one, without groups.
 _RUN_AS_2D = frozenset({"DepthwiseConv", "ConvTranspose", "MaxPool", "AveragePool",
-                        "GlobalAveragePool", "GlobalMaxPool"})
+                        "GlobalAveragePool", "GlobalMaxPool", "Resize"})
 
 
 def _relabel_conv1d(ag: AnalyzedGraph) -> AnalyzedGraph:
-    """Relabel a 1D Conv as Conv1D, and run the other 1D convolutions and pools
-    as 2D.
+    """Relabel a 1D Conv as Conv1D, and run the other 1D convolutions, pools and
+    resizes as 2D.
 
     A convolution is 1D by its kernel_shape or, when the export leaves that
     out, by its weight's rank. An operator of ``_RUN_AS_2D`` runs over a width
@@ -552,6 +552,15 @@ def _relabel_conv1d(ag: AnalyzedGraph) -> AnalyzedGraph:
             ag.tensors[flat] = replace(ag.tensors[op.inputs[1]], name=flat, shape=ag.weight_data[flat].shape)
             op.inputs = [op.inputs[0], flat, *op.inputs[2:]]
             op.attrs = {**op.attrs, "kernel_shape": [int(weight.shape[2])]}
+        if op.op_type == "Resize":
+            # Scales and sizes, whichever the model states, hold one value per axis.
+            for position in range(1, len(op.inputs)):
+                stated = ag.weight_data.get(op.inputs[position])
+                if stated is not None and stated.size == 3:
+                    name = _fresh_name(ag, f"{op.inputs[position]}_2d")
+                    ag.weight_data[name] = np.append(stated, stated.dtype.type(1))
+                    ag.tensors[name] = replace(ag.tensors[op.inputs[position]], name=name, shape=(4,))
+                    op.inputs[position] = name
         carried = source.name in wide
         for info in (source, result):
             if info.name not in wide:
