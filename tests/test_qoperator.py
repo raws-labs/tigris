@@ -69,7 +69,10 @@ def test_a_fused_operator_matches_onnx_runtime_within_a_step(tmp_path, form, sig
     model, feeds, scale = _model(form, signed)
     path, plan = tmp_path / "fused.onnx", tmp_path / "fused.tgrs"
     onnx.save(model, path)
-    expected, = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"]).run(None, feeds)
+    options = ort.SessionOptions()
+    # Without it, products of uint8 and int8 saturate on x86 CPUs that lack VNNI; for int8 inputs it has no kernels.
+    options.add_session_config_entry("session.x64quantprecision", "0" if signed else "1")
+    expected, = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"]).run(None, feeds)
     result = CliRunner().invoke(cli, ["compile", str(path), "-m", "16K", "-o", str(plan)])
     assert result.exit_code == 0, result.output
     last = lambda x: np.moveaxis(x, 1, -1) if x.ndim == 4 else x  # noqa: E731
