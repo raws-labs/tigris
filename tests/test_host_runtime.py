@@ -1141,7 +1141,10 @@ def test_copies_match_onnx_runtime(tmp_path, form, quantized):
                        [helper.make_tensor_value_info("output", TensorProto.FLOAT, None)],
                        initializers, opset=17, ir_version=8)
     x = rng.uniform(-1, 1, shape).astype(np.float32)
-    expected = ort.InferenceSession(str(source), providers=["CPUExecutionProvider"]).run(None, {"input": x})[0]
+    options = ort.SessionOptions()
+    # Without it, int8 products saturate on x86 CPUs that lack VNNI.
+    options.add_session_config_entry("session.x64quantprecision", "1")
+    expected = ort.InferenceSession(str(source), options, providers=["CPUExecutionProvider"]).run(None, {"input": x})[0]
     plan = tmp_path / "copies.tgrs"
     compiled = CliRunner().invoke(cli, ["compile", str(source), "-m", "64K", "-o", str(plan)])
     assert compiled.exit_code == 0, compiled.output

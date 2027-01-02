@@ -118,7 +118,10 @@ def test_quantized_batch_normalization_folds_by_value(tmp_path):
     path, plan = tmp_path / "bn.onnx", tmp_path / "bn.tgrs"
     onnx.save(helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)]), path)
     data = _RNG.normal(size=(1, 6, 7, 11)).astype(np.float32)
-    expected, = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"]).run(None, {"x": data})
+    options = ort.SessionOptions()
+    # Without it, int8 products saturate on x86 CPUs that lack VNNI.
+    options.add_session_config_entry("session.x64quantprecision", "1")
+    expected, = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"]).run(None, {"x": data})
     result = CliRunner().invoke(cli, ["compile", str(path), "-m", "64K", "-o", str(plan)])
     assert result.exit_code == 0, result.output
     with Session(plan) as session:
