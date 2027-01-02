@@ -32,7 +32,7 @@ from tigris.emitters.binary.defs import (
 )
 from tigris.emitters.binary.reader import read_binary_plan
 from tigris.emitters.binary.writer import emit_binary_bytes
-from tigris.pipeline import plan_model
+from tigris.pipeline import plan_model, reserve_weights
 
 from conftest import save_onnx
 
@@ -141,7 +141,7 @@ def test_bool_weights_are_sized_as_the_plan_stores_them(tmp_path):
     _assert_weights_sized_as_stored(graph, 8)
 
 
-def test_no_lz4_estimate_when_the_writer_cannot_group_weights_by_stage(tmp_path):
+def test_a_constant_two_stages_read_is_in_the_block_of_each(tmp_path):
     weight = numpy_helper.from_array(
         np.random.default_rng(0).standard_normal((8, 8, 3, 3)).astype(np.float32), "w")
     path = save_onnx(
@@ -154,6 +154,9 @@ def test_no_lz4_estimate_when_the_writer_cannot_group_weights_by_stage(tmp_path)
     graph = plan_model(path, (12288,), chains=False)
 
     assert len(graph.stages) == 2
-    with pytest.raises(ValueError, match="shared across stages"):
-        emit_binary_bytes(graph, compress="lz4")
-    assert compute_findings(graph).lz4_plan_size_bytes == 0
+    reserve_weights(graph)
+    plan = read_binary_plan(emit_binary_bytes(graph, compress="lz4"))
+    assert [(block["stage_idx"], block["num_weights"], block["uncompressed_size"])
+            for block in plan["weight_blocks"]] == [(0, 1, 8 * 8 * 3 * 3 * 4), (1, 1, 8 * 8 * 3 * 3 * 4)]
+    assert len(read_binary_plan(emit_binary_bytes(graph))["weights"]) == 1
+    assert compute_findings(graph).lz4_plan_size_bytes > 2 * 16

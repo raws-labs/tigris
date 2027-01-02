@@ -3,6 +3,7 @@
 import math
 import struct
 from collections.abc import Container
+from dataclasses import replace
 from itertools import zip_longest
 from pathlib import Path
 
@@ -543,6 +544,27 @@ def _build_weights(
     return entries + blob, weight_idx
 
 
+def constants_by_stage(ag: AnalyzedGraph) -> AnalyzedGraph:
+    """The graph with a copy of a constant for each further stage that reads it,
+    as every stage's compressed block holds its own."""
+    owner: dict[str, int] = {}
+    ops, tensors, weight_data = list(ag.ops), dict(ag.tensors), dict(ag.weight_data)
+    for stage in ag.stages:
+        for index in stage.op_indices:
+            inputs = list(ops[index].inputs)
+            for position, name in enumerate(inputs):
+                if name in ag.weight_data and owner.setdefault(name, stage.stage_id) != stage.stage_id:
+                    inputs[position] = own = f"{name}@{stage.stage_id}"
+                    weight_data[own] = ag.weight_data[name]
+                    if name in ag.tensors:
+                        tensors[own] = replace(ag.tensors[name], name=own)
+            if inputs != ops[index].inputs:
+                ops[index] = replace(ops[index], inputs=inputs)
+    if len(weight_data) == len(ag.weight_data):
+        return ag
+    return replace(ag, ops=ops, tensors=tensors, weight_data=weight_data)
+
+
 def _group_weights_by_stage(
     ag: AnalyzedGraph,
     weight_idx: dict[str, int],
@@ -550,7 +572,8 @@ def _group_weights_by_stage(
     """Group global weight indices by stage.
 
     Returns list of (stage_idx, sorted list of global weight indices)
-    for stages that have weights. Each weight belongs to exactly one stage.
+    for stages that have weights. Each weight belongs to exactly one stage, see
+    ``constants_by_stage``.
     """
     tensors = {name for name, info in ag.tensors.items() if not info.is_constant}
     # Map each weight index to its stage
@@ -558,13 +581,9 @@ def _group_weights_by_stage(
     for stage in ag.stages:
         for op_i in stage.op_indices:
             w_idx, b_idx, constants = _operator_weights(ag.ops[op_i], weight_idx, tensors)
-            for kind, idx in (("Weight", w_idx), ("Bias", b_idx),
-                              *(("Weight", idx) for idx in constants or ())):
-                if idx == NO_WEIGHT:
-                    continue
-                if idx in widx_to_stage and widx_to_stage[idx] != stage.stage_id:
-                    raise ValueError(f"{kind} {idx} shared across stages")
-                widx_to_stage[idx] = stage.stage_id
+            for idx in (w_idx, b_idx, *(constants or ())):
+                if idx != NO_WEIGHT:
+                    widx_to_stage[idx] = stage.stage_id
     for widx in sorted(weight_idx.values()):
         if widx not in widx_to_stage:
             raise ValueError(f"weight {widx} belongs to no stage")
@@ -656,6 +675,7 @@ def compressed_weight_reserve_bytes(ag: AnalyzedGraph) -> int:
     if not ag.weight_data:
         return 0
 
+    ag = constants_by_stage(ag)
     weight_idx, weights = _serialized_weights(ag, _StringTable())
     # Before compression a block's stored size is its data size.
     blocks = [(stage_idx, len(data), len(data))
@@ -1713,6 +1733,8 @@ def _emit(
     if ag.fast_memory_reserve_bytes < 0:
         raise ValueError("Fast-memory reservation must not be negative")
 
+    if compress:
+        ag = constants_by_stage(ag)
     # The fast budget is the activation arena; the reservation beside it holds
     # the decompressed weights.
     compressed_reserve = compressed_weight_reserve_bytes(ag) if compress else 0
