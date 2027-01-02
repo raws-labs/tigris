@@ -44,6 +44,12 @@ def _channel_shuffle_to_gather(ag: AnalyzedGraph) -> AnalyzedGraph:
                 or not all(_same_quantization(source, info) for info in (split, swapped, result))
                 or (source.quant is not None and source.quant.scale.size != 1)):
             continue
+        dropped |= {before, index}
+        for stale in (split.name, swapped.name):
+            ag.tensors.pop(stale, None)
+        if 1 in groups[1:3]:
+            last.inputs = [source.name]
+            continue
         name = _fresh_name(ag, f"{op.name}_channels")
         order = np.arange(shape[1], dtype=np.int32).reshape(groups[1:3]).T.reshape(-1)
         ag.weight_data[name] = order
@@ -51,7 +57,6 @@ def _channel_shuffle_to_gather(ag: AnalyzedGraph) -> AnalyzedGraph:
                                       layout=Layout.LINEAR)
         last.op_type, last.attrs = "Gather", {"axis": 1}
         last.inputs = [source.name, name]
-        dropped |= {before, index}
     ag.ops = [op for index, op in enumerate(ag.ops) if index not in dropped]
     return ag
 

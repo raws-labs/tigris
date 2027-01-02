@@ -975,6 +975,85 @@ def test_an_operand_of_fewer_axes_matches_onnx_runtime(tmp_path, kind, shape):
         {"a": [2, 3, 4, 5], "b": shape}, "y", tmp_path, "operands"))
 
 
+@pytest.mark.usefixtures("require_host_library")
+def test_an_int8_layer_norm_takes_a_quantized_scale_and_bias(tmp_path):
+    """A static quantizer stores both as int8 and int32; the kernel reads float32."""
+    import onnx
+    import onnxruntime as ort
+    from onnx import TensorProto, helper, numpy_helper
+
+    rng = np.random.default_rng(4)
+    constant = lambda name, value: numpy_helper.from_array(np.asarray(value), name)  # noqa: E731
+    initializers = [constant("x_s", np.float32(0.03)), constant("x_z", np.int8(-5)),
+                    constant("y_s", np.float32(0.02)), constant("y_z", np.int8(2)),
+                    constant("g_s", np.float32(0.01)), constant("g_z", np.int8(0)),
+                    constant("b_s", np.float32(0.0003)), constant("b_z", np.int32(0)),
+                    constant("g", rng.integers(60, 127, 8).astype(np.int8)),
+                    constant("b", rng.integers(-900, 900, 8).astype(np.int32))]
+    nodes = [helper.make_node("QuantizeLinear", ["x", "x_s", "x_z"], ["x_q"]),
+             *(helper.make_node("DequantizeLinear", [source, scale + "_s", scale + "_z"], [scale + "_f"])
+               for source, scale in (("x_q", "x"), ("g", "g"), ("b", "b"))),
+             helper.make_node("LayerNormalization", ["x_f", "g_f", "b_f"], ["n"], axis=-1),
+             helper.make_node("QuantizeLinear", ["n", "y_s", "y_z"], ["y_q"]),
+             helper.make_node("DequantizeLinear", ["y_q", "y_s", "y_z"], ["y"])]
+    model = helper.make_model(helper.make_graph(
+        nodes, "norm", [helper.make_tensor_value_info("x", TensorProto.FLOAT, [6, 8])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [6, 8])], initializers),
+        opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+    path = tmp_path / "norm.onnx"
+    onnx.save(model, path)
+    data = rng.normal(size=(6, 8)).astype(np.float32)
+    expected, = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"]).run(None, {"x": data})
+    result = CliRunner().invoke(cli, ["compile", str(path), "-m", "16K", "-o", str(tmp_path / "norm.tgrs")])
+    assert result.exit_code == 0, result.output
+    with Session(tmp_path / "norm.tgrs") as session:
+        actual, = session.run({"x": data}).values()
+    assert np.allclose(actual, expected, atol=0.0201)
+
+
+@pytest.mark.usefixtures("require_host_library")
+def test_two_recurrent_layers_run_in_a_float_section(tmp_path):
+    """Between two layers a Transpose and a Reshape drop the direction axis of one."""
+    import onnx
+    import onnxruntime as ort
+    from onnx import TensorProto, helper, numpy_helper
+
+    rng = np.random.default_rng(4)
+    constant = lambda name, value: numpy_helper.from_array(np.asarray(value), name)  # noqa: E731
+    initializers = [constant("shape", np.int64([5, 1, 4])), constant("s", np.float32(0.01)), constant("z", np.int8(0)),
+                    constant("g", rng.integers(-99, 99, (4, 3)).astype(np.int8)), constant("g_s", np.float32(0.01))]
+    nodes, value = [], "x"
+    for layer, width in enumerate((6, 4)):
+        initializers += [constant(f"w{layer}", rng.normal(size=(1, 16, width)).astype(np.float32)),
+                         constant(f"r{layer}", rng.normal(size=(1, 16, 4)).astype(np.float32))]
+        nodes += [helper.make_node("LSTM", [value, f"w{layer}", f"r{layer}"], [f"h{layer}"], hidden_size=4),
+                  helper.make_node("Transpose", [f"h{layer}"], [f"t{layer}"], perm=[0, 2, 1, 3]),
+                  helper.make_node("Reshape", [f"t{layer}", "shape"], [f"o{layer}"])]
+        value = f"o{layer}"
+    nodes += [helper.make_node("QuantizeLinear", [value, "s", "z"], ["q"]),
+              helper.make_node("DequantizeLinear", ["q", "s", "z"], ["d"]),
+              helper.make_node("DequantizeLinear", ["g", "g_s", "z"], ["g_f"]),
+              helper.make_node("MatMul", ["d", "g_f"], ["m"]),
+              helper.make_node("QuantizeLinear", ["m", "s", "z"], ["m_q"]),
+              helper.make_node("DequantizeLinear", ["m_q", "s", "z"], ["y"])]
+    model = onnx.shape_inference.infer_shapes(helper.make_model(helper.make_graph(
+        nodes, "recurrent", [helper.make_tensor_value_info("x", TensorProto.FLOAT, [5, 1, 6])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [5, 1, 3])], initializers),
+        opset_imports=[helper.make_opsetid("", 17)], ir_version=8))
+    path = tmp_path / "recurrent.onnx"
+    onnx.save(model, path)
+    data = rng.normal(size=(5, 1, 6)).astype(np.float32)
+    expected, = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"]).run(None, {"x": data})
+    plan = tmp_path / "recurrent.tgrs"
+    result = CliRunner().invoke(cli, ["compile", str(path), "-m", "16K", "-o", str(plan)])
+    assert result.exit_code == 0, result.output
+    with Session(plan) as session:
+        given = session.inputs[0]
+        actual, = session.run({"x": data if given["shape"] == data.shape else np.moveaxis(data, 1, -1)}).values()
+    expected = expected if actual.shape == expected.shape else np.moveaxis(expected, 1, -1)
+    assert np.allclose(actual, expected, atol=0.0101)
+
+
 def _repeat(name, source, shape, axis, count):
     """Nodes, constants and result shape of repeating each element along ``axis`` ``count`` times."""
     from onnx import helper, numpy_helper
